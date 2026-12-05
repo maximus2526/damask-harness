@@ -555,6 +555,17 @@ fn short(s: &str, n: usize) -> String {
                     ui.colored_label(egui::Color32::RED, short(&self.error, 100));
                 }
             });
+            ui.separator();
+            let st = match self.view {
+                View::Idle => "⏸ очікування",
+                View::Running => "▶ робота",
+                View::Complex => "⚙ комплексна робота",
+            };
+            let sname = self.cfg.active_session().map(|s| s.name.clone()).unwrap_or_else(|| "—".into());
+            ui.colored_label(
+                egui::Color32::DARK_GRAY,
+                format!("{st} | сесія: {sname} | історія: {} повідомл.", self.history.len()),
+            );
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             self.control_panel(ui);
