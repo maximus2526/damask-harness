@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MK-Harness — прототип дизайну v3 (UX)</title>
+<style>
+  :root{
+    --bg:#0e1014; --bg-side:#12151b; --card:#181c24; --card2:#1e2330;
+    --line:#262c38; --line-soft:#1f242e;
+    --tx:#e6e9ef; --dim:#8b93a7; --faint:#5b6274;
+    --acc:#e8825a; --blue:#6ea8fe; --green:#7fd88f; --red:#f2708a; --yellow:#e5c07b;
+    --r:14px;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{background:var(--bg);color:var(--tx);font:14px/1.55 "Segoe UI",system-ui,sans-serif;display:flex;overflow:hidden}
+  ::-webkit-scrollbar{width:9px}
+  ::-webkit-scrollbar-thumb{background:#2a3140;border-radius:8px;border:2px solid var(--bg)}
+  button:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+  /* ── Анімації ── */
+  .spin{display:inline-block;width:10px;height:10px;border:2px solid var(--faint);border-top-color:var(--acc);border-radius:50%;animation:rot .9s linear infinite;vertical-align:-1px}
+  @keyframes rot{to{transform:rotate(360deg)}}
+  @keyframes pu{50%{opacity:.4}}
+  @keyframes bl{50%{opacity:0}}
+  /* ── Сайдбар ── */
+  .side{width:264px;min-width:264px;background:var(--bg-side);border-right:1px solid var(--line);display:flex;flex-direction:column}
+  .brand{display:flex;align-items:center;gap:10px;padding:16px 18px;border-bottom:1px solid var(--line-soft)}
+  .brand .mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,var(--acc),#b3543a);display:flex;align-items:center;justify-content:center;font-weight:800;color:#141414;font-size:13px}
+  .brand .nm{font-weight:700;font-size:15px}
+  .brand .sub{font-size:10px;color:var(--faint);letter-spacing:.8px;text-transform:uppercase}
+  .side-scroll{flex:1;overflow-y:auto;padding:12px}
+  .sec-title{font-size:10.5px;text-transform:uppercase;letter-spacing:1.2px;color:var(--faint);margin:14px 8px 8px;display:flex;justify-content:space-between}
+  .sess{padding:10px 12px;border-radius:10px;cursor:pointer;margin-bottom:6px;border:1px solid transparent;transition:.15s}
+  .sess:hover{background:var(--card)}
+  .sess.on{background:var(--card2);border-color:var(--line);box-shadow:inset 3px 0 0 var(--acc)}
+  .sess .n{font-size:13px;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:6px}
+  .sess .n .ago{font-size:10.5px;color:var(--faint);font-weight:400;display:inline-flex;align-items:center;gap:5px}
+  .sess .n .ago.run{color:var(--acc)}
+  .badge{font-size:9.5px;background:#3a2a22;color:var(--yellow);border:1px solid #4a4026;padding:1px 7px;border-radius:99px;white-space:nowrap}
+  .sess .m{font-size:11px;color:var(--dim);margin-top:3px}
+  .add-sess{margin:10px 4px 2px;padding:9px;border-radius:10px;border:1px dashed var(--line);color:var(--dim);text-align:center;font-size:12.5px;cursor:pointer;transition:.15s}
+  .add-sess:hover{border-color:var(--acc);color:var(--acc);background:rgba(232,130,90,.06)}
+  .srv{display:flex;align-items:center;gap:9px;padding:8px 12px;font-size:12px;color:var(--dim);border-radius:8px}
+  .srv:hover{background:var(--card)}
+  .led{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px rgba(127,216,143,.7)}
+  .led.off{background:var(--faint);box-shadow:none}
+  .srv .cnt{margin-left:auto;font-size:10.5px;color:var(--faint)}
+  .side-foot{border-top:1px solid var(--line-soft);padding:10px 12px}
+  .gear{width:100%;display:flex;align-items:center;gap:8px;background:none;border:none;color:var(--dim);font-size:12.5px;cursor:pointer;padding:8px;border-radius:8px}
+  .gear:hover{background:var(--card);color:var(--tx)}
+  .gear .ar{margin-left:auto;font-size:10px}
+  .api{display:none;padding:8px 6px 2px}
+  .api.open{display:block}
+  .api label{display:block;font-size:10px;color:var(--faint);margin:8px 4px 3px;text-transform:uppercase;letter-spacing:.6px}
+  .api input,.api select{width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--tx);font-size:12px;outline:none}
+  .api input:focus{border-color:var(--acc)}
+</style>
+</head>
+<body><style>
+  /* ── Основна частина ── */
+  .main{flex:1;display:flex;flex-direction:column;min-width:0;background:radial-gradient(1100px 500px at 75% -10%,#161b26 0%,var(--bg) 60%)}
+  .top{display:flex;align-items:center;gap:10px;padding:12px 22px;border-bottom:1px solid var(--line-soft)}
+  .top .t{font-weight:700;font-size:14.5px}
+  .pill{font-size:11px;padding:4px 11px;border-radius:99px;background:var(--card);border:1px solid var(--line);color:var(--dim);display:inline-flex;align-items:center;gap:6px;cursor:default}
+  .pill.click{cursor:pointer;transition:.15s}
+  .pill.click:hover{color:var(--tx);border-color:var(--faint)}
+  .pill.b{color:var(--blue);border-color:#2c3a55}
+  .pill.y{color:var(--yellow);border-color:#4a4026}
+  .pill .d{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 6px rgba(127,216,143,.8)}
+  .top .sp{margin-left:auto}
+  .ctx{display:inline-flex;align-items:center;gap:7px;font-size:10.5px;color:var(--faint)}
+  .ctx-bar{width:64px;height:5px;border-radius:99px;background:var(--card2);border:1px solid var(--line);overflow:hidden}
+  .ctx-bar>span{display:block;height:100%;background:linear-gradient(90deg,var(--green),var(--yellow));border-radius:99px}
+  .chat{flex:1;overflow-y:auto;padding:26px 22px 10px}
+  .wrap{max-width:800px;margin:0 auto}
+  /* ── Повідомлення ── */
+  .row{display:flex;gap:12px;margin-bottom:18px;position:relative}
+  .row.me{flex-direction:row-reverse}
+  .av{width:32px;height:32px;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:15px;border:1px solid var(--line)}
+  .av.u{background:linear-gradient(135deg,#33415e,#232c42)}
+  .av.a{background:linear-gradient(135deg,#3a2a22,#2a1f19)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 16px;font-size:13.5px;max-width:82%;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+  .row.me .card{background:linear-gradient(160deg,#243149,#1d2739);border-color:#2c3a55;border-bottom-right-radius:4px}
+  .row.bot .card{border-bottom-left-radius:4px}
+  .card b{color:#fff}
+  code.i{background:#10141b;border:1px solid var(--line-soft);padding:1px 6px;border-radius:6px;font:12px Consolas,monospace;color:var(--green)}
+  .warn{color:var(--yellow)}
+  .meta-line{font-size:12px;color:var(--dim);margin-top:8px;padding-top:8px;border-top:1px dashed var(--line-soft)}
+  /* ── Hover-дії на повідомленні ── */
+  .acts{position:absolute;top:-11px;right:40px;display:none;gap:4px;z-index:2}
+  .row.me .acts{right:auto;left:40px}
+  .row:hover .acts{display:flex}
+  .act{width:24px;height:24px;border-radius:7px;background:var(--card2);border:1px solid var(--line);color:var(--dim);display:flex;align-items:center;justify-content:center;font-size:11px;cursor:pointer;transition:.12s}
+  .act:hover{color:var(--tx);border-color:var(--faint);transform:translateY(-1px)}
+  /* ── Секція «думало» ── */
+  .think-sec{margin:0 0 10px 44px;display:inline-flex;align-items:center;gap:8px;font-size:11.5px;color:var(--faint);border:1px solid var(--line-soft);background:var(--card);border-radius:99px;padding:4px 12px;cursor:pointer;user-select:none}
+  .think-sec:hover{color:var(--dim);border-color:var(--line)}
+  .think-body{display:none;margin:-4px 0 12px 44px;font-size:12px;color:var(--dim);font-style:italic;border-left:2px solid var(--line);padding:6px 12px;max-width:760px}
+  .think-sec.open+.think-body{display:block}
+  /* ── Код-блоки ── */
+  pre{background:#0b0e13;border:1px solid var(--line);border-radius:10px;margin:10px 0;overflow:hidden}
+  pre .bar{display:flex;align-items:center;gap:6px;padding:7px 12px;background:#11151d;border-bottom:1px solid var(--line-soft);font-size:10.5px;color:var(--faint)}
+  pre .bar .dt{width:9px;height:9px;border-radius:50%}
+  pre .bar .dt:nth-child(1){background:#f2708a}
+  pre .bar .dt:nth-child(2){background:#e5c07b}
+  pre .bar .dt:nth-child(3){background:#7fd88f}
+  pre .bar .lang{margin-left:auto}
+  pre code{display:block;padding:11px 14px;font:12px/1.6 Consolas,monospace;color:#c9d4f2;overflow-x:auto}
+  .k{color:var(--blue)}.s{color:var(--green)}.c{color:var(--faint)}.n{color:var(--yellow)}
+  /* ── Тул-секція ── */
+  .tools{margin:-6px 0 18px 44px;border:1px solid var(--line);border-radius:10px;background:var(--card);overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+  .tools .hd{display:flex;align-items:center;gap:9px;padding:9px 14px;cursor:pointer;font-size:12.5px;color:var(--dim);user-select:none}
+  .tools .hd:hover{background:var(--card2);color:var(--tx)}
+  .tools .hd .ar{font-size:9px;transition:.2s}
+  .tools.open .hd .ar{transform:rotate(90deg)}
+  .tools .hd .ok{color:var(--green);font-weight:600}
+  .tools .hd .run{color:var(--acc)}
+  .tools .hd .hint{margin-left:auto;font-size:10.5px;color:var(--faint)}
+  .tools .bd{display:none;border-top:1px solid var(--line-soft)}
+  .tools.open .bd{display:block}
+  .tl{display:flex;gap:10px;padding:9px 14px;border-bottom:1px solid var(--line-soft);align-items:flex-start}
+  .tl:last-child{border-bottom:none}
+  .tl .ic{width:24px;height:24px;border-radius:7px;background:#131822;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:12px;flex-shrink:0}
+  .tl .nm{font:600 12px Consolas,monospace;color:var(--blue)}
+  .tl .st{margin-left:auto;font-size:11px;color:var(--green);white-space:nowrap}
+  .tl .dt{font:11px/1.5 Consolas,monospace;color:var(--dim);margin-top:3px;white-space:pre-wrap}
+  /* ── Помилка з retry ── */
+  .err-card{border-color:#4a2a33 !important;background:#1c1419 !important}
+  .err-actions{display:flex;gap:8px;margin-top:10px}
+  /* ── Стрімінг + стоп ── */
+  .typing{display:flex;gap:12px;margin-bottom:18px}
+  .typing .card{color:var(--dim);font-style:italic;display:flex;align-items:center;gap:8px}
+  .cur{width:8px;height:16px;background:var(--acc);border-radius:2px;animation:bl 1s steps(1) infinite}
+  .stop{margin-left:10px}
+  .stop kbd{margin-left:2px}
+</style><style>
+  /* ── Композер ── */
+  .comp{padding:14px 22px 10px;position:relative}
+  .comp-in{max-width:800px;margin:0 auto}
+  .queue{display:flex;align-items:center;gap:8px;max-width:800px;margin:0 auto 8px;font-size:11.5px;color:var(--dim);background:var(--card);border:1px dashed var(--line);border-radius:9px;padding:6px 12px}
+  .queue .x{margin-left:auto;cursor:pointer;color:var(--faint)}
+  .queue .x:hover{color:var(--red)}
+  .chips{display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap}
+  .chip{display:inline-flex;align-items:center;gap:7px;font-size:11px;padding:5px 10px;border-radius:8px;background:var(--card);border:1px solid var(--line);color:var(--dim)}
+  .chip .x{cursor:pointer;color:var(--faint)}
+  .chip .x:hover{color:var(--red)}
+  .chip.add{border-style:dashed;cursor:pointer}
+  .chip.add:hover{border-color:var(--acc);color:var(--acc)}
+  .slash{position:absolute;bottom:calc(100% - 6px);left:50%;transform:translateX(-50%);width:min(760px,calc(100% - 44px));background:var(--card2);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.5);padding:6px;display:none;z-index:5}
+  .slash.open{display:block}
+  .sl{padding:8px 12px;border-radius:8px;font-size:12.5px;color:var(--dim);cursor:pointer;display:flex;gap:10px}
+  .sl b{color:var(--blue);font-family:Consolas,monospace}
+  .sl.on,.sl:hover{background:#252d3d;color:var(--tx)}
+  .box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 14px;box-shadow:0 6px 24px rgba(0,0,0,.35);transition:.15s}
+  .box:focus-within{border-color:#3d4a63;box-shadow:0 6px 24px rgba(0,0,0,.35),0 0 0 3px rgba(110,168,254,.08)}
+  .box textarea{width:100%;background:none;border:none;outline:none;resize:none;color:var(--tx);font:13.5px/1.55 "Segoe UI",sans-serif;height:52px}
+  .box textarea::placeholder{color:var(--faint)}
+  .toolbar{display:flex;align-items:center;gap:8px;margin-top:8px;padding-top:10px;border-top:1px solid var(--line-soft)}
+  .tb{display:inline-flex;align-items:center;gap:6px;background:var(--card2);border:1px solid var(--line);color:var(--dim);border-radius:9px;padding:7px 12px;cursor:pointer;font-size:12.5px;transition:.15s}
+  .tb:hover{color:var(--tx);border-color:var(--faint)}
+  .tb.blue{color:var(--blue);border-color:#2c3a55}
+  .tb.blue:hover{background:#1c2740}
+  .send{margin-left:auto;display:inline-flex;align-items:center;gap:8px;background:linear-gradient(135deg,var(--acc),#c96844);border:none;color:#181208;font-weight:700;border-radius:10px;padding:9px 18px;cursor:pointer;font-size:13px;transition:.15s}
+  .send:hover{filter:brightness(1.12)}
+  .kbd-row{display:flex;justify-content:space-between;margin-top:8px;font-size:11px;color:var(--faint)}
+  kbd{background:var(--card);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 6px;font-size:10px;color:var(--dim)}
+  /* ── Оверлеї: палітра + порожній стан ── */
+  .overlay{position:fixed;inset:0;background:rgba(8,10,14,.6);backdrop-filter:blur(4px);display:none;align-items:flex-start;justify-content:center;z-index:50}
+  .pal{margin-top:12vh;width:min(560px,92vw);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 24px 80px rgba(0,0,0,.6);overflow:hidden}
+  .pal input{width:100%;background:none;border:none;border-bottom:1px solid var(--line);padding:14px 18px;color:var(--tx);font-size:14px;outline:none}
+  .pal-list{max-height:320px;overflow-y:auto;padding:8px}
+  .pal-it{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:9px;font-size:13px;color:var(--dim);cursor:pointer}
+  .pal-it span{margin-left:auto;font-size:10.5px;color:var(--faint)}
+  .pal-it.on,.pal-it:hover{background:var(--card2);color:var(--tx)}
+  .empty{margin-top:16vh;text-align:center;width:min(620px,92vw)}
+  .empty .mark{width:56px;height:56px;border-radius:16px;background:linear-gradient(135deg,var(--acc),#b3543a);display:flex;align-items:center;justify-content:center;font-weight:800;color:#141414;font-size:22px;margin:0 auto 16px}
+  .empty h2{font-size:19px;margin-bottom:6px}
+  .empty p{color:var(--dim);font-size:13px;margin-bottom:20px}
+  .sugg{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+  .sg{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 16px;font-size:12.5px;color:var(--dim);cursor:pointer;transition:.15s;max-width:190px}
+  .sg:hover{border-color:var(--acc);color:var(--tx);transform:translateY(-2px)}
+  /* ── Тост-сповіщення ── */
+  .toast{position:fixed;top:16px;right:16px;background:var(--card2);border:1px solid #2c4432;color:var(--tx);border-radius:11px;padding:10px 16px;font-size:12.5px;box-shadow:0 10px 30px rgba(0,0,0,.5);opacity:0;transform:translateY(-10px);transition:.3s;z-index:60;pointer-events:none}
+  .toast.show{opacity:1;transform:none}
+  /* ── Статус-рядок ── */
+  .status{display:flex;align-items:center;gap:14px;padding:7px 22px;border-top:1px solid var(--line-soft);background:var(--bg-side);font-size:11.5px;color:var(--faint)}
+  .status .live{display:inline-flex;align-items:center;gap:7px;color:var(--green)}
+  .status .live .d{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 7px rgba(127,216,143,.8);animation:pu 1.6s infinite}
+  .status .r{margin-left:auto;display:flex;gap:14px}
+  .status b{color:var(--dim);font-weight:600}
+  /* ── Панель плану ── */
+  .plan{width:302px;min-width:302px;background:var(--bg-side);border-left:1px solid var(--line);display:flex;flex-direction:column}
+  .plan.hide{display:none}
+  .plan-hd{display:flex;align-items:center;gap:9px;padding:14px 16px;border-bottom:1px solid var(--line-soft);font-size:13px;font-weight:700}
+  .plan-hd .cnt{margin-left:auto;font-size:10.5px;color:var(--faint);font-weight:400}
+  .plan-hd .x{cursor:pointer;color:var(--faint);font-size:12px}
+  .plan-hd .x:hover{color:var(--tx)}
+  .plan-scroll{flex:1;overflow-y:auto;padding:12px}
+  .plan-it{border:1px solid var(--line);border-radius:12px;background:var(--card);margin-bottom:10px;overflow:hidden;cursor:pointer;transition:.15s}
+  .plan-it:hover{border-color:var(--faint)}
+  .plan-it.now{border:1.5px solid var(--green);box-shadow:0 0 0 3px rgba(127,216,143,.12),0 4px 16px rgba(0,0,0,.3)}
+  .plan-it.done{opacity:.55}
+  .plan-it.sel{border-color:var(--blue);box-shadow:0 0 0 2px rgba(110,168,254,.18)}
+  .plan-it .top2{display:flex;align-items:center;gap:10px;padding:10px 12px}
+  .pic{width:30px;height:30px;border-radius:9px;background:#131822;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0}
+  .plan-it.now .pic{border-color:var(--green);background:#15231a}
+  .plan-it .tt{font-size:12.5px;font-weight:600;line-height:1.3}
+  .plan-it .sub2{font-size:10.5px;color:var(--faint);margin-top:2px}
+  .plan-it .st2{margin-left:auto;font-size:11px;flex-shrink:0;color:var(--faint)}
+  .plan-it.done .st2{color:var(--green)}
+  .plan-why{display:none;border-top:1px dashed var(--line-soft);padding:10px 12px;font-size:11.5px;color:var(--dim);font-style:italic;background:#141821}
+  .plan-it.open .plan-why{display:block}
+  .plan-go{margin-top:8px;display:inline-flex;align-items:center;gap:6px;background:var(--card2);border:1px solid var(--line);color:var(--blue);border-radius:8px;padding:5px 10px;font-size:11px;cursor:pointer;font-style:normal}
+  .plan-go:hover{border-color:var(--blue);background:#1c2740}
+  .flash{animation:fl 1.8s ease}
+  @keyframes fl{0%,55%{box-shadow:0 0 0 3px rgba(127,216,143,.6)}100%{box-shadow:none}}
+  /* ── Додавання кроку + варіанти ── */
+  .plan-add{display:flex;gap:6px;margin:2px 0 10px}
+  .plan-add input{flex:1;background:var(--card);border:1px dashed var(--line);border-radius:9px;padding:8px 11px;color:var(--tx);font-size:12px;outline:none}
+  .plan-add input:focus{border-color:var(--acc);border-style:solid}
+  .plan-add button{background:var(--card2);border:1px solid var(--line);color:var(--acc);border-radius:9px;padding:0 13px;cursor:pointer;font-size:15px}
+  .plan-add button:hover{border-color:var(--acc);background:rgba(232,130,90,.08)}
+  .variants{display:flex;flex-direction:column;gap:6px;margin-top:8px;font-style:normal}
+  .var-opt{display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid var(--line);border-radius:9px;background:#141821;font-size:11.5px;color:var(--dim);cursor:pointer;transition:.12s}
+  .var-opt:hover{border-color:var(--faint);color:var(--tx)}
+  .var-opt.on{border-color:var(--green);background:#15231a;color:var(--tx);box-shadow:0 0 0 2px rgba(127,216,143,.12)}
+  .var-opt .rec{margin-left:auto;font-size:9.5px;color:var(--green);border:1px solid #2c4432;border-radius:99px;padding:1px 7px;white-space:nowrap}
+  .var-note{font-size:10px;color:var(--faint);margin-top:7px;font-style:italic}
+  /* ── Прогрес задачі + ETA ── */
+  .taskline{height:3px;background:var(--card2);position:relative;flex-shrink:0}
+  .taskline>span{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,var(--green),var(--yellow));width:42%;transition:width .8s ease;border-radius:0 99px 99px 0}
+  .eta{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--dim);background:var(--card);border:1px solid var(--line);border-radius:99px;padding:4px 11px;white-space:nowrap}
+  .eta b{color:var(--green)}
+  /* ── Вкладки панелі + події ── */
+  .ptabs{display:flex;border-bottom:1px solid var(--line-soft);flex-shrink:0}
+  .pt{flex:1;text-align:center;padding:9px 0;font-size:11.5px;color:var(--faint);cursor:pointer;border-bottom:2px solid transparent;user-select:none}
+  .pt:hover{color:var(--dim)}
+  .pt.on{color:var(--tx);border-bottom-color:var(--acc)}
+  .evt{display:flex;gap:9px;padding:8px 12px;border-bottom:1px solid var(--line-soft);font-size:11.5px;color:var(--dim);align-items:flex-start}
+  .evt .et{font-size:10px;color:var(--faint);white-space:nowrap;margin-top:1px}
+  .evt .ed{width:7px;height:7px;border-radius:50%;margin-top:5px;flex-shrink:0}
+  .evt.tool .ed{background:var(--blue)}
+  .evt.plan .ed{background:var(--yellow)}
+  .evt.err .ed{background:var(--red)}
+  .evt.q .ed{background:var(--green)}
+  /* ── Цикл якості ── */
+  .qloop{position:absolute;bottom:calc(100% - 6px);left:50%;transform:translateX(-50%);width:min(600px,calc(100% - 44px));background:var(--card2);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.5);padding:8px;display:none;z-index:6}
+  .qloop.open{display:block}
+  .q-head{font-size:10.5px;color:var(--faint);padding:4px 12px 6px;text-transform:uppercase;letter-spacing:.8px;display:flex;gap:8px;align-items:center}
+  .q-head .score{margin-left:auto;color:var(--green);font-size:11px;text-transform:none;letter-spacing:0}
+  .q-it{padding:8px 12px;border-radius:8px;font-size:12px;color:var(--dim);cursor:pointer;display:flex;gap:8px;align-items:center}
+  .q-it.on,.q-it:hover{background:#252d3d;color:var(--tx)}
+  .q-it .qn{margin-left:auto;font-size:10px;color:var(--faint);white-space:nowrap}
+  /* ── Logprobs: низька впевненість + авто-факт ── */
+  .lowconf{border-bottom:2px dashed var(--yellow);color:var(--yellow);cursor:help}
+  .autofact{margin:10px 0 4px;background:#141d16;border:1px solid #2c4432;border-radius:10px;padding:9px 12px;font-size:11.5px;color:var(--dim);display:flex;gap:9px;align-items:flex-start;line-height:1.55}
+  .autofact .fic{font-size:14px}
+  .autofact code{font:11px Consolas,monospace;color:var(--green);background:#101a12;border:1px solid #24382a;padding:1px 6px;border-radius:6px}
+  .autofact .res{color:var(--green);font-weight:600}
+  .autofact .cont{display:block;margin-top:5px;font-size:10.5px;color:var(--faint)}
+  /* ── Панель скайлів ── */
+  .seg{display:flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;margin:8px 4px}
+  .seg span{flex:1;text-align:center;padding:7px 6px;font-size:11px;color:var(--dim);cursor:pointer;background:var(--card);user-select:none}
+  .seg span.on{background:var(--acc);color:#161009;font-weight:700}
+  .sk-h{font-size:10px;color:var(--faint);text-transform:uppercase;letter-spacing:.7px;margin:14px 4px 7px}
+  .sk{display:flex;align-items:center;gap:9px;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--card);margin:0 4px 7px;font-size:12px}
+  .sk .sic{font-size:14px}
+  .sk .snm{font-weight:600}
+  .sk .ssub{font-size:10.5px;color:var(--faint);margin-top:1px}
+  .sk .sact{margin-left:auto;font-size:10.5px;color:var(--blue);cursor:pointer;white-space:nowrap;border:1px solid #2c3a55;border-radius:99px;padding:3px 9px}
+  .sk .sact:hover{border-color:var(--blue);background:#1c2740}
+  .sk.prop{border-style:dashed;border-color:#4a4026}
+  .sk.prop .sact{color:var(--green);border-color:#2c4432}
+  .sk.prop .sact:hover{border-color:var(--green);background:#15231a}
+  .mem-note{font-size:11px;color:var(--faint);margin:0 4px 8px;line-height:1.5}
+  .api .chk{display:flex;gap:8px;align-items:flex-start;margin:10px 4px 2px;font-size:11.5px;color:var(--dim);cursor:pointer;text-transform:none;letter-spacing:0}
+  .api .chk input{margin-top:2px}
+  .api .chk small{display:block;color:var(--faint);font-size:10px;margin-top:2px}
+</style>
+</head>
+<body>
+<!-- ═══ Сайдбар ═══ -->
+<div class="side">
+  <div class="brand"><div class="mark">MK</div><div><div class="nm">MK-Harness</div><div class="sub">local agent runner</div></div></div>
+  <div class="side-scroll">
+    <div class="sec-title">Сесії <span style="cursor:pointer" title="Нова сесія">＋</span></div>
+    <div class="sess on">
+      <div class="n">Minecraft-тест <span class="ago run"><span class="spin"></span>виконує</span></div>
+      <div class="m">12 повідомл. · qwen3.6 · ~4.2k ток.</div>
+    </div>
+    <div class="sess">
+      <div class="n">Рефакторинг API <span class="badge">⚠ уваги</span></div>
+      <div class="m">5 повідомл. · LFM2.5 · ~1.8k ток.</div>
+    </div>
+    <div class="sess">
+      <div class="n">Docs-агент <span class="ago">вчора</span></div>
+      <div class="m">3 повідомл. · Bonsai · ~900 ток.</div>
+    </div>
+    <div class="add-sess">＋ Нова сесія <span style="font-size:10px;color:var(--faint)">Ctrl+T</span></div>
+    <div class="sec-title">MCP-сервери</div>
+    <div class="srv"><span class="led"></span> mcp_mock <span class="cnt">3 інстр. · stdio</span></div>
+    <div class="srv"><span class="led off"></span> fs-tools <span class="cnt">вимкнено</span></div>
+  </div>
+  <div class="side-foot">
+    <button class="gear" onclick="this.nextElementSibling.classList.toggle('open')">⚙ API та модель <span class="ar">▾</span></button>
+    <div class="api">
+      <label>Base URL</label><input value="http://127.0.0.1:8080/v1">
+      <label>API key</label><input value="sk-local" type="password">
+      <label>Модель</label><select><option>qwen3.6-27b</option><option>LFM2.5-8b</option><option>Bonsai-4b</option></select>
+      <label>Thinking</label><select><option>medium</option><option>none</option><option>high</option></select>
+      <label class="chk"><input type="checkbox" checked> 🎯 Logprobs-сканування (анти-галюцинації)<small>Висока ентропія → стоп генерації → grep/lsp/сигнатури → точний факт у контекст → продовжити з того самого токена</small></label>
+      <label>Поріг ентропії: <b id="entV" style="color:var(--acc)">35%</b></label><input type="range" min="10" max="90" value="35" oninput="document.getElementById('entV').textContent=this.value+'%'">
+      <label>Режим скайлів та доступів</label>
+      <div class="seg"><span onclick="segPick(this)">Manual</span><span class="on" onclick="segPick(this)">Auto</span></div>
+      <label class="chk"><input type="checkbox"> Manual: запитувати доступи<small>Ручне підтвердження кожної дії над файлами/мережею</small></label>
+      <label class="chk"><input type="checkbox"> Manual: запитувати створення скайлів<small>Пропозиції модульних скайлів для повторюваних дій</small></label>
+    </div>
+  </div>
+</div><!-- ═══ Основна частина ═══ -->
+<div class="main">
+  <div class="taskline" title="Прогрес задачі: 42% · крок 3 з 7"><span></span></div>
+  <div class="top">
+    <div class="t">Minecraft-тест</div>
+    <span class="pill b">qwen3.6-27b</span>
+    <span class="pill y click">🧠 medium ▾</span>
+    <span class="pill"><span class="d"></span>онлайн</span>
+    <span class="ctx"><span class="ctx-bar"><span style="width:13%"></span></span>4.2k / 32k</span>
+    <span class="eta" title="Агент сам оцінює час: темп кроків + залишок плану">⏱ 6:32 · лишилось <b>~4:28</b></span>
+    <span class="pill click" onclick="planToggle()" title="Показати/сховати панель плану">📋 План</span>
+    <span class="pill click sp" onclick="pal()">⌘K Палітра</span>
+    <span class="pill click" onclick="empDemo()">Порожній стан</span>
+  </div>
+  <div class="chat"><div class="wrap">
+    <!-- Помилка з кнопкою «Повторити» -->
+    <div class="row me">
+      <div class="acts"><span class="act" title="Редагувати">✏️</span><span class="act" title="Форк відсюда">🍴</span></div>
+      <div class="av u">👤</div>
+      <div class="card">Запусти <code class="i">cargo test</code> і перевір, що все зелёне.</div>
+    </div>
+    <div class="row bot" data-msg="1">
+      <div class="acts"><span class="act" title="Копіювати">📋</span><span class="act" title="Повторити">🔄</span></div>
+      <div class="av a">🤖</div>
+      <div class="card err-card">
+        <b>Помилка:</b> endpoint <code class="i">127.0.0.1:8080</code> відмовив — connection refused.
+        <div class="err-actions">
+          <button class="tb">🔄 Повторити</button>
+          <button class="tb">⚙ Перевірити API</button>
+        </div>
+      </div>
+    </div>
+    <!-- Успішний запуск з «подумало» + тули -->
+    <div class="row me">
+      <div class="acts"><span class="act" title="Редагувати">✏️</span><span class="act" title="Форк відсюда">🍴</span></div>
+      <div class="av u">👤</div>
+      <div class="card">Ок, спробуй ще раз. Прикріпив два скріншоти для контексту.</div>
+    </div>
+    <div class="think-sec" onclick="this.classList.toggle('open')">🧠 Думало 3.2с · натисни, щоб показати</div>
+    <div class="think-body">Користувач хоче тести. Спочатку перевірю стан репо, потім запущу cargo test, якщо будут падіння — Analysis по файлах…</div>
+    <div class="row bot">
+      <div class="acts"><span class="act" title="Копіювати">📋</span><span class="act" title="Повторити">🔄</span><span class="act" title="Форк">🍴</span></div>
+      <div class="av a">🤖</div>
+      <div class="card">Запускаю перевірку. Спершу подивлюсь, що змінилось у репо:</div>
+    </div>
+    <div class="tools open" id="tsec" data-msg="3">
+      <div class="hd" onclick="document.getElementById('tsec').classList.toggle('open')">
+        <span class="ar">▶</span>🔧 Виклики тулів · <span class="ok">2/2 ✓</span> · <span class="run">⏳ bash виконується…</span>
+        <span class="hint">згорнути ▴</span>
+      </div>
+      <div class="bd">
+        <div class="tl" onclick="planSel(1)" title="Показати у плані"><div class="ic">📂</div><div><div class="nm">git status</div><div class="dt">2 змінених файли: gui.rs, agent.rs</div></div><div class="st">✓ 0.2с</div></div>
+        <div class="tl" onclick="planSel(2)" title="Показати у плані"><div class="ic">🔍</div><div><div class="nm">grep</div><div class="dt">«todo! macros» · 3 знайдено</div></div><div class="st">✓ 0.1с</div></div>
+        <div class="tl" onclick="planSel(3)" title="Показати у плані"><div class="ic">💻</div><div><div class="nm">bash</div><div class="dt">cargo test -- --nocapture · виконується…</div></div><div class="st"><span class="spin"></span></div></div>
+      </div>
+    </div>
+    <!-- Logprobs-сканування: низька впевненість → авто-інтроспекція -->
+    <div class="row bot" data-msg="6">
+      <div class="acts"><span class="act" title="Копіювати">📋</span><span class="act" title="Повторити">🔄</span></div>
+      <div class="av a">🤖</div>
+      <div class="card">Тоді додам метод <span class="lowconf" title="ентропія 71% — модель «вгадувала» назву">build_server_profile</span>
+        <div class="autofact">
+          <span class="fic">⚡</span>
+          <div>ентропія 71% &gt; порога 35% → <b>стоп генерації</b> на токені <code>_profile</code><br>
+          🔎 авто-перевірка: grep «build_server*» → <span class="res">не знайдено</span> · fuzzy-пошук: <code>build_session(&amp;Config)</code> (src/agent.rs:88)<br>
+          💡 точний факт вставлено в контекст · <span class="res">продовжено з того самого токена</span>
+          <span class="cont">модель тепер бачить сигнатуру — вгадати більше не може</span></div>
+        </div>
+        …отже, метод <code class="i">build_session</code> уже існує — беру його замість вигаданого.
+      </div>
+    </div>
+    <div class="typing" data-msg="5">
+      <div class="av a">🤖</div>
+      <div class="card">✍ Аналізую вивід тестів… <span class="cur"></span>
+        <button class="tb stop">■ Зупинити <kbd>Esc</kbd></button>
+      </div>
+    </div>
+  </div></div>  <!-- ── Композер ── -->
+  <div class="comp"><div class="comp-in">
+    <div class="queue">⏳ У черзі: «а тепер додай README» — піде після поточного кроку <span class="x" title="Прибрати з черги">✕</span></div>
+    <div class="slash open">
+      <div class="sl on"><b>/compact</b> стиснути контекст (агент сам стисне історію)</div>
+      <div class="sl"><b>/model</b> змінити модель для цієї сесії</div>
+      <div class="sl"><b>/think</b> рівень мислення: none · low · medium · high</div>
+      <div class="sl"><b>/clear</b> очистити історію сесії</div>
+    </div>
+    <div class="chips">
+      <span class="chip">🖼 screenshot.png <span class="x">✕</span></span>
+      <span class="chip">🖼 diagram.png <span class="x">✕</span></span>
+      <span class="chip add" title="Або просто вставяй/перетягуй зображення">＋ Медіа · Ctrl+V / drag-drop</span>
+    </div>
+    <div class="qloop" id="qloop">
+      <div class="q-head">🔁 Цикл якості · ітерація 2/3 <span class="score">оцінка: 62 → 84 ↑</span></div>
+      <div class="q-it on" onclick="qPick(this)">✅ Ти впевнений, що цей код не просто накиданий як попало? Він якісний, структурований, простий і зрозумілий людині?<span class="qn">пресет 1</span></div>
+      <div class="q-it" onclick="qPick(this)">🔍 Перевір код з іншої точки зору — ніби ти ревьюїш колегі.<span class="qn">пресет 2</span></div>
+      <div class="q-it" onclick="qPick(this)">✂️ Знайди найслабше місце і спрости код до мінімуму.<span class="qn">пресет 3</span></div>
+      <div class="q-it" onclick="qPick(this)">🛑 Досить — результат уже добрий (зупинити цикл)<span class="qn">дія</span></div>
+    </div>
+    <div class="box">
+      <textarea placeholder="Запит агенту…  ·  / — команди  ·  @ — файли">Перевір ще раз після завершення тестів</textarea>
+      <div class="toolbar">
+        <button class="tb" title="Прикріпити зображення">📎</button>
+        <button class="tb blue" title="Стиснути контекст і працювати поки не ідеально">⚙ Комплексна робота</button>
+        <button class="tb" onclick="qloopToggle()" title="Повторити промпт кілька разів для якості коду">🔁 Якість <span style="color:var(--green);font-size:10px">62→84</span></button>
+        <button class="tb" title="Рівень мислення">🧠 medium ▾</button>
+        <button class="send">➤ Надіслати</button>
+      </div>
+    </div>
+    <div class="kbd-row">
+      <span><kbd>Enter</kbd> надіслати · <kbd>Shift+Enter</kbd> рядок · <kbd>Ctrl+Enter</kbd> комплексна · <kbd>Esc</kbd> стоп · <kbd>Ctrl+K</kbd> палітра</span>
+      <span>48 знаків ≈ 12 токенів</span>
+    </div>
+  </div></div>
+  <!-- ── Статус ── -->
+  <div class="status">
+    <span class="live"><span class="d"></span>робота</span>
+    <span>сесія: <b>Minecraft-тест</b></span>
+    <span>модель: <b>qwen3.6-27b</b></span>
+    <span>історія: <b>12</b></span>
+    <div class="r"><span>черга: <b>1</b></span><span>токени: <b>~4.2k</b></span><span>MCP: <b>1 ✓</b></span><span>🎯 поріг: <b style="color:var(--green)">35%</b></span><span>крок: <b>7/40</b></span></div>
+  </div>
+</div><!-- /main -->
+
+<!-- ═══ Панель плану (революційна) ═══ -->
+<div class="plan" id="plan">
+  <div class="plan-hd">📋 План роботи <span class="cnt">2/5 · крок 3</span><span class="x" onclick="planToggle()" title="Сховати панель">✕</span></div>
+  <div class="ptabs">
+    <span class="pt on" onclick="ptab(0)">📋 План</span>
+    <span class="pt" onclick="ptab(1)">📡 Події <span style="color:var(--acc)">●</span></span>
+    <span class="pt" onclick="ptab(2)">🧩 Скайли</span>
+  </div>
+  <div class="plan-scroll" id="planPane">
+    <div class="plan-it done" data-n="1" onclick="planOpen(this)">
+      <div class="top2"><div class="pic">📂</div><div><div class="tt">Огляд репозиторію</div><div class="sub2">git status · 2 файли змінено</div></div><div class="st2">✓</div></div>
+      <div class="plan-why">Потрібно зрозуміти, що вже змінене, щоб не втратити роботу. Стан: змінено gui.rs та agent.rs — безпечно продовжувати.
+        <br><button class="plan-go" onclick="event.stopPropagation();planGo(1)">→ перейти до виконання</button></div>
+    </div>
+    <div class="plan-it done" data-n="2" onclick="planOpen(this)">
+      <div class="top2"><div class="pic">🔍</div><div><div class="tt">Пошук проблемних місць</div><div class="sub2">grep «todo!» · 3 знайдено</div></div><div class="st2">✓</div></div>
+      <div class="plan-why">макроси todo! — кандидат на паніку під час виконання; перевірю кожен перед запуском тестів.
+        <br><button class="plan-go" onclick="event.stopPropagation();planGo(2)">→ перейти до виконання</button></div>
+    </div>
+    <div class="plan-it now open" data-n="3" onclick="planOpen(this)">
+      <div class="top2"><div class="pic">🧪</div><div><div class="tt">Запуск cargo test</div><div class="sub2">виконується… 1.4с</div></div><div class="st2"><span class="spin"></span></div></div>
+      <div class="plan-why">Гоню повний набір тестів з --nocapture, щоб бачити живий вивід. Якщо щось впаде — активується пункт «Виправлення падінь».
+        <br><button class="plan-go" onclick="event.stopPropagation();planGo(3)">→ перейти до виконання</button></div>
+    </div>
+    <div class="plan-it open" data-n="3b">
+      <div class="top2"><div class="pic">🔀</div><div><div class="tt">Вибір стратегії</div><div class="sub2">агент пропонує 3 варіанти · обери один</div></div><div class="st2" style="color:var(--yellow)">⚠</div></div>
+      <div class="plan-why">Якщо після кроку 3 будуть падіння — агент запропонував кілька шляхів. Обери варіант (або додай свій через поле «＋» внизу).
+        <div class="variants">
+          <div class="var-opt on" onclick="varPick(this)">🅰 Виправити код точково <span class="rec">рекомендовано</span></div>
+          <div class="var-opt" onclick="varPick(this)">🅱 Ізолювати складні тести (quarantine)</div>
+          <div class="var-opt" onclick="varPick(this)">🅲 Спитати мене, як виправляти</div>
+        </div>
+        <div class="var-note">Варіанти генерує сам агент (tool plan_variants) — ти лише обираєш; план одразу оновлюється.</div>
+      </div>
+    </div>
+    <div class="plan-it" data-n="4" onclick="planOpen(this)">
+      <div class="top2"><div class="pic">🛠</div><div><div class="tt">Виправлення падінь</div><div class="sub2">очікує · залежить від кроку 3</div></div><div class="st2">…</div></div>
+      <div class="plan-why">Буде виконано, ТІЛЬКИ якщо після кроку 3 будуть червоні тести. Інакше — пропускається автоматично.
+        <br><button class="plan-go" onclick="event.stopPropagation();planGo(4)">→ перейти до виконання</button></div>
+    </div>
+    <div class="plan-it" data-n="5" onclick="planOpen(this)">
+      <div class="top2"><div class="pic">✅</div><div><div class="tt">Підсумок і звіт</div><div class="sub2">очікує</div></div><div class="st2">…</div></div>
+      <div class="plan-why">Фінальний звіт: що зроблено, які тести зелені, чи потрібні ще дії від користувача.
+        <br><button class="plan-go" onclick="event.stopPropagation();planGo(5)">→ перейти до виконання</button></div>
+    </div>
+    <div class="plan-add">
+      <input id="planInp" placeholder="＋ Напиши, що додати до плану… (Enter)" onkeydown="if(event.key==='Enter')planAdd()">
+      <button onclick="planAdd()" title="Додати крок у план">＋</button>
+    </div>
+  </div>
+  <div class="plan-scroll" id="evtPane" style="display:none">
+    <div class="evt q"><span class="ed"></span><span class="et">12:04</span>якість: 62 → 84 · цикл 2/3</div>
+    <div class="evt tool"><span class="ed"></span><span class="et">12:03</span>тул bash · cargo test · 1.4с ✓</div>
+    <div class="evt plan"><span class="ed"></span><span class="et">12:02</span>план: крок 3 активано</div>
+    <div class="evt err"><span class="ed"></span><span class="et">12:01</span>endpoint refused · retry 1/3</div>
+    <div class="evt plan"><span class="ed"></span><span class="et">12:00</span>план: крок 2 завершено ✓</div>
+    <div class="evt tool"><span class="ed"></span><span class="et">11:59</span>тул grep · 3 знайдено ✓</div>
+    <div class="evt q"><span class="ed"></span><span class="et">11:58</span>якість: baseline 62 · цикл не запущено</div>
+  </div>
+  <div class="plan-scroll" id="skPane" style="display:none">
+    <div class="seg" style="margin-top:0"><span onclick="segPick(this)">Manual · питати</span><span class="on" onclick="segPick(this)">Auto · автоматично</span></div>
+    <div class="sk-h">🌍 Глобальні скайли · папка харнеса</div>
+    <div class="sk"><span class="sic">🌍</span><div><div class="snm">code-review</div><div class="ssub">ревью дифу · доступний у всіх сесіях</div></div><span class="sact">✓ встановлено</span></div>
+    <div class="sk prop"><span class="sic">💡</span><div><div class="snm">cargo-safe-test</div><div class="ssub">агент пропонує: ти 3 сесії поспіль робиш те саме</div></div><span class="sact">＋ Додати</span></div>
+    <div class="sk prop"><span class="sic">💡</span><div><div class="snm">commit-message</div><div class="ssub">conventional commits · корисно скрізь</div></div><span class="sact">＋ Додати</span></div>
+    <div class="sk-h">📁 Локальні скайли · .mk/skills/ цього проєкту</div>
+    <div class="sk"><span class="sic">🧪</span><div><div class="snm">run-tests</div><div class="ssub">cargo test + фільтр fall · 📜 scripts/test.sh</div></div><span class="sact">змінити</span></div>
+    <div class="sk"><span class="sic">🚀</span><div><div class="snm">deploy-staging</div><div class="ssub">3 кроки · 📜 scripts/deploy.sh · 🔒 потрібен доступ</div></div><span class="sact">змінити</span></div>
+    <div class="sk-h">🧠 Пам'ять проєкту · .mk/memory/ (RAG)</div>
+    <div class="mem-note">Агент пише сюди висновки структуровано — наступні сесії читають тільки потрібне, менше токенів.</div>
+    <div class="sk"><span class="sic">📄</span><div><div class="snm">2026-06-19-архітектура.md</div><div class="ssub">модулі, інваріанти, відомі пастки</div></div><span class="sact">відкрити</span></div>
+    <div class="sk"><span class="sic">📄</span><div><div class="snm">2026-06-18-рішення.md</div><div class="ssub">чому обрано ureq замість reqwest</div></div><span class="sact">відкрити</span></div>
+    <div class="sk prop"><span class="sic">＋</span><div><div class="snm">Системний промпт</div><div class="ssub">додати свій у список проєкту</div></div><span class="sact">＋ Додати</span></div>
+  </div>
+</div>
+
+<!-- ═══ Оверлей: командна палітра (Ctrl+K) ═══ -->
+<div class="overlay" id="pal" onclick="if(event.target===this)pal()">
+  <div class="pal">
+    <input placeholder="Пошук сесій та дій…" autofocus>
+    <div class="pal-list">
+      <div class="pal-it on">🟠 Minecraft-тест <span>сесія · Ctrl+1</span></div>
+      <div class="pal-it">🔵 Рефакторинг API <span>сесія · Ctrl+2</span></div>
+      <div class="pal-it">＋ Нова сесія <span>дія · Ctrl+T</span></div>
+      <div class="pal-it">⚙ Комплексна робота <span>дія · Ctrl+Enter</span></div>
+      <div class="pal-it">🧠 Змінити thinking <span>дія</span></div>
+      <div class="pal-it">🗑 Архівувати сесії <span>дія</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ Оверлей: порожній стан ═══ -->
+<div class="overlay" id="emp" onclick="if(event.target===this)empDemo()">
+  <div class="empty">
+    <div class="mark">MK</div>
+    <h2>Нова сесія</h2>
+    <p>Опиши задачу — агент виконає її крок за кроком, з тулами та MCP.</p>
+    <div class="sugg">
+      <div class="sg">🧹 Зроби код-ревью останнього коміту</div>
+      <div class="sg">🧪 Запусти тести і виправ падаючі</div>
+      <div class="sg">📄 Напиши README для проєкту</div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ Тост ═══ -->
+<div class="toast" id="toast">✓ Фонову задачу завершено · «Рефакторинг API»</div>
+
+<script>
+  function pal(){const p=document.getElementById('pal');p.style.display=p.style.display==='flex'?'none':'flex'}
+  function empDemo(){const e=document.getElementById('emp');e.style.display=e.style.display==='flex'?'none':'flex'}
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){document.getElementById('pal').style.display='none';document.getElementById('emp').style.display='none'}
+    if(e.ctrlKey&&e.key.toLowerCase()==='k'){e.preventDefault();pal()}
+  });
+  setTimeout(()=>{const t=document.getElementById('toast');t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3800)},1200);
+  function planToggle(){document.getElementById('plan').classList.toggle('hide')}
+  function planOpen(el){const was=el.classList.contains('open');document.querySelectorAll('.plan-it.open').forEach(x=>x.classList.remove('open'));if(!was)el.classList.add('open')}
+  function planSel(n){document.querySelectorAll('.plan-it').forEach(x=>x.classList.toggle('sel',x.dataset.n===String(n)))}
+  function planGo(n){
+    const tls=document.querySelectorAll('.tl');
+    const t=(n<=3)?tls[n-1]:document.querySelector('.typing');
+    if(!t)return;
+    t.scrollIntoView({behavior:'smooth',block:'center'});
+    t.classList.remove('flash');void t.offsetWidth;t.classList.add('flash');
+    planSel(n);
+  }
+  function planAdd(){
+    const i=document.getElementById('planInp');const v=i.value.trim();if(!v)return;
+    const d=document.createElement('div');d.className='plan-it';d.dataset.n=String(Date.now());
+    d.onclick=function(){planOpen(d)};
+    d.innerHTML='<div class="top2"><div class="pic">✏️</div><div><div class="tt"></div><div class="sub2">додано тобою · очікує</div></div><div class="st2">…</div></div><div class="plan-why">Крок додано вручну — агент виконає його в черзі після поточних кроків.<br><button class="plan-go" onclick="event.stopPropagation();planGo(99)">→ перейти до виконання</button></div>';
+    d.querySelector('.tt').textContent=v;
+    const add=i.closest('.plan-add');add.parentNode.insertBefore(d,add);
+    i.value='';d.classList.add('open');
+  }
+  function varPick(el){el.parentNode.querySelectorAll('.var-opt').forEach(x=>x.classList.remove('on'));el.classList.add('on')}
+  function ptab(i){document.querySelectorAll('.pt').forEach((x,j)=>x.classList.toggle('on',j===i));['planPane','evtPane','skPane'].forEach((id,j)=>{document.getElementById(id).style.display=(j===i)?'block':'none'})}
+  function segPick(el){el.parentNode.querySelectorAll('span').forEach(x=>x.classList.remove('on'));el.classList.add('on')}
+  function qloopToggle(){document.getElementById('qloop').classList.toggle('open')}
+  function qPick(el){el.parentNode.querySelectorAll('.q-it').forEach(x=>x.classList.remove('on'));el.classList.add('on')}
+  // Жива стрічка подій (демо): нові події кожні 5с
+  const _evts=[['q','якість: 84 → 91 · цикл 3/3'],['tool','тул bash · cargo test · 2.1с ✓'],['plan','скайл run-tests активовано (auto)'],['plan','план: крок 4 завершено ✓'],['q','logprobs: entropia 12% · ок'],['q','якість: 91 → 96 · фінально'],['tool','тул read · agent.rs · 0.3с ✓']];
+  let _ei=0;
+  setInterval(()=>{const t=new Date();const hh=String(t.getHours()).padStart(2,'0'),mm=String(t.getMinutes()).padStart(2,'0');const ev=_evts[_ei%_evts.length];_ei++;const d=document.createElement('div');d.className='evt '+ev[0];d.innerHTML='<span class="ed"></span><span class="et">'+hh+':'+mm+'</span>'+ev[1];const p=document.getElementById('evtPane');p.insertBefore(d,p.firstChild);if(p.children.length>30)p.removeChild(p.lastChild)},5000);
+</script>
+</body>
+</html>
