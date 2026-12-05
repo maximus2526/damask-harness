@@ -82,3 +82,10 @@
 ## Крок 12. Фінал v3
 - `cargo test --release`, `cargo build --release`, smoke, git commit, статус PLAN.
 Доказ: вивід тестів 0 failed + ls exe + tasklist. ~4 хв
+
+## Стан v3 (частково, дедлайн 01:10)
+- [x] Крок 9: стрімінг — `stream_chat` з SSE-дельтами, `AgentEvent::Delta`, живий буфер `live` у GUI (`✍ …▌`), wrapper-калбек у воркері (tx.clone). 25 тестів + 1 інтеграційний — GREEN.
+- [x] Крок 11 (частково): статус-рядок (стан/сесія/історія) у нижній панелі.
+- [ ] Крок 10: markdown (egui_extras) + bubbles — не встиг (HRTB-блок з'їв час).
+- [ ] Крок 11 (залишок): CollapsingHeader для тул-викликів, Ctrl+Enter/Esc.
+- Реліз: `target/release/mk-harness.exe` 5 260 288 B, smoke OK. Коміти: `ee4359c`, `63a6632`.
