@@ -54,3 +54,31 @@
       «🔌 Показати MCP-тули» (огляд увімкнених серверів у лог); `cargo test` → 24+1 passed.
 - [x] Крок 7: `cargo test --release` → 24 passed + 1 integration; release-білд
       `target/release/mk-harness.exe` = 5 259 776 bytes; smoke PID 29100 (~69 MB); git commit.
+
+# PLAN v3 — GUI рівня pi-gui / Claude Code (дедлайн 01:10)
+
+## Крок 8. План v3 (цей розділ)
+Доказ: `tail PLAN.md`. ~2 хв
+
+## Крок 9. Стрімінг відповіді в реальному часі
+- `stream_chat(..., on_delta: &mut dyn FnMut(String))` — дельти з feed_sse.
+- `ChatFn` отростягає 4-й параметр-коlexer; `run_turn` прокидає `AgentEvent::Delta`.
+- GUI: живий буфер «печатается…» у чаті, фінал = остаточне повідомлення.
+- Тест: `stream_delta_callback_receives_chunks` (SSE-рядки напряму через feed_sse-подібний шлях)
+  + існуючі агент-тести.green.
+Доказ: `cargo test` → 25+ passed. ~5 хв
+
+## Крок 10. Markdown + візуальні бабли
+- egui_extras::Markdown для асистент-повідомлень (код-блоки моноширинно).
+- Бабли: юзер (праворуч/акцент), асистент (ліворуч), системні/помилки — червоним.
+Доказ: `cargo check` чистий + smoke. ~3 хв
+
+## Крок 11. Тул-кол-секції + статус-бар + клавіші
+- Інструменти групувати в `CollapsingHeader` «🔧 виклики тулів» (не звалювати в лог).
+- Статус-бар: сесія • модель • мислення • кроки (з Status-подій).
+- Ctrl+Enter → Комплексна робота; Esc — очистити ввід.
+Доказ: `cargo check` + smoke. ~4 хв
+
+## Крок 12. Фінал v3
+- `cargo test --release`, `cargo build --release`, smoke, git commit, статус PLAN.
+Доказ: вивід тестів 0 failed + ls exe + tasklist. ~4 хв

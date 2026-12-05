@@ -20,6 +20,8 @@ pub struct MkApp {
     history: Vec<Message>,
     log: Vec<String>,
     input: String,
+    /// Живий стрімінг-буфер поточної відповіді.
+    live: String,
     /// Шляхи прикріплених медіафайлів (до наступного send).
     attach: Vec<String>,
     view: View,
@@ -50,6 +52,7 @@ impl MkApp {
             history,
             log: Vec::new(),
             input: String::new(),
+            live: String::new(),
             attach: Vec::new(),
             view: View::Idle,
             rx: None,
@@ -81,7 +84,11 @@ impl MkApp {
                                 self.log.push(format!("✓ {name}: {}", short(&out, 300)))
                             }
                             AgentEvent::Assistant(text) => {
+                                self.live.clear();
                                 self.history.push(Message::user(&format!("🤖 {text}")));
+                            }
+                            AgentEvent::Delta(d) => {
+                                self.live.push_str(&d);
                             }
                             AgentEvent::Compacted(n) => {
                                 self.log.push(format!("🗜 стиснено контекст: {n} повідомл."))
@@ -95,6 +102,7 @@ impl MkApp {
                                 keep = true;
                             }
                             AgentEvent::Done | AgentEvent::ComplexDone | AgentEvent::Error(_) => {
+                                self.live.clear();
                                 if let AgentEvent::Error(e) = ev {
                                     self.error = e;
                                 }
@@ -170,13 +178,30 @@ impl MkApp {
             let mut on = |e: AgentEvent| {
                 let _ = tx.send(e);
             };
+            // wrapper: кожен delta-шматок летить у головний канал живо (стрімінг у GUI)
+            let tx2 = tx.clone();
+            let chat = move |
+                t: &crate::openai::ChatTarget,
+                m: &[crate::openai::Message],
+                tools: Option<Vec<crate::openai::ToolDef>>,
+            | -> Result<(String, Vec<crate::openai::ToolCall>), String> {
+                let tx3 = tx2.clone();
+                crate::openai::stream_chat(
+                    t,
+                    m,
+                    tools,
+                    Some(&mut move |d: String| {
+                        let _ = tx3.send(AgentEvent::Delta(d));
+                    }),
+                )
+            };
             let res = match minutes {
                 Some(_) => agent::run_complex(
                     &target, &cfg, &mut hist, &text, &images, deadline,
-                    &crate::openai::stream_chat, &mut on,
+                    &chat, &mut on,
                 ),
-                None => agent::run_turn_net(
-                    &target, &cfg, &mut hist, &text, &images, &mut on,
+                None => agent::run_turn(
+                    &target, &cfg, &mut hist, &text, &images, &chat, &mut on,
                 ),
             };
             let _ = tx.send(AgentEvent::HistorySync(hist));
@@ -548,6 +573,10 @@ fn short(s: &str, n: usize) -> String {
                 }
                 for l in self.log.clone() {
                     ui.colored_label(egui::Color32::DARK_GRAY, l);
+                }
+                if !self.live.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::LIGHT_GRAY, format!("✍ {}▌", self.live));
                 }
             });
         });

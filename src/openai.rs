@@ -251,6 +251,7 @@ pub fn stream_chat(
     t: &ChatTarget,
     messages: &[Message],
     tools: Option<Vec<ToolDef>>,
+    mut on_delta: Option<&mut dyn FnMut(String)>,
 ) -> Result<(String, Vec<ToolCall>), String> {
     let url = format!("{}/chat/completions", t.api.base_url.trim_end_matches('/'));
     let body = serde_json::to_string(&ChatRequest::from(t, messages, tools)).unwrap();
@@ -268,6 +269,7 @@ pub fn stream_chat(
         .map_err(|e| format!("Помилка запиту до {}: {e}", t.api.base_url))?;
     let mut reader = BufReader::new(resp.into_reader());
     let mut acc = StreamAccumulator::default();
+    let mut last = 0usize;
     let mut line = String::new();
     loop {
         line.clear();
@@ -277,6 +279,12 @@ pub fn stream_chat(
             break;
         }
         feed_sse(&mut acc, &line);
+        if let Some(cb) = on_delta.as_deref_mut() {
+            if acc.content.len() > last {
+                cb(acc.content[last..].to_string());
+                last = acc.content.len();
+            }
+        }
     }
     let calls = acc.into_tool_calls();
     Ok((acc.content, calls))

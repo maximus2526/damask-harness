@@ -19,6 +19,8 @@ pub enum AgentEvent {
     ComplexDone,
     /// Фінальна історія сесії — GUI зберігає її в конфіг.
     HistorySync(Vec<Message>),
+    /// Часткова відповідь у реальному часі (стрімінг).
+    Delta(String),
     Error(String),
 }
 
@@ -188,7 +190,10 @@ pub fn run_turn_net(
     images: &[String],
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<(), String> {
-    run_turn(t, cfg, history, user_input, images, &openai::stream_chat, on_event)
+    let mut chat = |t: &openai::ChatTarget, m: &[Message], tools: Option<Vec<openai::ToolDef>>| {
+        openai::stream_chat(t, m, tools, None)
+    };
+    run_turn(t, cfg, history, user_input, images, &chat, on_event)
 }
 
 /// Системний промпт + стислі MCP-інструкції (енергія токенів).
@@ -325,22 +330,17 @@ mod tests {
     fn loop_runs_tools_then_finishes() {
         let cfg = Config { max_steps: 5, ..Default::default() };
         let mut history = vec![Message::system("s")];
-        let chat = {
-            let script = std::cell::RefCell::new(std::collections::VecDeque::from(vec![
-                (
-                    String::new(),
-                    vec![ToolCall {
-                        id: "c1".into(),
-                        name: "write".into(),
-                        arguments: r#"{"path":"mk_test_agent.txt","content":"ok"}"#.into(),
-                    }],
-                ),
-                (String::from("готово"), vec![]),
-            ]));
-            move |_t: &openai::ChatTarget, _m: &[Message], _tools| {
-                script.borrow_mut().pop_front().ok_or("скрипт закінчився".to_string())
-            }
-        };
+        let chat = scripted(vec![
+            (
+                String::new(),
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "write".into(),
+                    arguments: r#"{"path":"mk_test_agent.txt","content":"ok"}"#.into(),
+                }],
+            ),
+            (String::from("готово"), vec![]),
+        ]);
         let api = cfg.api.clone();
         let target = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Medium };
         let mut events = Vec::new();
@@ -422,9 +422,24 @@ mod tests {
 
     fn scripted(responses: Vec<(String, Vec<ToolCall>)>) -> impl Fn(&openai::ChatTarget, &[Message], Option<Vec<openai::ToolDef>>) -> Result<(String, Vec<ToolCall>), String> {
         let script = std::cell::RefCell::new(std::collections::VecDeque::from(responses));
-        move |_t, _m, _tools| {
+        move |_t: &openai::ChatTarget, _m: &[Message], _tools| {
             script.borrow_mut().pop_front().ok_or("скрипт закінчився".to_string())
         }
+    }
+
+    #[test]
+    fn run_turn_streams_and_finishes() {
+        // Дельта-шматки емітує wrapper у GUI (він же викликає stream_chat з колбеком);
+        // тут перевіряємо, що run_turn коректно доводить історію до фіналу.
+        let cfg = Config::default();
+        let chat = scripted(vec![("фінал".to_string(), vec![])]);
+        let api = cfg.api.clone();
+        let target = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::None };
+        let mut history = vec![Message::system("s")];
+        let mut events = Vec::new();
+        run_turn(&target, &cfg, &mut history, "привіт", &[], &chat, &mut |e| events.push(e)).unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done)));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Assistant(t) if t == "фінал")));
     }
 
     #[test]
