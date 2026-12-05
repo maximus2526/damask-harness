@@ -304,6 +304,13 @@
   .cmx-res.open{display:block}
   .cmx-res b{color:var(--green);font-size:15px}
   .cmx-ft{display:flex;gap:10px;padding:14px 18px;align-items:center}
+  .fill{display:flex;gap:8px;font-size:11.5px;color:var(--dim);padding:4px 0;cursor:pointer;align-items:flex-start}
+  .fill code{font:10.5px Consolas,monospace;color:var(--blue)}
+  .idea{display:flex;gap:10px;align-items:center;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--card);margin-bottom:7px;font-size:12px;cursor:pointer}
+  .idea.on{border-color:#2c4432;background:#141d16}
+  .idea .snm{font-weight:600}
+  .idea .ssub{font-size:10.5px;color:var(--faint);margin-top:1px}
+  .idea .sact{margin-left:auto;font-size:10.5px;color:var(--green);border:1px solid #2c4432;border-radius:99px;padding:3px 9px;white-space:nowrap;cursor:pointer}
 </style>
 </head>
 <body>
@@ -447,6 +454,7 @@
       <div class="toolbar">
         <button class="tb" title="Прикріпити зображення">📎</button>
         <button class="tb blue" onclick="cmxOpen()" title="Повний цикл: План → Виконання → Перевірка → Якість → Реліз">⚙ Комплексна робота</button>
+        <button class="tb" onclick="aiOpen()" title="ШІ аналізує конкурентів і критичні прогалини → ідеї">🤖 Покращення</button>
         <button class="tb" onclick="qloopToggle()" title="Повторити промпт кілька разів для якості коду">🔁 Якість <span style="color:var(--green);font-size:10px">62→84</span></button>
         <button class="tb" title="Рівень мислення">🧠 medium ▾</button>
         <button class="send">➤ Надіслати</button>
@@ -580,7 +588,8 @@
     <div class="cmx-hd">⚙ Комплексна робота <span class="sub">План → Виконання → Перевірка → Якість → Реліз</span><span class="x" onclick="cmxClose()" title="Закрити (Esc)">✕</span></div>
     <div class="cmx-task">Задача: <b>«Зробити тест для Minecraft-агента і випустити реліз»</b> · сесія Minecraft-тест</div>
     <div class="cmx-opts">
-      <label>Часовий бюджет <input value="30"> хв (0 = без ліміту)</label>
+      <div class="seg" style="margin:0"><span class="on" onclick="cmxMode(this,0)">Звичайний · до 100% плану</span><span onclick="cmxMode(this,1)">По часу</span></div>
+      <label id="cmxBud" style="display:none">Час <input value="30"> хв</label>
       <label>Поріг якості <input value="90"> /100</label>
       <label><input type="checkbox" checked> авто-тести після кожного кроку</label>
     </div>
@@ -592,10 +601,40 @@
       <div class="cmx-st"><span class="sic">🔁</span><div><div class="snm">4 · Якість</div><div class="ssub">цикл самоперегляду · поріг 90</div></div><span class="sst">очікує</span></div>
       <div class="cmx-st"><span class="sic">🚀</span><div><div class="snm">5 · Реліз</div><div class="ssub">build --release + smoke + commit</div></div><span class="sst">очікує</span></div>
     </div>
+    <div id="cmxFill" style="display:none;padding:10px 18px;border-bottom:1px solid var(--line-soft)">
+      <div class="sk-h" style="margin:0 0 7px">🧹 Хвіст часу заповнюється корисними задачами</div>
+      <label class="fill"><input type="checkbox" checked> Якість: самоперегляд + спрощення коду</label>
+      <label class="fill"><input type="checkbox" checked> Тестування: +10 edge-кейсів, стрес-прогони</label>
+      <label class="fill"><input type="checkbox" checked> Стабільність: повторні запуски, витоки пам'яті</label>
+      <label class="fill"><input type="checkbox" checked> Аналіз конкурентів: що в них є, чого бракує нам</label>
+      <label class="fill"><input type="checkbox"> Маркетинг: позиціонування, аудиторія, опис</label>
+      <label class="fill"><input type="checkbox" checked> Повне документування проєкту (README, API, архітектура)</label>
+      <div class="ssub" style="margin-top:6px">Результати → окрема папка <code>docs/improvements/</code></div>
+    </div>
     <div class="cmx-res" id="cmxRes"><b>Релізний результат: 100%</b> 🎉<br>тести 27/27 ✓ · якість 94/100 · exe 5.3 MB · commit d7c3ea6 · час 12:41</div>
     <div class="cmx-ft">
       <button class="send" id="cmxGo" onclick="cmxRun()">▶ Запустити цикл</button>
       <button class="stop" onclick="cmxClose()">⏹ Стоп</button>
+      <span style="margin-left:auto;font-size:11px;color:var(--faint)">Esc — закрити</span>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ Покращення по ідеях ШІ ═══ -->
+<div class="cmx-back" id="aiBack" onclick="if(event.target===this)aiClose()">
+  <div class="cmx">
+    <div class="cmx-hd">🤖 Автоматичне покращення <span class="sub">ШІ аналізує: конкуренти · критичні прогалини · маркетинг</span><span class="x" onclick="aiClose()" title="Закрити (Esc)">✕</span></div>
+    <div class="cmx-task">Аналіз проєкту «Minecraft-тест» · конкуренти: pi-gui, Claude Code, aider · <b id="aiCount">обрано 3</b></div>
+    <div id="aiList" style="padding:10px 18px;max-height:320px;overflow-y:auto">
+      <div class="idea on" onclick="ideaToggle(this)"><span class="sic">🔴</span><div><div class="snm">Критично: немає оновлень залежностей</div><div class="ssub">вплив: високий · безпека + актуальність</div></div><span class="sact">＋ у план</span></div>
+      <div class="idea on" onclick="ideaToggle(this)"><span class="sic">🔴</span><div><div class="snm">Конкуренти мають офлайн-режим без сервера</div><div class="ssub">вплив: високий · автономність</div></div><span class="sact">＋ у план</span></div>
+      <div class="idea on" onclick="ideaToggle(this)"><span class="sic">🟡</span><div><div class="snm">Експорт сесії в markdown (у pi-gui є)</div><div class="ssub">вплив: середній · зручність</div></div><span class="sact">＋ у план</span></div>
+      <div class="idea" onclick="ideaToggle(this)"><span class="sic">🟡</span><div><div class="snm">Система плагінів як у Claude Code (ми маємо MCP)</div><div class="ssub">вплив: середній · розширюваність</div></div><span class="sact">＋ у план</span></div>
+      <div class="idea" onclick="ideaToggle(this)"><span class="sic">🟢</span><div><div class="snm">Маркетинг: README з демо-GIF і порівнянням</div><div class="ssub">вплив: низький · залучення</div></div><span class="sact">＋ у план</span></div>
+    </div>
+    <div class="cmx-ft">
+      <button class="send" onclick="aiRun()">▶ Виконати обране (3)</button>
+      <button class="stop" onclick="aiClose()">✕ Закрити</button>
       <span style="margin-left:auto;font-size:11px;color:var(--faint)">Esc — закрити</span>
     </div>
   </div>
@@ -646,7 +685,12 @@
       else{clearInterval(_cmxTimer);_cmxTimer=null;btn.textContent='▶ Запустити цикл';btn.disabled=false;document.getElementById('cmxRes').classList.add('open');}
     },1500);
   }
-  document.addEventListener('keydown',e=>{if(e.key==='Escape')cmxClose()});
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'){cmxClose();aiClose()}});
+  function cmxMode(el,m){el.parentNode.querySelectorAll('span').forEach(x=>x.classList.remove('on'));el.classList.add('on');document.getElementById('cmxBud').style.display=m?'':'none';document.getElementById('cmxFill').style.display=m?'block':'none'}
+  function aiOpen(){document.getElementById('aiBack').classList.add('open')}
+  function aiClose(){document.getElementById('aiBack').classList.remove('open')}
+  function ideaToggle(el){el.classList.toggle('on');const n=document.querySelectorAll('#aiList .idea.on').length;document.getElementById('aiCount').textContent='обрано '+n;document.querySelector('#aiBack .send').textContent='▶ Виконати обране ('+n+')'}
+  function aiRun(){aiClose();const t=document.getElementById('toast');t.textContent='🤖 '+document.querySelectorAll('#aiList .idea.on').length+' ідеї додано в план · виконання розпочнеться';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3200)}
   // Жива стрічка подій (демо): нові події кожні 5с
   const _evts=[['q','якість: 84 → 91 · цикл 3/3'],['tool','тул bash · cargo test · 2.1с ✓'],['plan','скайл run-tests активовано (auto)'],['plan','план: крок 4 завершено ✓'],['q','logprobs: entropia 12% · ок'],['q','якість: 91 → 96 · фінально'],['tool','тул read · agent.rs · 0.3с ✓']];
   let _ei=0;
