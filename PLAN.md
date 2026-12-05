@@ -1,49 +1,56 @@
-# MK-Harness — план (Rust, Win11, low-resource)
+# PLAN v2 — MK-Harness 2.0 (сесії, медіа, комплексна робота, новий дизайн)
 
-Мета: легка GUI-програма для запуску локальних LLM через OpenAI v1 endpoint,
-з вибором рівня мислення, агентським кодинг-циклом (зменшений набір тулів з Pi)
-і підтримкою MCP (stdio).
+Протокол: кожен крок докидається тільки після реальної команди-доказу.
 
-## Крок 1. Scaffold
-- Створити Cargo.toml + src/main.rs (eframe/egui, ureq, serde, serde_json).
-- Перевірка: `cargo check` → OK. (~3 хв)
+## Крок 1. Дослідження practices харнесів → `docs/HARNESS_NOTES.md`
+- Виписати найкраще з pi / claude-code / aider / opencode / goose:
+  compact system prompt, tool-output truncation, context compaction (summarize),
+  plan→execute→verify цикл, deadline-refinement, MCP stdio, subagents.
+- Доказ: `test -s docs/HARNESS_NOTES.md && wc -l docs/HARNESS_NOTES.md` (>30 рядків). ~10 хв
 
-## Крок 2. config.rs
-- Збереження налаштувань (base_url, model, reasoning level, api key) у %APPDATA%/MK-Harness/config.json.
-- Перевірка: `cargo test config` → OK. (~3 хв)
+## Крок 2. Config v2: API-підключення в налаштуваннях + сесії
+- `Config { api: ApiSettings{base_url, api_key}, max_steps, mcp_servers, sessions: Vec<Session>, active: usize }`
+- `Session { id, name, model, thinking, history: Vec<Message> }`; міграція зі старого config.json.
+- Доказ: `cargo test config` (нові тести: міграція, add/remove session, persistence). ~20 хв
 
-## Крок 3. openai.rs
-- HTTP-клієнт v1/chat/completions + SSE-стрімінг (парсинг `data:` рядків).
-- Перевірка: `cargo test openai` (unit-тест SSE-парсера) → OK. (~5 хв)
+## Крок 3. Медіа: мультимодальний content (текст + image_url data-URL)
+- `Content::Text | Content::Parts(Vec<Part>)`; Part::Text/ImageUrl; image → base64 data URL.
+- Тул `read` для картинок → маркер; агент докладає зображення у tool-результат (user-part).
+- Доказ: `cargo test openai_media` (серіалізація content parts, base64 data URL, tool attach). ~25 хв
 
-## Крок 4. tools.rs (зменшений pi-набір)
-- bash, read, write, edit, ls, grep. Стисла JSON-схема для tools API.
-- Перевірка: `cargo test tools` → OK. (~5 хв)
+## Крок 4. Агент 2.0: compaction + комплексна робота + time-budget
+- `compact_history`: коли історія > порога — chat_fn-саммарі → один summary-message.
+- `run_complex`: цикл plan→execute→verify (reflection-чіт "DONE?"), опційний deadline
+  (працює поки не DONE або час вичерпано), події Progress/Compacted/ComplexDone.
+- Доказ: `cargo test agent` (скриптовані chat_fn: compaction, complex до DONE, deadline-стоп). ~30 хв
 
-## Крок 5. mcp.rs (MCP stdio client)
-- Spawn процесу, JSON-RPC 2.0 через stdin/stdout: initialize, tools/list, tools/call.
-- Перевірка: `cargo test mcp` (framing/parse-тести) → OK. (~5 хв)
+## Крок 5. GUI-редизайн + панель керування сесією
+- Лівa панель: список сесій (+/×/rename), обрана сесія.
+- Центр: чат з медіа-вкладеннями, кнопка 📎 (rfd file dialog), status-bar.
+- Панель керування: модель (combo), thinking (combo), кнопки "Надіслати" /
+  "Комплексна робота" з полем хвилин (0 = без ліміту), прогрес-індікатор.
+- Налаштування (окремий сектор): API base/key, max steps, MCP-сервери.
+- Покращений visuals: spacing, colors, headings, separator, dark theme.
+- Доказ: `cargo check` + smoke-запуск. ~40 хв
 
-## Крок 6. agent.rs
-- Агентський цикл: send → tool_calls → execute (built-in або MCP) → repeat, з лімітом кроків.
-- Перевірка: `cargo test agent` → OK. (~5 хв)
+## Крок 6. MCP у GUI: список серверів, статус, вкл/викл
+- Показувати MCP-тули обраної сесії; toggle серверів; помилки в лог.
+- Доказ: `cargo check` + існуючий integration-тест MCP Зелений. ~15 хв
 
-## Крок 7. gui.rs
-- egui-вікно: панель endpoint/model/thinking (none|low|medium|high), чат, статус тулів, MCP-сервери.
-- Перевірка: `cargo check` → OK. (~8 хв)
+## Крок 7. Фінал
+- `cargo test` (усі) + `cargo build --release` + smoke + git commit + PLAN-статус.
+- Доказ: вивід `cargo test` (0 failed), `ls -la target/release/mk-harness.exe`, smoke tasklist. ~15 хв
 
-## Крок 8. Фінал
-- `cargo build --release && cargo test` — усе зелене, бінарник у target/release. (~3 хв)
-
----
-
-## Статус виконання (перевірено командами)
-
-- Крок 1: cargo check -> Finished (34.77s)
-- Крок 2: cargo test config -> 2 passed
-- Крок 3: cargo test -> 6 passed
-- Крок 4: cargo test tools -> 6 passed
-- Крок 5: cargo test mcp + tests/mcp_integration -> 4+1 passed (реальний spawn mock MCP)
-- Крок 6: cargo test agent -> 3 passed
-- Крок 7: cargo check -> Finished; 15 unit + 1 integration passed
-- Крок 8: cargo build --release -> target/release/mk-harness.exe (5.1 MB); cargo test --release -> 16 passed; GUI smoke-тест (процес запущено і завершено)
+## Статус виконання v2 (перевірено командами)
+- [x] Крок 1: `docs/HARNESS_NOTES.md` (51 рядок).
+- [x] Крок 2: Config v2 (api/sessions) + міграція v1 — `cargo test config` → 4 passed.
+- [x] Крок 3: Медіа (base64, data URL, `[MEDIA:]`-маркер) — 3 media-тести, 21 passed сумарно.
+- [x] Крок 4: `compact_history` + `run_complex` (deadline, MAX_ROUNDS, reflection DONE)
+      — `cargo test` → 24 passed; GUI обробляє Compacted/Progress/ComplexDone.
+- [x] Крок 5: GUI v2 — сесії (侧 панель: +/×/перемикання), панель керування
+      (модель/thinking/Комплексна робота + хвилини), 📎 rfd-вкладення,
+      окремі налаштування; `cargo check` чистий; smoke PID 19820 (~86 MB debug).
+- [x] Крок 6: MCP у GUI — toggle `enabled` (агент фільтрує вимкнені), кнопка
+      «🔌 Показати MCP-тули» (огляд увімкнених серверів у лог); `cargo test` → 24+1 passed.
+- [x] Крок 7: `cargo test --release` → 24 passed + 1 integration; release-білд
+      `target/release/mk-harness.exe` = 5 259 776 bytes; smoke PID 29100 (~69 MB); git commit.

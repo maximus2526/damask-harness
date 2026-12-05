@@ -10,6 +10,7 @@ fn spawn_mock_server_and_call_tool() {
         name: "mock".into(),
         command: exe.into(),
         args: vec![],
+        enabled: true,
     };
     let mut conn = McpConnection::spawn(&server).expect("spawn mock MCP");
     let tools = conn.list_tools("mock__").expect("tools/list");

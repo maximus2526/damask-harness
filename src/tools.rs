@@ -57,6 +57,10 @@ fn run_read(args: &Value) -> String {
     };
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(1);
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(2000);
+    // зображення → маркер MEDIA, агент причепить його як image_url частину
+    if let Some(mime) = crate::openai::image_mime(path) {
+        return format!("[MEDIA:{path}] (зображення {mime})");
+    }
     match fs::read_to_string(path) {
         Ok(s) => {
             let lines: Vec<&str> = s.lines().collect();

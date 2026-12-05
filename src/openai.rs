@@ -1,4 +1,4 @@
-use crate::config::{Config, ThinkingLevel};
+use crate::config::{ApiSettings, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use std::io::BufReader;
 
@@ -9,44 +9,111 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+/// Частина мультимодального content (OpenAI v1 content-parts).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text { text: String },
+    #[serde(rename = "image_url")]
+    ImageUrl { image_url: ImageUrl },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ImageUrl {
+    pub url: String,
+}
+
+/// Content повідомлення: простий текст або частини (текст + зображення).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum Content {
+    Text(String),
+    Parts(Vec<Part>),
+}
+
+impl From<&str> for Content {
+    fn from(s: &str) -> Content {
+        Content::Text(s.into())
+    }
+}
+impl From<String> for Content {
+    fn from(s: String) -> Content {
+        Content::Text(s)
+    }
+}
+impl Content {
+    /// Текст + список зображень (data-URL) → Parts, якщо є зображення.
+    pub fn media(text: &str, images: &[String]) -> Content {
+        if images.is_empty() {
+            return Content::Text(text.into());
+        }
+        let mut parts = vec![Part::Text { text: text.into() }];
+        for u in images {
+            parts.push(Part::ImageUrl { image_url: ImageUrl { url: u.clone() } });
+        }
+        Content::Parts(parts)
+    }
+    /// Текст content (для логів/історії GUI).
+    pub fn as_text(&self) -> String {
+        match self {
+            Content::Text(s) => s.clone(),
+            Content::Parts(ps) => ps
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text { text } => Some(text.as_str()),
+                    Part::ImageUrl { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+    pub fn image_count(&self) -> usize {
+        match self {
+            Content::Parts(ps) => ps
+                .iter()
+                .filter(|p| matches!(p, Part::ImageUrl { .. }))
+                .count(),
+            Content::Text(_) => 0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Message {
-    pub role: &'static str,
-    pub content: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: String,
+    pub content: Content,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_calls: Option<Vec<ToolCallMsg>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_call_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ToolCallMsg {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub function: FunctionCall,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct FunctionCall {
-    pub name: String,
-    pub arguments: String,
 }
 
 impl Message {
     pub fn system(s: &str) -> Message {
-        Message { role: "system", content: s.into(), tool_calls: None, tool_call_id: None }
+        Message { role: "system".into(), content: s.into(), tool_calls: None, tool_call_id: None }
     }
     pub fn user(s: &str) -> Message {
-        Message { role: "user", content: s.into(), tool_calls: None, tool_call_id: None }
+        Message { role: "user".into(), content: s.into(), tool_calls: None, tool_call_id: None }
+    }
+    /// Користувацьке повідомлення з текстом і зображеннями (data-URL).
+    pub fn user_media(text: &str, images: &[String]) -> Message {
+        Message {
+            role: "user".into(),
+            content: Content::media(text, images),
+            tool_calls: None,
+            tool_call_id: None,
+        }
     }
     pub fn tool(call_id: &str, content: &str) -> Message {
         Message {
-            role: "tool",
+            role: "tool".into(),
             content: content.into(),
             tool_calls: None,
             tool_call_id: Some(call_id.into()),
         }
+    }
+    pub fn assistant(content: &str, tool_calls: Option<Vec<ToolCallMsg>>) -> Message {
+        Message { role: "assistant".into(), content: content.into(), tool_calls, tool_call_id: None }
     }
 }
 
@@ -64,6 +131,27 @@ pub struct ToolFnDef {
     pub parameters: serde_json::Value,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ToolCallMsg {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Цільова конфігурація чату (API + модель + рівень мислення).
+pub struct ChatTarget<'a> {
+    pub api: &'a ApiSettings,
+    pub model: &'a str,
+    pub thinking: ThinkingLevel,
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
@@ -79,13 +167,13 @@ struct ChatRequest<'a> {
 }
 
 impl<'a> ChatRequest<'a> {
-    fn from(cfg: &'a Config, messages: &'a [Message], tools: Option<Vec<ToolDef>>) -> ChatRequest<'a> {
+    fn from(t: &ChatTarget<'a>, messages: &'a [Message], tools: Option<Vec<ToolDef>>) -> ChatRequest<'a> {
         let tool_choice = tools.as_ref().map(|_| "auto");
         ChatRequest {
-            model: &cfg.model,
+            model: t.model,
             messages,
             stream: true,
-            reasoning_effort: match cfg.thinking {
+            reasoning_effort: match t.thinking {
                 ThinkingLevel::None => None,
                 lv => Some(lv.as_str()),
             },
@@ -160,24 +248,24 @@ impl StreamAccumulator {
 
 /// Блокуючий стрім-чат через v1/chat/completions. Повертає текст + tool-виклики.
 pub fn stream_chat(
-    cfg: &Config,
+    t: &ChatTarget,
     messages: &[Message],
     tools: Option<Vec<ToolDef>>,
 ) -> Result<(String, Vec<ToolCall>), String> {
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let body = serde_json::to_string(&ChatRequest::from(cfg, messages, tools)).unwrap();
+    let url = format!("{}/chat/completions", t.api.base_url.trim_end_matches('/'));
+    let body = serde_json::to_string(&ChatRequest::from(t, messages, tools)).unwrap();
     let agent = ureq::AgentBuilder::new()
         .timeout_read(std::time::Duration::from_secs(300))
         .timeout_write(std::time::Duration::from_secs(30))
         .build();
     let mut req = agent.post(&url);
-    if !cfg.api_key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key));
+    if !t.api.api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", t.api.api_key));
     }
     let resp = req
         .set("Content-Type", "application/json")
         .send_string(&body)
-        .map_err(|e| format!("Помилка запиту до {}: {e}", cfg.base_url))?;
+        .map_err(|e| format!("Помилка запиту до {}: {e}", t.api.base_url))?;
     let mut reader = BufReader::new(resp.into_reader());
     let mut acc = StreamAccumulator::default();
     let mut line = String::new();
@@ -201,6 +289,87 @@ pub fn tool_defs(defs: &[(&'static str, &'static str, serde_json::Value)]) -> Ve
             function: ToolFnDef { name, description: desc, parameters: params.clone() },
         })
         .collect()
+}
+
+/// MIME за розширенням (тільки типові медіа для моделей).
+pub fn image_mime(path: &str) -> Option<&'static str> {
+    let p = path.to_ascii_lowercase();
+    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] {
+        if p.ends_with(ext) {
+            return Some(match ext {
+                ".png" => "image/png",
+                ".jpg" | ".jpeg" => "image/jpeg",
+                ".gif" => "image/gif",
+                ".webp" => "image/webp",
+                _ => "image/bmp",
+            });
+        }
+    }
+    None
+}
+
+/// Менший base64-енкодер без зовнішніх залежностей.
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Файл → data-URL (`data:<mime>;base64,...`) для image_url частин.
+pub fn image_data_url(path: &str) -> Option<String> {
+    let mime = image_mime(path)?;
+    let bytes = std::fs::read(path).ok()?;
+    Some(format!("data:{mime};base64,{}", b64(&bytes)))
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(b"foob"), "Zm9vYg==");
+    }
+
+    #[test]
+    fn media_content_serializes_to_parts_with_image_url() {
+        let m = Message::user_media("подивись", &["data:image/png;base64,AAA".into()]);
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["role"], "user");
+        assert_eq!(v["content"][0]["type"], "text");
+        assert_eq!(v["content"][0]["text"], "подивись");
+        assert_eq!(v["content"][1]["type"], "image_url");
+        assert!(v["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        // text-only content лишається звичайним рядком (сумісність із v1)
+        let t = Message::user("просто текст");
+        assert_eq!(serde_json::to_value(&t).unwrap()["content"], "просто текст");
+    }
+
+    #[test]
+    fn image_data_url_from_tmp_file() {
+        let dir = std::env::temp_dir();
+        let p = dir.join("mk_harness_test_pic.png");
+        std::fs::write(&p, b"fakepng").unwrap();
+        let url = image_data_url(p.to_str().unwrap()).expect("data url");
+        assert!(url.starts_with("data:image/png;base64,"));
+        assert_eq!(image_data_url("x.txt"), None);
+        std::fs::remove_file(&p).ok();
+    }
 }
 
 #[cfg(test)]
@@ -232,15 +401,11 @@ mod tests {
 
     #[test]
     fn request_includes_reasoning_effort_and_tools() {
-        let cfg = Config {
-            base_url: "http://x/v1".into(),
-            model: "m".into(),
-            thinking: crate::config::ThinkingLevel::Low,
-            ..Default::default()
-        };
+        let api = ApiSettings { base_url: "http://x/v1".into(), api_key: String::new() };
+        let t = ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Low };
         let defs = tool_defs(&[("bash", "run", serde_json::json!({"type":"object"}))]);
         let msgs = [Message::user("hi")];
-        let req = ChatRequest::from(&cfg, &msgs, Some(defs));
+        let req = ChatRequest::from(&t, &msgs, Some(defs));
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["reasoning_effort"], "low");
         assert_eq!(v["tool_choice"], "auto");
@@ -249,13 +414,11 @@ mod tests {
     }
 
     #[test]
-    fn no_tools_means_no_reasoning_none_field_omitted() {
-        let cfg = Config {
-            thinking: crate::config::ThinkingLevel::None,
-            ..Default::default()
-        };
+    fn no_tools_means_reasoning_none_field_omitted() {
+        let api = ApiSettings::default();
+        let t = ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::None };
         let msgs = [Message::user("hi")];
-        let req = ChatRequest::from(&cfg, &msgs, None);
+        let req = ChatRequest::from(&t, &msgs, None);
         let v = serde_json::to_value(&req).unwrap();
         assert!(v.get("reasoning_effort").is_none());
         assert!(v.get("tools").is_none());
