@@ -59,8 +59,12 @@ pub struct Run {
     pub started: Instant,
     pub session_id: u32,
     pub complex: bool,
+    /// Етап планування (Job::Plan) — лише після нього тост «План готовий».
+    planning: bool,
     pub status: String,
     stop_at: Option<Instant>,
+    /// Коли історію сесії востаннє збережено на диск під час роботи.
+    saved_at: Instant,
     pub live_text: String,
     pub live_reason: String,
     /// (id, тул, аргументи, старт)
@@ -163,6 +167,8 @@ pub struct DamaskApp {
     backends_at: Option<Instant>,
     action_rx: (mpsc::Sender<String>, mpsc::Receiver<String>),
     pub last_error: Option<String>,
+    /// Сесія, в якій сталася `last_error` (картка помилки й «Повторити» — лише в ній).
+    error_sid: Option<u32>,
     pub toast: Option<(String, Instant)>,
     pub ui: UiState,
     title: String,
@@ -257,6 +263,7 @@ impl DamaskApp {
             backends_at: None,
             action_rx: mpsc::channel(),
             last_error: None,
+            error_sid: None,
             toast: None,
             ui: UiState {
                 tab: Tab::Plan,
@@ -360,6 +367,29 @@ impl DamaskApp {
         self.run.as_ref().map(|r| r.session_id == self.active().id).unwrap_or(false)
     }
 
+    /// Помилка останнього запуску, якщо він був в активній сесії.
+    pub fn active_error(&self) -> Option<&str> {
+        self.last_error.as_deref().filter(|_| self.error_sid == Some(self.active().id))
+    }
+
+    /// Якщо моделі сесії нема в списку сервера — підставити доступну (лише цій сесії, не всім).
+    fn fit_model(&mut self, sid: u32) {
+        if self.models.is_empty() {
+            return;
+        }
+        let Some(cur) = self.cfg.sessions.iter().find(|s| s.id == sid).map(|s| s.model.clone()) else { return };
+        if self.models.contains(&cur) {
+            return;
+        }
+        let f = Found { name: String::new(), base: String::new(), models: self.models.clone() };
+        if let Some(m) = discover::pick_model(&f, &cur) {
+            if let Some(s) = self.session_by_id(sid) {
+                s.model = m;
+            }
+            self.save_cfg();
+        }
+    }
+
     pub fn toast(&mut self, s: impl Into<String>) {
         self.toast = Some((s.into(), Instant::now()));
     }
@@ -398,6 +428,8 @@ impl DamaskApp {
         }
         let Some(idx) = self.cfg.sessions.iter().position(|s| s.id == sid) else { return };
         self.last_error = None;
+        self.error_sid = None;
+        self.fit_model(sid);
         let complex = matches!(job, Job::Complex { .. });
         let planning = matches!(job, Job::Plan { .. });
         if complex || planning {
@@ -425,8 +457,10 @@ impl DamaskApp {
             started: Instant::now(),
             session_id: sid,
             complex,
+            planning,
             status: l!("starting…", "старт…").into(),
             stop_at: None,
+            saved_at: Instant::now(),
             live_text: String::new(),
             live_reason: String::new(),
             pending: Vec::new(),
@@ -461,6 +495,13 @@ impl DamaskApp {
                 }
             }
         }
+        // канал закрився без Finished: потік агента впав (panic) — це помилка, а не успіх
+        if done && !run.finished && run.stop_at.is_none() {
+            let e = l!("The agent stopped unexpectedly (internal error). The conversation so far is kept.", "Агент несподівано зупинився (внутрішня помилка). Розмову досі збережено.").to_string();
+            self.event(EvKind::Error, e.clone());
+            self.last_error = Some(e);
+            self.error_sid = Some(run.session_id);
+        }
         // зупинка не дочекалась воркера (блокуюче читання) — від'єднуємось
         let detach = run.stop_at.map(|t| t.elapsed() > Duration::from_secs(4)).unwrap_or(false);
         if done || run.finished || detach {
@@ -492,6 +533,13 @@ impl DamaskApp {
                 }
                 if let Some(s) = self.session_by_id(sid) {
                     s.history.push(m);
+                }
+                // довгі (автономні) запуски: час від часу зберігати історію, щоб збій чи вбитий процес не стер усю роботу
+                if run.saved_at.elapsed() > Duration::from_secs(20) {
+                    run.saved_at = Instant::now();
+                    if let Some(s) = self.cfg.sessions.iter().find(|s| s.id == sid) {
+                        let _ = config::save_session(s);
+                    }
                 }
             }
             AgentEvent::ToolStart { id, name, args } => {
@@ -525,6 +573,7 @@ impl DamaskApp {
             AgentEvent::Error(e) => {
                 self.event(EvKind::Error, e.clone());
                 self.last_error = Some(e);
+                self.error_sid = Some(sid);
             }
             AgentEvent::HistorySync { history, todos } => {
                 if let Some(s) = self.session_by_id(sid) {
@@ -556,7 +605,7 @@ impl DamaskApp {
             self.event(EvKind::Info, l!("stopped by user", "зупинено користувачем"));
         } else if self.last_error.is_none() {
             self.done_at = Some(Instant::now());
-            let plan_ready = self.plan_task.contains_key(&sid) && self.session_by_id(sid).map(|s| s.todos.iter().any(|t| t.status != agent::TodoStatus::Done)).unwrap_or(false);
+            let plan_ready = run.planning && self.plan_task.contains_key(&sid) && self.session_by_id(sid).map(|s| s.todos.iter().any(|t| t.status != agent::TodoStatus::Done)).unwrap_or(false);
             if run.complex {
                 self.plan_task.remove(&sid);
                 self.toast(lf!("✓ Autonomous run finished · {}", "✓ Автономну роботу завершено · {}", theme::fmt_dur(secs)));
@@ -694,12 +743,21 @@ impl DamaskApp {
                 if arg.is_empty() {
                     self.ui.autonomous = true;
                     self.toast(l!("Autonomous mode on — describe the task", "Автономний режим увімкнено — опиши задачу"));
+                } else if self.is_running() {
+                    // автономну задачу в чергу не поставиш — повернути текст у поле вводу, а не загубити
+                    self.input = cmd.to_string();
+                    self.toast(l!("The agent is busy — wait for it to finish or stop it (Esc)", "Агент зараз працює — дочекайся завершення або зупини (Esc)"));
                 } else {
                     self.touch_active(arg);
                     self.start_autonomous(arg.to_string(), Vec::new(), ctx);
                 }
             }
             "/help" | "/" => self.toast(l!("Commands: /clear /compact /retry /undo /model /think /cwd /export /complex + your own from .damask/commands", "Команди: /clear /compact /retry /undo /model /think /cwd /export /complex + власні з .damask/commands")),
+            // «/usr/bin/x не працює» — це текст, а не команда
+            _ if looks_like_path(name) => {
+                let images = std::mem::take(&mut self.attach);
+                self.send_text(cmd.to_string(), images, ctx);
+            }
             _ => {
                 let key = name.trim_start_matches('/').to_lowercase();
                 match self.project.commands.iter().find(|c| c.name == key).cloned() {
@@ -708,7 +766,11 @@ impl DamaskApp {
                         let body = project::expand_command(&c.body, arg);
                         self.send_text(format!("{}{}{body}", cmd.trim(), project::COMMAND_MARK), Vec::new(), ctx);
                     }
-                    None => self.toast(lf!("Unknown command {name}. Custom commands live in .damask/commands/<name>.md", "Невідома команда {name}. Свої команди — у .damask/commands/<назва>.md")),
+                    None => {
+                        // текст не губимо: можна виправити команду
+                        self.input = cmd.to_string();
+                        self.toast(lf!("Unknown command {name}. Custom commands live in .damask/commands/<name>.md", "Невідома команда {name}. Свої команди — у .damask/commands/<назва>.md"));
+                    }
                 }
             }
         }
@@ -720,31 +782,65 @@ impl DamaskApp {
         }
         let h = &self.active().history;
         let Some(i) = h.iter().rposition(|m| m.role == "user" && !m.auto) else { return };
-        let raw = h[i].content.as_text();
-        let planning = raw.contains("\n\n[Planning mode]");
-        // зберегти прикріплені @файли й команду; прибрати лише службові блоки режимів і плану
-        let cut = ["
-
-[Planning mode]", "
-
-[Autonomous mode]", agent::PLAN_MARK].iter().filter_map(|m| raw.find(m)).min().unwrap_or(raw.len());
-        let text = raw[..cut].to_string();
-        self.active_mut().history.truncate(i);
-        // планувальний хід повторюємо як планування (без права на запис), а не як звичайний
-        let job = if planning { Job::Plan { text, images: Vec::new() } } else { Job::Turn { text, images: Vec::new() } };
+        let (text, kind) = retry_request(&h[i].content.as_text());
+        // прикріплені зображення живуть у повідомленні як data-URL; агент приймає шляхи — розгорнути у тимчасові файли
+        let urls: Vec<String> = match &h[i].content {
+            openai::Content::Parts(ps) => ps.iter().filter_map(|p| match p {
+                openai::Part::ImageUrl { image_url } => Some(image_url.url.clone()),
+                _ => None,
+            }).collect(),
+            _ => Vec::new(),
+        };
+        let dir = std::env::temp_dir().join("damask-retry");
+        let images: Vec<String> = urls.iter().enumerate().filter_map(|(n, u)| data_url_to_file(u, &dir, n)).collect();
+        let sid = self.active().id;
+        let n = self.truncate_from(i);
+        if n > 0 {
+            self.event(EvKind::Info, lf!("Retry: files restored — {n}", "Повтор: повернуто файлів — {n}"));
+            self.toast(lf!("↶ Files restored before retry: {n}", "↶ Перед повтором повернуто файлів: {n}"));
+        }
+        // хід повторюємо в тому ж режимі: планування (без права на запис), автономна робота чи звичайний
+        let job = match kind {
+            RetryKind::Plan => {
+                self.plan_task.insert(sid, text.clone());
+                Job::Plan { text, images }
+            }
+            RetryKind::Complex => {
+                let (minutes, rounds) = self.complex_limits();
+                Job::Complex { task: text, images, minutes, rounds }
+            }
+            RetryKind::Turn => Job::Turn { text, images },
+        };
         self.start(job, ctx);
     }
 
-    pub fn edit_from(&mut self, i: usize) {
-        if self.running_here() {
-            return;
+    /// Обрізати історію активної сесії з повідомлення i. Спершу повертає файли прибраних ходів:
+    /// їхні контрольні точки зникають разом з повідомленнями, і пізніше оригінали вже не відновити.
+    /// Повертає кількість відновлених файлів.
+    fn truncate_from(&mut self, i: usize) -> usize {
+        let sid = self.active().id;
+        let n = checkpoint::restore_many(sid, self.checkpoints_from(i)).len();
+        let s = self.active_mut();
+        s.history.truncate(i);
+        let has_plan = s.history.iter().any(|m| m.role == "user" && m.content.as_text().contains(PLANNING_MARK));
+        if !has_plan {
+            self.plan_task.remove(&sid);
         }
-        let Some(m) = self.active().history.get(i) else { return };
-        self.input = chat::visible_user_text(&m.content.as_text()).to_string();
-        self.active_mut().history.truncate(i);
         self.save_active();
         self.prune_checkpoints();
+        n
+    }
+
+    /// Повернути текст повідомлення i в поле вводу й прибрати все після нього (з файлами — див. truncate_from).
+    pub fn edit_from(&mut self, i: usize) -> usize {
+        if self.running_here() {
+            return 0;
+        }
+        let Some(m) = self.active().history.get(i) else { return 0 };
+        self.input = chat::visible_user_text(&m.content.as_text()).to_string();
+        let n = self.truncate_from(i);
         self.ui.focus_input = true;
+        n
     }
 
     pub fn sidebar_visible(&self) -> bool {
@@ -766,7 +862,7 @@ impl DamaskApp {
                 None => Mood::Thinking,
             };
         }
-        if self.last_error.is_some() {
+        if self.active_error().is_some() {
             return Mood::Error;
         }
         if self.done_at.is_some_and(|t| t.elapsed() < Duration::from_secs(6)) {
@@ -792,10 +888,7 @@ impl DamaskApp {
             self.toast(l!("Stop the agent first", "Спершу зупини агента"));
             return;
         }
-        let sid = self.active().id;
-        let restored = checkpoint::restore_many(sid, self.checkpoints_from(i));
-        self.edit_from(i);
-        let n = restored.len();
+        let n = self.edit_from(i);
         self.event(EvKind::Info, lf!("Rewind: files restored — {n}", "Відкат: повернуто файлів — {n}"));
         self.toast(if n == 0 { l!("Conversation rewound (no files changed)", "Розмову відкочено (файли не змінювались)").to_string() } else { lf!("↶ Files rewound: {n}", "↶ Відкочено файлів: {n}") });
     }
@@ -818,7 +911,10 @@ impl DamaskApp {
         let id = s.id;
         checkpoint::remove_session(id);
         self.usage.remove(&id);
-        self.last_error = None;
+        self.plan_task.remove(&id);
+        if self.error_sid == Some(id) {
+            self.last_error = None;
+        }
         self.save_active();
         self.toast(l!("Session history cleared", "Історію сесії очищено"));
     }
@@ -838,7 +934,8 @@ impl DamaskApp {
     pub fn switch_session(&mut self, i: usize) {
         self.cfg.active = i.min(self.cfg.sessions.len() - 1);
         self.ui.show_n = 80;
-        self.last_error = None;
+        let sid = self.active().id;
+        self.fit_model(sid);
         self.rescan_project();
         self.save_cfg();
         self.ui.focus_input = true;
@@ -912,6 +1009,8 @@ impl DamaskApp {
 
     pub fn fetch_models(&mut self) {
         self.conn = Conn::Checking;
+        // користувач перевіряє свою адресу — фоновий автопошук уже не має її перезаписати
+        self.auto_connect_pending = false;
         let api = self.cfg.api.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -939,6 +1038,9 @@ impl DamaskApp {
     /// Підключитися до знайденого сервера (і моделі) — один клік.
     pub fn connect_to(&mut self, idx: usize, model: Option<String>) {
         let Some(f) = self.found.get(idx).cloned() else { return };
+        // запізнілі відповіді попередніх перевірок/автопошуку не мають перебити цей вибір
+        self.models_rx = None;
+        self.auto_connect_pending = false;
         self.cfg.api.base_url = f.base.clone();
         let cur = self.active().model.clone();
         let m = model.or_else(|| discover::pick_model(&f, &cur));
@@ -1007,19 +1109,9 @@ impl DamaskApp {
                     self.models = list;
                     self.models_rx = None;
                     self.conn = Conn::Online;
-                    let cur = self.active().model.clone();
-                    if !self.models.is_empty() && !self.models.contains(&cur) {
-                        let f = Found { name: String::new(), base: String::new(), models: self.models.clone() };
-                        if let Some(m) = discover::pick_model(&f, &cur) {
-                            let models = self.models.clone();
-                            for s in &mut self.cfg.sessions {
-                                if !models.contains(&s.model) {
-                                    s.model = m.clone();
-                                }
-                            }
-                            self.save_cfg();
-                        }
-                    }
+                    // лише активна сесія; інші — коли до них перейдуть або запустять (fit_model)
+                    let sid = self.active().id;
+                    self.fit_model(sid);
                     if let Some(t) = &mut self.ui.conn_test {
                         *t = lf!("✓ connected · models: {}", "✓ з'єднання є · моделей: {}", self.models.len());
                     }
@@ -1082,7 +1174,11 @@ impl DamaskApp {
                 self.ui.focus_input = true;
             }
             Action::Retry => self.retry(ctx),
-            Action::EditFrom(i) => self.edit_from(i),
+            // редагування прибирає й зміни файлів після повідомлення — якщо вони є, спершу підтвердження
+            Action::EditFrom(i) if self.rewind_file_count(i) > 0 => self.ui.confirm_rewind = Some(i),
+            Action::EditFrom(i) => {
+                self.edit_from(i);
+            }
             Action::Rewind(i) => self.ui.confirm_rewind = Some(i),
             Action::Copy(t) => {
                 ctx.copy_text(t);
@@ -1230,6 +1326,82 @@ fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex
     send(AgentEvent::Finished { cancelled: cancel.load(Ordering::Relaxed) });
 }
 
+/// Службовий блок етапу планування в тексті запиту (див. agent::run_plan).
+const PLANNING_MARK: &str = "\n\n[Planning mode]";
+const AUTONOMOUS_MARK: &str = "\n\n[Autonomous mode]";
+
+/// У якому режимі повторити запит.
+#[derive(Debug, PartialEq)]
+enum RetryKind {
+    Turn,
+    Plan,
+    Complex,
+}
+
+/// Текст для повтору й режим: прикріплені @файли й команда лишаються, службові блоки режимів і плану — ні.
+fn retry_request(raw: &str) -> (String, RetryKind) {
+    let kind = if raw.contains(PLANNING_MARK) {
+        RetryKind::Plan
+    } else if raw.contains(AUTONOMOUS_MARK) {
+        RetryKind::Complex
+    } else {
+        RetryKind::Turn
+    };
+    let cut = [PLANNING_MARK, AUTONOMOUS_MARK, agent::PLAN_MARK].iter().filter_map(|m| raw.find(m)).min().unwrap_or(raw.len());
+    (raw[..cut].to_string(), kind)
+}
+
+/// Зберегти data-URL зображення у файл `dir/retry-<n>.<ext>` (для повтору запиту з тими ж зображеннями).
+fn data_url_to_file(url: &str, dir: &std::path::Path, n: usize) -> Option<String> {
+    let (head, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let ext = match head {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => return None,
+    };
+    let bytes = b64_decode(data)?;
+    std::fs::create_dir_all(dir).ok()?;
+    let p = dir.join(format!("retry-{n}.{ext}"));
+    std::fs::write(&p, bytes).ok()?;
+    Some(p.to_string_lossy().to_string())
+}
+
+/// Стандартний base64 (з `=` у кінці або без).
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for chunk in s.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let mut acc = 0u32;
+        for (k, &c) in chunk.iter().enumerate() {
+            acc |= val(c)? << (18 - 6 * k);
+        }
+        let bytes = [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8];
+        out.extend_from_slice(&bytes[..chunk.len() - 1]);
+    }
+    Some(out)
+}
+
+/// «/шлях/до/файлу …» — звичайний текст, а не slash-команда.
+fn looks_like_path(name: &str) -> bool {
+    name[1..].contains('/') || name.contains('\\')
+}
+
 /// Name of a fresh session in the current language.
 pub fn new_session_name() -> &'static str {
     l!("New session", "Нова сесія")
@@ -1321,5 +1493,46 @@ impl eframe::App for DamaskApp {
             let _ = config::save_session(s);
         }
         let _ = self.cfg.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_keeps_the_mode_of_the_request() {
+        let (t, k) = retry_request("задача\n\n[Planning mode] Do NOT implement");
+        assert_eq!((t.as_str(), k), ("задача", RetryKind::Plan));
+        let (t, k) = retry_request("задача\n\n[Autonomous mode] First make a plan");
+        assert_eq!((t.as_str(), k), ("задача", RetryKind::Complex));
+        let (t, k) = retry_request(&format!("просто{}\n- [ ] x", agent::PLAN_MARK));
+        assert_eq!((t.as_str(), k), ("просто", RetryKind::Turn));
+        assert_eq!(retry_request("текст").0, "текст");
+    }
+
+    #[test]
+    fn retry_images_roundtrip_through_files() {
+        assert_eq!(b64_decode("").unwrap(), b"");
+        assert_eq!(b64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(b64_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(b64_decode("Zm9vYmFy").unwrap(), b"foobar");
+        assert!(b64_decode("Zm9v!").is_none());
+        let dir = std::env::temp_dir().join("damask_retry_test");
+        let p = data_url_to_file("data:image/png;base64,iVBORw0KGgo=", &dir, 0).unwrap();
+        assert!(p.ends_with("retry-0.png"));
+        assert_eq!(std::fs::read(&p).unwrap(), b"\x89PNG\r\n\x1a\n");
+        // та сама картинка знову стає тим самим data-URL
+        assert_eq!(openai::image_data_url(&p).unwrap(), "data:image/png;base64,iVBORw0KGgo=");
+        assert!(data_url_to_file("data:text/plain;base64,Zg==", &dir, 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_are_not_commands() {
+        assert!(looks_like_path("/usr/bin/foo"));
+        assert!(looks_like_path("/c:\\x"));
+        assert!(!looks_like_path("/clear"));
+        assert!(!looks_like_path("/"));
     }
 }
