@@ -392,7 +392,8 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
         }
         // швидкість моделі: генерація (decode) і обробка промпту (prefill)
         let (pp, tg) = speed;
-        if tg > 0.0 || pp > 0.0 {
+        // MK_NOSPEED: тестовий хук для запису відео без цифр швидкості
+        if (tg > 0.0 || pp > 0.0) && std::env::var_os("MK_NOSPEED").is_none() {
             ui.add_space(8.0);
             let mut parts = Vec::new();
             if tg > 0.0 {
