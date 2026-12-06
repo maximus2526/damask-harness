@@ -94,13 +94,31 @@ fn strip_frontmatter(text: &str) -> &str {
 }
 
 /// Підставити аргументи: $ARGUMENTS — увесь рядок, $1..$9 — слова. Без плейсхолдерів аргументи дописуються в кінець.
+/// Один прохід по тілу: `$…` усередині підставлених аргументів не розгортається, `$10` лишається як є.
 pub fn expand_command(body: &str, args: &str) -> String {
     let words: Vec<&str> = args.split_whitespace().collect();
-    let mut out = body.replace("$ARGUMENTS", args);
-    for i in (1..=9).rev() {
-        out = out.replace(&format!("${i}"), words.get(i - 1).copied().unwrap_or(""));
+    let mut out = String::with_capacity(body.len() + args.len());
+    let mut used = false;
+    let mut rest = body;
+    while let Some(p) = rest.find('$') {
+        out.push_str(&rest[..p]);
+        let after = &rest[p + 1..];
+        let b = after.as_bytes();
+        if let Some(r) = after.strip_prefix("ARGUMENTS") {
+            out.push_str(args);
+            rest = r;
+        } else if matches!(b.first(), Some(b'1'..=b'9')) && !b.get(1).is_some_and(u8::is_ascii_digit) {
+            out.push_str(words.get((b[0] - b'1') as usize).copied().unwrap_or(""));
+            rest = &after[1..];
+        } else {
+            out.push('$');
+            rest = after;
+            continue;
+        }
+        used = true;
     }
-    if out == body && !args.is_empty() {
+    out.push_str(rest);
+    if !used && !args.is_empty() {
         out = format!("{body}\n\n{args}");
     }
     out
@@ -160,9 +178,11 @@ pub fn match_files<'a>(files: &'a [String], q: &str, n: usize) -> Vec<&'a String
 }
 
 /// `@шлях` у тексті → вміст файлу в кінці запиту (модель не витрачає крок на read).
+/// Лише файли всередині проєкту: абсолютні шляхи та `..` назовні (напр. з чужої .damask/commands) ігноруються.
 pub fn expand_mentions(cwd: &Path, text: &str) -> String {
     let mut seen: Vec<String> = Vec::new();
     let mut parts = String::new();
+    let root = cwd.canonicalize().ok();
     for tok in text.split_whitespace() {
         let Some(path) = tok.strip_prefix('@') else { continue };
         let path = path.trim_end_matches([',', '.', ';', ':', ')', '!', '?']);
@@ -170,6 +190,13 @@ pub fn expand_mentions(cwd: &Path, text: &str) -> String {
             continue;
         }
         let full = cwd.join(path);
+        let inside = match (&root, full.canonicalize()) {
+            (Some(r), Ok(f)) => f.starts_with(r),
+            _ => false,
+        };
+        if !inside {
+            continue;
+        }
         let Ok(md) = fs::metadata(&full) else { continue };
         if !md.is_file() {
             continue;
@@ -326,6 +353,32 @@ mod tests {
         assert_eq!(full, AGENTS_CAP + 50);
         assert!(text.contains("truncated"));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_command_single_pass() {
+        // плейсхолдери в аргументах користувача не розгортаються
+        assert_eq!(expand_command("Do: $ARGUMENTS", "pay $5 to $1"), "Do: pay $5 to $1");
+        // $10 — не $1 + «0»
+        assert_eq!(expand_command("$1 and $10", "a b"), "a and $10");
+        // без плейсхолдерів аргументи дописуються, навіть якщо в тілі є «$»
+        assert_eq!(expand_command("Costs $ USD", "x"), "Costs $ USD\n\nx");
+        assert_eq!(expand_command("$2-$1", "a b"), "b-a");
+        assert_eq!(expand_command("Check $1", ""), "Check ");
+    }
+
+    #[test]
+    fn mentions_stay_inside_project() {
+        let base = std::env::temp_dir().join("mk_project_mentions");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("proj")).unwrap();
+        fs::write(base.join("secret.txt"), "TOP SECRET").unwrap();
+        fs::write(base.join("proj/a.txt"), "inside").unwrap();
+        let dir = base.join("proj");
+        let abs = base.join("secret.txt").to_string_lossy().to_string();
+        let t = expand_mentions(&dir, &format!("@../secret.txt @{abs} @a.txt"));
+        assert!(t.contains("inside") && !t.contains("TOP SECRET"), "{t}");
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]

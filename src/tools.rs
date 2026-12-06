@@ -207,12 +207,40 @@ pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) 
 fn shell_command(cmd: &str) -> Command {
     use std::os::windows::process::CommandExt;
     let mut c = Command::new("cmd.exe");
+    // cmd /C виконує лише перший рядок — багаторядковий скрипт зшиваємо в один
+    let cmd = join_cmd_lines(cmd);
     // raw_arg — без зайвого екранування лапок; /S знімає лише зовнішні лапки
     c.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{cmd}\""));
     c.creation_flags(CREATE_NO_WINDOW);
     // Python та інші — UTF-8 у пайп
     c.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     c
+}
+
+/// Багаторядкова команда → один рядок для `cmd /C` (який після першого переносу все відкидає):
+/// рядки через ` & `, як у .bat; `(`/`)`-блоки, `^`-перенос і хвости `&`/`|` зшиваються пробілом,
+/// коментарі `rem`/`::` пропускаються (інакше `rem` проковтнув би решту рядка).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn join_cmd_lines(cmd: &str) -> String {
+    if !cmd.contains('\n') {
+        return cmd.to_string();
+    }
+    let mut out = String::new();
+    for line in cmd.split('\n').map(str::trim) {
+        let low = line.to_ascii_lowercase();
+        if line.is_empty() || low == "rem" || low.starts_with("rem ") || line.starts_with("::") {
+            continue;
+        }
+        if out.ends_with('^') {
+            out.pop();
+        } else if out.ends_with(['(', '&', '|']) || line.starts_with([')', '&', '|']) {
+            out.push(' ');
+        } else if !out.is_empty() {
+            out.push_str(" & ");
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Декодування виводу консольних програм: рядок UTF-8, інакше OEM-кодування (cp866 тощо).
@@ -418,7 +446,7 @@ fn apply_edit(s: &str, old: &str, new: &str, all: bool) -> Result<EditResult, St
         return Err(format!("old_text occurs {count} times; add surrounding lines or set replace_all=true"));
     }
     if count >= 1 {
-        let line = s[..s.find(&old_n).unwrap_or(0)].lines().count().max(1);
+        let line = s[..s.find(&old_n).unwrap_or(0)].matches('\n').count() + 1;
         let text = if all { s.replace(&old_n, &new_n) } else { s.replacen(&old_n, &new_n, 1) };
         return Ok(EditResult { text, line, count: if all { count } else { 1 }, fuzzy: false });
     }
@@ -443,8 +471,19 @@ fn fuzzy_edit(s: &str, old: &str, new: &str, crlf: bool) -> Option<EditResult> {
     let indent_of = |l: &str| l.len() - l.trim_start().len();
     let file_ind = &lines[i][..indent_of(lines[i])];
     let old_ind = indent_of(old_lines[0]);
+    // відступ моделі → справжній відступ файлу (табуляції, інша ширина) за парами рядків блоку
+    let mut levels: Vec<(usize, &str)> = vec![(old_ind, file_ind)];
+    for (o, f) in old_lines.iter().zip(&lines[i..i + n]) {
+        if !o.trim().is_empty() && !levels.iter().any(|(k, _)| *k == indent_of(o)) {
+            levels.push((indent_of(o), &f[..indent_of(f)]));
+        }
+    }
+    levels.sort();
+    let tabs = lines[i..i + n].iter().any(|l| l.starts_with('\t'));
+    // крок відступу моделі — для рівнів, яких у старому блоці не було
+    let unit = levels.windows(2).map(|w| w[1].0 - w[0].0).filter(|d| *d > 0).min().unwrap_or(4);
     let eol = if crlf { "\r" } else { "" };
-    let repl: Vec<String> = new
+    let mut repl: Vec<String> = new
         .trim_matches('\n')
         .lines()
         .map(|l| {
@@ -453,11 +492,22 @@ fn fuzzy_edit(s: &str, old: &str, new: &str, crlf: bool) -> Option<EditResult> {
                 eol.to_string()
             } else {
                 // зберегти відносний відступ рядка всередині блоку
-                let extra = indent_of(l).saturating_sub(old_ind);
-                format!("{file_ind}{}{}{eol}", " ".repeat(extra), l.trim_start())
+                let ind = indent_of(l);
+                let (base, ind_str) = levels.iter().rev().find(|(k, _)| *k <= ind).copied().unwrap_or((old_ind, file_ind));
+                let extra = ind - base.min(ind);
+                let pad = if tabs { "\t".repeat(extra.div_ceil(unit)) } else { " ".repeat(extra) };
+                format!("{ind_str}{pad}{}{eol}", l.trim_start())
             }
         })
         .collect();
+    // останній рядок файлу без переводу рядка: не лишати зайвий \r у кінці
+    if !lines[i + n - 1].ends_with('\r') {
+        if let Some(last) = repl.last_mut() {
+            if last.ends_with('\r') {
+                last.pop();
+            }
+        }
+    }
     let mut out: Vec<String> = lines[..i].iter().map(|x| x.to_string()).collect();
     out.extend(repl);
     out.extend(lines[i + n..].iter().map(|x| x.to_string()));
@@ -683,7 +733,8 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
             let path = entry.path();
             if path.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') || name == ".mk" {
+                // службові теки проєкту (скайли, команди) — шукаємо, як і list_files у project.rs
+                if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') || matches!(name.as_str(), ".damask" | ".mk" | ".github") {
                     stack.push(path);
                 }
             } else {
@@ -989,6 +1040,53 @@ mod tests {
         let r = run("grep", &json!({"pattern": "zzz"}), &ctx);
         assert!(r.contains("no matches"), "{r}");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn grep_searches_project_dot_dirs() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_grep_dot"));
+        fs::create_dir_all(dir.join(".damask/commands")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join(".damask/commands/review.md"), "needle\n").unwrap();
+        fs::write(dir.join(".hidden/x.txt"), "needle\n").unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("grep", &json!({"pattern": "needle"}), &ctx);
+        assert!(r.contains(".damask/commands/review.md:1") && !r.contains(".hidden"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multiline_bash_runs_every_line() {
+        assert_eq!(join_cmd_lines("echo one"), "echo one");
+        assert_eq!(join_cmd_lines("cd sub\r\n\r\nrem note\n:: note\nnpm test\n"), "cd sub & npm test");
+        assert_eq!(join_cmd_lines("if 1==1 (\n  echo a\n  echo b\n) else (\n  echo c\n)"), "if 1==1 ( echo a & echo b ) else ( echo c )");
+        assert_eq!(join_cmd_lines("echo a ^\n b\nx &&\ny"), "echo a b & x && y");
+        let cancel = AtomicBool::new(false);
+        let r = run_shell("echo one\necho two\nif 1==1 (\n  echo three\n)\nexit 2", &std::env::temp_dir(), Duration::from_secs(30), &cancel);
+        assert!(r.contains("one") && r.contains("two") && r.contains("three") && r.contains("[exit 2]"), "{r}");
+    }
+
+    #[test]
+    fn edit_reports_correct_line() {
+        assert_eq!(apply_edit("a\nb\nc\n", "b", "B", false).unwrap().line, 2);
+        assert_eq!(apply_edit("a\nb\nc\n", "a", "A", false).unwrap().line, 1);
+        assert_eq!(apply_edit("a\nxb\n", "b", "B", false).unwrap().line, 2);
+    }
+
+    #[test]
+    fn fuzzy_edit_keeps_tabs_and_crlf_eof() {
+        // Makefile: рецепт з табуляцією, модель шле пробіли
+        let r = apply_edit("all:\n\techo hi\n", "all:\n    echo hi", "all:\n    echo bye\n    echo done", false).unwrap();
+        assert!(r.fuzzy);
+        assert_eq!(r.text, "all:\n\techo bye\n\techo done\n");
+        // Python з табами: новий глибший рівень теж табом
+        let r = apply_edit("def f():\n\tif x:\n\t\treturn 1\n", "  if x:\n    return 1", "  if x:\n    if y:\n      return 2", false).unwrap();
+        assert_eq!(r.text, "def f():\n\tif x:\n\t\tif y:\n\t\t\treturn 2\n");
+        // CRLF без фінального переводу рядка: без зайвого \r у кінці
+        let r = apply_edit("a\r\n  b\r\n  c", "b\nc", "B\nC", false).unwrap();
+        assert_eq!(r.text, "a\r\n  B\r\n  C");
+        let r = apply_edit("a\r\n  b\r\n  c\r\n", "b\nc", "B\nC", false).unwrap();
+        assert_eq!(r.text, "a\r\n  B\r\n  C\r\n");
     }
 
     #[test]
