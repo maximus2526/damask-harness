@@ -38,7 +38,7 @@ pub struct EngineInfo {
     pub stop: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Default)]
 pub struct ModelEntry {
     pub id: String,
     pub name: String,
@@ -56,7 +56,7 @@ pub struct ModelEntry {
     pub files: Vec<FileEntry>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Default)]
 pub struct FileEntry {
     pub name: String,
     pub size: u64,
@@ -147,11 +147,21 @@ fn part_path(p: &Path) -> PathBuf {
 }
 
 pub fn disk_state(e: &ModelEntry, roots: &[PathBuf]) -> Disk {
+    let complete = |dir: &Path| e.files.iter().all(|f| fs::metadata(dir.join(&f.name)).map(|md| md.len() == f.size).unwrap_or(false));
     for r in roots {
         let dir = r.join(&e.dir);
-        let ok = e.files.iter().all(|f| fs::metadata(dir.join(&f.name)).map(|md| md.len() == f.size).unwrap_or(false));
-        if ok {
+        if complete(&dir) {
             return Disk::Installed(dir);
+        }
+    }
+    // скачане вручну чи іншим інструментом у сусідню теку (напр. mmproj поруч з abliterated) — теж рахується
+    for r in roots {
+        let Ok(rd) = fs::read_dir(r) else { continue };
+        for d in rd.flatten() {
+            let dir = d.path();
+            if dir.is_dir() && complete(&dir) {
+                return Disk::Installed(dir);
+            }
         }
     }
     for r in roots {
@@ -396,6 +406,17 @@ pub type Jobs = HashMap<String, Job>;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_files_in_sibling_folder() {
+        let root = std::env::temp_dir().join(format!("damask-sib-{}", std::process::id()));
+        let other = root.join("qwen4-abliterated");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("mmproj.gguf"), b"12345").unwrap();
+        let e = ModelEntry { dir: "qwen4-UD-IQ4_XS".into(), files: vec![FileEntry { name: "mmproj.gguf".into(), size: 5, ..Default::default() }], ..Default::default() };
+        assert!(matches!(disk_state(&e, &[root.clone()]), Disk::Installed(d) if d == other));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     #[test]

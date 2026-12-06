@@ -146,6 +146,12 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
         if app.mm.to_top > 0 {
             app.mm.to_top -= 1;
             ctx.request_repaint();
+            // фокус у полі вводу під модалкою просить прокрутку до курсора — і її підхоплює наш список
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
             sa = sa.vertical_scroll_offset(0.0);
         }
         sa.show(ui, |ui| {

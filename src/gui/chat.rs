@@ -286,9 +286,11 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, 
         let _ = r;
     });
     // дії — тихий рядок під бульбашкою праворуч; висота зарезервована, щоб нічого не стрибало
-    let hovered = ui.rect_contains_pointer(egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), top), egui::pos2(ui.max_rect().right(), ui.cursor().top() + 24.0)));
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.set_height(24.0);
+    let row = action_row(ui);
+    let hovered = ui.rect_contains_pointer(egui::Rect::from_min_max(egui::pos2(row.left(), top), row.max));
+    {
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)));
+        let ui = &mut ui;
         ui.spacing_mut().item_spacing.x = 2.0;
         if hovered {
             if mini_icon(ui, "⧉", "Копіювати").clicked() {
@@ -306,8 +308,13 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, 
                 }
             }
         }
-    });
+    }
     ui.add_space(4.0);
+}
+
+/// Рядок дій фіксованої висоти: іконки малюються поверх нього, тож наведення не змінює розмітку.
+fn action_row(ui: &mut egui::Ui) -> egui::Rect {
+    ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), egui::Sense::hover()).0
 }
 
 /// Маленька іконка-дія (24×24) для рядків під повідомленнями.
@@ -343,7 +350,10 @@ fn queued(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 })
                 .response;
             if ui.rect_contains_pointer(r.rect.expand(30.0)) {
-                if mini_icon(ui, "✕", "Прибрати з черги").clicked() {
+                // поверх, ліворуч від бульбашки — не зсуває рядок
+                let br = egui::Rect::from_min_size(egui::pos2(r.rect.left() - 28.0, r.rect.top() + 4.0), Vec2::splat(24.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
+                if mini_icon(&mut child, "✕", "Прибрати з черги").clicked() {
                     actions.push(Action::Unqueue(*k));
                 }
             }
@@ -365,8 +375,10 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
     });
     let hovered = ui.rect_contains_pointer(r.response.rect.expand2(Vec2::new(0.0, 14.0)));
     // дії під відповіддю: видно на останній або при наведенні; місце резервується, щоб нічого не стрибало
-    ui.horizontal(|ui| {
-        ui.set_min_height(22.0);
+    let row = action_row(ui);
+    {
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
+        let ui = &mut ui;
         ui.spacing_mut().item_spacing.x = 2.0;
         if hovered || last {
             if mini_icon(ui, "⧉", "Копіювати відповідь").clicked() {
@@ -390,7 +402,7 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
             ui.label(RichText::new(parts.join(" · ")).size(11.0).color(FAINT))
                 .on_hover_text("decode — швидкість генерації відповіді\nprefill — швидкість читання промпту (контексту)");
         }
-    });
+    }
     ui.add_space(6.0);
 }
 
