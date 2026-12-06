@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Тайм-аут одного виклику тула.
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Помилка скасування («Стоп»); йде моделі, тому англійською.
+const CANCELLED: &str = "cancelled by user";
 
 /// Одне повідомлення JSON-RPC, прочитане зі стандартного виводу сервера.
 #[derive(Debug)]
@@ -54,12 +56,42 @@ pub struct McpConnection {
     next_id: i64,
 }
 
-/// Команда запуску: на Windows npx/uvx/… — це .cmd, тож без розширення .exe йдемо через cmd /c.
+/// Знайти команду в PATH з розширеннями PATHEXT (як cmd.exe, але без поточної теки).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_on_path(cmd: &str, path: &std::ffi::OsStr, pathext: &str) -> Option<std::path::PathBuf> {
+    let has_ext = std::path::Path::new(cmd).extension().is_some();
+    for dir in std::env::split_paths(path).filter(|d| !d.as_os_str().is_empty()) {
+        if has_ext && dir.join(cmd).is_file() {
+            return Some(dir.join(cmd));
+        }
+        for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+            let p = dir.join(format!("{cmd}{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Команда запуску: на Windows npx/uvx/… — це .cmd. Знайдений у PATH .exe/.cmd/.bat запускаємо напряму:
+/// для .cmd/.bat std сам безпечно екранує аргументи (`&`, `|`, `%VAR%` у args не інтерпретуються cmd).
+/// Інакше (не знайдено, .js/.vbs…) — як раніше через cmd /c.
 fn server_command(server: &McpServer) -> Command {
     #[cfg(windows)]
     {
         let c = server.command.to_ascii_lowercase();
         if !c.ends_with(".exe") && !c.contains('\\') && !c.contains('/') && c != "cmd" {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+            if let Some(p) = find_on_path(&server.command, &path, &pathext) {
+                let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                if ["exe", "com", "bat", "cmd"].contains(&ext.as_str()) {
+                    let mut cmd = Command::new(p);
+                    cmd.args(&server.args);
+                    return cmd;
+                }
+            }
             let mut cmd = Command::new("cmd.exe");
             cmd.arg("/D").arg("/C").arg(&server.command).args(&server.args);
             return cmd;
@@ -131,20 +163,35 @@ impl McpConnection {
         let start = Instant::now();
         loop {
             if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
-                return Err("скасовано користувачем".into());
+                // з'єднання лишається робочим: сервер дізнається про скасування, а його пізню відповідь пропустимо за id
+                let _ = self.notify("notifications/cancelled", json!({"requestId": id, "reason": "cancelled by user"}));
+                return Err(CANCELLED.into());
             }
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err(format!("тайм-аут {} с — сервер не відповів", timeout.as_secs()));
             }
             match self.rx.recv_timeout(left.min(Duration::from_millis(200))) {
-                // пропускаємо запити сервера до клієнта і чужі відповіді
+                // запит сервера до клієнта (має `method`) — не відповідь, навіть якщо id збігся
+                Ok(Some(v)) if v.get("method").is_some() => self.answer_server_request(&v),
                 Ok(Some(v)) if v.get("id").and_then(|i| i.as_i64()) == Some(id) => return Ok(v),
+                // чужі (запізнілі) відповіді пропускаємо
                 Ok(Some(_)) => {}
                 Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err("MCP-сервер завершився".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    /// Відповісти на запит сервера: `ping` → `{}`, решта (sampling, roots…) не підтримується.
+    fn answer_server_request(&mut self, req: &Value) {
+        let Some(id) = req.get("id").cloned() else { return };
+        let msg = if req["method"] == "ping" {
+            json!({"jsonrpc":"2.0","id":id,"result":{}})
+        } else {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+        };
+        let _ = self.stdin.write_all(encode(&msg).as_bytes()).and_then(|_| self.stdin.flush());
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -244,6 +291,11 @@ fn api_name(server: &str, tool: &str) -> String {
     n
 }
 
+/// FNV-1a: стабільний між запусками хеш для суфікса імені.
+fn fnv1a(s: &str) -> u32 {
+    s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
 struct Entry {
     cfg: McpServer,
     conn: Option<McpConnection>,
@@ -298,15 +350,35 @@ impl McpPool {
         }
     }
 
+    /// Унікальні API-імена всіх тулів: (індекс сервера, індекс тула, ім'я).
+    /// `api_name` втрачає не-ASCII і обрізає до 64, тож різні тули можуть злитися — при збігу додаємо хеш-суфікс.
+    fn api_names(&self) -> Vec<(usize, usize, String)> {
+        let mut used = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (ei, e) in self.entries.iter().enumerate() {
+            for (ti, t) in e.tools.iter().enumerate() {
+                let base = api_name(&e.cfg.name, &t.name);
+                let mut n = base.clone();
+                let mut k = 0u32;
+                while !used.insert(n.clone()) {
+                    k += 1;
+                    let tag = format!("_{:08x}", fnv1a(&format!("{}\0{}\0{k}", e.cfg.name, t.name)));
+                    n = format!("{}{tag}", &base[..base.len().min(64 - tag.len())]);
+                }
+                out.push((ei, ti, n));
+            }
+        }
+        out
+    }
+
     pub fn defs(&self) -> Vec<ToolDef> {
-        self.entries
-            .iter()
-            .filter(|e| e.conn.is_some())
-            .flat_map(|e| {
-                e.tools.iter().map(move |t| {
-                    let desc = if t.description.is_empty() { format!("MCP tool of {}", e.cfg.name) } else { t.description.clone() };
-                    ToolDef::new(&api_name(&e.cfg.name, &t.name), &desc, t.schema.clone())
-                })
+        self.api_names()
+            .into_iter()
+            .filter(|(ei, _, _)| self.entries[*ei].conn.is_some())
+            .map(|(ei, ti, api)| {
+                let (e, t) = (&self.entries[ei], &self.entries[ei].tools[ti]);
+                let desc = if t.description.is_empty() { format!("MCP tool of {}", e.cfg.name) } else { t.description.clone() };
+                ToolDef::new(&api, &desc, t.schema.clone())
             })
             .collect()
     }
@@ -318,23 +390,23 @@ impl McpPool {
 
     /// Виклик за API-іменем з можливістю скасування («Стоп» не чекає тайм-ауту).
     pub fn call_with(&mut self, api: &str, args: Value, cancel: Option<&AtomicBool>) -> Option<String> {
-        for e in &mut self.entries {
-            let Some(t) = e.tools.iter().find(|t| api_name(&e.cfg.name, &t.name) == api) else { continue };
-            let tool = t.name.clone();
-            let Some(conn) = e.conn.as_mut() else {
-                return Some(format!("ERROR: MCP server '{}' is down", e.cfg.name));
-            };
-            return Some(match conn.call_tool_with(&tool, args, cancel) {
-                Ok(t) => t,
-                Err(err) => {
-                    e.conn = None;
-                    e.error = Some(err.clone());
-                    e.failed_at = Some(Instant::now());
-                    format!("ERROR: {err}")
-                }
-            });
-        }
-        None
+        let (ei, ti, _) = self.api_names().into_iter().find(|(_, _, n)| n == api)?;
+        let e = &mut self.entries[ei];
+        let tool = e.tools[ti].name.clone();
+        let Some(conn) = e.conn.as_mut() else {
+            return Some(format!("ERROR: MCP server '{}' is down", e.cfg.name));
+        };
+        Some(match conn.call_tool_with(&tool, args, cancel) {
+            Ok(t) => t,
+            // «Стоп» — не збій сервера: з'єднання лишаємо
+            Err(err) if err == CANCELLED => format!("ERROR: {err}"),
+            Err(err) => {
+                e.conn = None;
+                e.error = Some(err.clone());
+                e.failed_at = Some(Instant::now());
+                format!("ERROR: {err}")
+            }
+        })
     }
 
     pub fn status(&self, servers: &[McpServer]) -> Vec<McpStatus> {
@@ -377,5 +449,41 @@ mod tests {
     fn api_names_are_sanitized() {
         assert_eq!(api_name("my fs", "read.file"), "my_fs__read_file");
         assert!(api_name(&"x".repeat(50), &"y".repeat(50)).len() <= 64);
+    }
+
+    fn entry(server: &str, tools: &[&str]) -> Entry {
+        let info = |n: &&str| McpToolInfo { name: n.to_string(), description: String::new(), schema: json!({"type":"object"}) };
+        Entry { cfg: McpServer { name: server.into(), command: "x".into(), args: vec![], enabled: true }, conn: None, tools: tools.iter().map(info).collect(), error: None, failed_at: None }
+    }
+
+    #[test]
+    fn colliding_api_names_get_unique_suffixes() {
+        // кирилиця → '_' : «файли» і «диски» дають однакове «_____»; «my fs» і «my_fs» теж збігаються
+        let pool = McpPool { entries: vec![entry("файли", &["read", "read"]), entry("диски", &["read"]), entry("my fs", &["x"]), entry("my_fs", &["x"])] };
+        let names: Vec<String> = pool.api_names().into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(names[0], "_______read");
+        let set: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(set.len(), names.len(), "{names:?}");
+        assert!(names.iter().all(|n| n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')));
+        // довгі імена: суфікс уміщається в 64
+        let long = McpPool { entries: vec![entry(&"s".repeat(70), &["a"]), entry(&"s".repeat(71), &["a"])] };
+        let n = long.api_names();
+        assert_ne!(n[0].2, n[1].2);
+        assert!(n[1].2.len() <= 64);
+        // імена стабільні між викликами (defs і call_with мають збігатися)
+        assert_eq!(pool.api_names(), pool.api_names());
+    }
+
+    #[test]
+    fn finds_commands_on_path_with_pathext() {
+        let dir = std::env::temp_dir().join(format!("damask_findpath_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tool1.CMD"), "").unwrap();
+        let path = std::env::join_paths([std::path::PathBuf::from(""), dir.join("nope"), dir.clone()]).unwrap();
+        let found = find_on_path("tool1", &path, ".COM;.EXE;.BAT;.CMD").unwrap();
+        assert_eq!(found.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "tool1.cmd");
+        assert!(find_on_path("tool2", &path, ".EXE;.CMD").is_none());
+        assert!(find_on_path("tool1.CMD", &path, ".EXE").is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

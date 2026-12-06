@@ -4,6 +4,7 @@ use crate::config::{ApiSettings, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -394,14 +395,45 @@ pub struct StreamAccumulator {
     pub usage: Option<Usage>,
     /// llama.cpp `timings`: (prompt_per_second, predicted_per_second).
     pub timings: Option<(f32, f32)>,
+    /// Помилка, яку сервер передав у стрімі (`error:` або `data: {"error":…}`).
+    pub error: Option<String>,
     split: ThinkSplit,
+    /// Чи був хоч один валідний `data:`-рядок (інакше відповідь — не SSE).
+    saw_data: bool,
+    /// Рядки поза SSE (сервер проігнорував `stream: true` і віддав звичайний JSON).
+    raw: String,
+}
+
+/// Межа кількості паралельних tool calls (захист від `index` на кшталт 10^18).
+const MAX_CALLS: usize = 128;
+/// Скільки байтів не-SSE відповіді зберігаємо для розбору.
+const MAX_RAW: usize = 1 << 20;
+
+/// Текст помилки з JSON сервера: `{"error":{"message":…}}`, `{"message":…}` або рядок.
+fn error_text(v: &serde_json::Value) -> String {
+    let e = v.get("error").filter(|e| !e.is_null()).unwrap_or(v);
+    match e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()) {
+        Some(m) => m.to_string(),
+        None => e.to_string(),
+    }
 }
 
 impl StreamAccumulator {
     /// Парсить один SSE-рядок. Повертає нові шматки для GUI.
     pub fn feed(&mut self, line: &str) -> Vec<StreamEvent> {
         let mut evs = Vec::new();
-        let Some(data) = line.trim().strip_prefix("data:").map(|s| s.trim()) else {
+        let t = line.trim();
+        // llama.cpp шле помилку посеред стріму як `error: {…}`
+        if let Some(e) = t.strip_prefix("error:").map(|s| s.trim()) {
+            self.error = Some(serde_json::from_str::<serde_json::Value>(e).map(|v| error_text(&v)).unwrap_or_else(|_| e.to_string()));
+            return evs;
+        }
+        let Some(data) = t.strip_prefix("data:").map(|s| s.trim()) else {
+            let sse = t.is_empty() || t.starts_with(':') || ["event:", "id:", "retry:"].iter().any(|p| t.starts_with(p));
+            if !sse && self.raw.len() < MAX_RAW {
+                self.raw.push_str(line);
+                self.raw.push('\n');
+            }
             return evs;
         };
         if data == "[DONE]" || data.is_empty() {
@@ -410,6 +442,11 @@ impl StreamAccumulator {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
             return evs;
         };
+        self.saw_data = true;
+        if v.get("error").is_some_and(|e| !e.is_null()) {
+            self.error = Some(error_text(&v));
+            return evs;
+        }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             let g = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             self.usage = Some(Usage { prompt_tokens: g("prompt_tokens"), completion_tokens: g("completion_tokens") });
@@ -434,11 +471,29 @@ impl StreamAccumulator {
         }
         if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
             for c in calls {
-                let idx = c.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                let id = c.get("id").and_then(|i| i.as_str()).filter(|s| !s.is_empty());
+                let named = c.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).is_some_and(|n| !n.is_empty());
+                let idx = match c.get("index").and_then(|i| i.as_u64()) {
+                    Some(i) => i.min(MAX_CALLS as u64) as usize,
+                    // без `index` (деякі сервери): новий id або нове ім'я — наступний виклик, інакше продовження останнього
+                    None => match self.calls.last() {
+                        None => 0,
+                        Some((lid, lname, _)) => {
+                            let new = match id {
+                                Some(id) => !lid.is_empty() && lid != id,
+                                None => named && !lname.is_empty(),
+                            };
+                            self.calls.len() - usize::from(!new)
+                        }
+                    },
+                };
+                if idx >= MAX_CALLS {
+                    continue;
+                }
                 while self.calls.len() <= idx {
                     self.calls.push(Default::default());
                 }
-                if let Some(id) = c.get("id").and_then(|i| i.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(id) = id {
                     self.calls[idx].0 = id.to_string();
                 }
                 if let Some(fc) = c.get("function") {
@@ -465,6 +520,42 @@ impl StreamAccumulator {
         }
     }
 
+    /// Кінець відповіді: помилка сервера → Err; не-SSE JSON (сервер проігнорував `stream`) розбираємо як звичайну відповідь.
+    pub fn finish_body(&mut self) -> Result<Vec<StreamEvent>, String> {
+        let mut evs = Vec::new();
+        if self.error.is_none() && !self.saw_data && !self.raw.trim().is_empty() {
+            let head: String = self.raw.trim().chars().take(300).collect();
+            let v = serde_json::from_str::<serde_json::Value>(self.raw.trim()).map_err(|_| lf!("Unexpected response from the server (not SSE): {head}", "Неочікувана відповідь сервера (не SSE): {head}"))?;
+            if v.get("error").is_some_and(|e| !e.is_null()) {
+                self.error = Some(error_text(&v));
+            } else if let Some(msg) = v.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")) {
+                // той самий розбір, що й для дельти стріму
+                let mut delta = msg.clone();
+                if let Some(calls) = delta.get_mut("tool_calls").and_then(|t| t.as_array_mut()) {
+                    for (i, c) in calls.iter_mut().enumerate() {
+                        if let Some(o) = c.as_object_mut() {
+                            o.entry("index").or_insert(serde_json::json!(i));
+                        }
+                    }
+                }
+                let mut chunk = serde_json::json!({"choices": [{"delta": delta}]});
+                for k in ["usage", "timings"] {
+                    if let Some(x) = v.get(k) {
+                        chunk[k] = x.clone();
+                    }
+                }
+                evs = self.feed(&format!("data: {chunk}"));
+            } else {
+                return Err(lf!("Unexpected response from the server: {head}", "Неочікувана відповідь сервера: {head}"));
+            }
+        }
+        if let Some(e) = &self.error {
+            return Err(lf!("Server error: {e}", "Помилка сервера: {e}"));
+        }
+        evs.extend(self.finish());
+        Ok(evs)
+    }
+
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let mut evs = Vec::new();
         let (out, think) = self.split.finish();
@@ -473,13 +564,17 @@ impl StreamAccumulator {
     }
 
     /// Готові tool-виклики (виклик без id отримує згенерований id — деякі сервери його не шлють).
+    /// Згенеровані id унікальні між кроками й сесіями (час + лічильник): GUI зіставляє результати тулів за id по всій історії.
     pub fn tool_calls(&self) -> Vec<ToolCall> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let tag = format!("{ms:x}{:02x}", SEQ.fetch_add(1, Ordering::Relaxed) & 0xff);
         self.calls
             .iter()
             .enumerate()
             .filter(|(_, (_, name, _))| !name.is_empty())
             .map(|(i, (id, name, args))| ToolCall {
-                id: if id.is_empty() { format!("call_{i}_{}", name) } else { id.clone() },
+                id: if id.is_empty() { format!("call_{tag}_{i}") } else { id.clone() },
                 name: name.clone(),
                 arguments: args.clone(),
             })
@@ -496,8 +591,87 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
+/// Що потік HTTP-запиту передає в `stream_chat`.
+enum Wire {
+    /// Заголовки відповіді отримано; момент відправки вдалої спроби.
+    Sent(Instant),
+    Line(String),
+    End,
+    Fail(String),
+}
+
+/// Ставить прапорець при виході з `stream_chat` (будь-яким шляхом) — потік запиту кидає з'єднання.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// HTTP-запит і читання SSE в окремому потоці: блокуючі `send_string`/`read_line` (тайм-аут читання 900 с —
+/// prefill довгого промпту) не тримають «Стоп», бо `stream_chat` лише опитує канал.
+fn spawn_request(url: String, base: String, key: String, body: String, stop: Arc<AtomicBool>) -> Result<mpsc::Receiver<Wire>, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("chat-http".into())
+        .spawn(move || {
+            let agent = http_agent();
+            let mut attempt = 0;
+            let resp = loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let sent = Instant::now();
+                let mut req = agent.post(&url).set("Content-Type", "application/json");
+                if !key.is_empty() {
+                    req = req.set("Authorization", &format!("Bearer {key}"));
+                }
+                match req.send_string(&body) {
+                    Ok(r) => {
+                        let _ = tx.send(Wire::Sent(sent));
+                        break r;
+                    }
+                    Err(ureq::Error::Status(code, r)) => {
+                        let mut text = String::new();
+                        let _ = r.into_reader().take(2000).read_to_string(&mut text);
+                        let _ = tx.send(Wire::Fail(lf!("HTTP {code} from {}: {}", "HTTP {code} від {}: {}", base, text.trim())));
+                        return;
+                    }
+                    Err(e) => {
+                        attempt += 1;
+                        if attempt > 2 {
+                            let _ = tx.send(Wire::Fail(lf!("No connection to {}: {e}", "Немає з'єднання з {}: {e}", base)));
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(800 * attempt));
+                    }
+                }
+            };
+            let mut reader = BufReader::new(resp.into_reader());
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Wire::End);
+                        return;
+                    }
+                    // після «Стоп» виходимо — drop закриває сокет, і сервер припиняє генерацію
+                    Ok(_) if stop.load(Ordering::Relaxed) || tx.send(Wire::Line(line)).is_err() => return,
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = tx.send(Wire::Fail(lf!("Stream interrupted: {e}", "Обрив стріму: {e}")));
+                        return;
+                    }
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
 /// Блокуючий стрім-чат через v1/chat/completions.
-/// `cancel` перевіряється на кожному SSE-рядку; повертає частковий результат з `cancelled=true`.
+/// `cancel` перевіряється щонайменше раз на 100 мс (і до заголовків відповіді); повертає частковий результат з `cancelled=true`.
 pub fn stream_chat(
     t: &ChatTarget,
     messages: &[Message],
@@ -507,47 +681,31 @@ pub fn stream_chat(
 ) -> Result<ChatResult, String> {
     let url = format!("{}/chat/completions", t.api.base_url.trim_end_matches('/'));
     let body = serde_json::to_string(&ChatRequest::build(t, messages, tools)).map_err(|e| e.to_string())?;
-    let agent = http_agent();
-    let mut attempt = 0;
-    let mut sent;
-    let resp = loop {
-        sent = Instant::now();
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
-        if !t.api.api_key.is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", t.api.api_key));
-        }
-        match req.send_string(&body) {
-            Ok(r) => break r,
-            Err(ureq::Error::Status(code, r)) => {
-                let mut text = String::new();
-                let _ = r.into_reader().take(2000).read_to_string(&mut text);
-                return Err(lf!("HTTP {code} from {}: {}", "HTTP {code} від {}: {}", t.api.base_url, text.trim()));
-            }
-            Err(e) => {
-                attempt += 1;
-                if attempt > 2 || cancel.load(Ordering::Relaxed) {
-                    return Err(lf!("No connection to {}: {e}", "Немає з'єднання з {}: {e}", t.api.base_url));
-                }
-                std::thread::sleep(Duration::from_millis(800 * attempt));
-            }
-        }
-    };
-    let start = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stop = StopOnDrop(stop.clone());
+    let rx = spawn_request(url, t.api.base_url.clone(), t.api.api_key.clone(), body, stop)?;
+    let mut sent = Instant::now();
+    let mut start = Instant::now();
     let mut first: Option<Instant> = None;
-    let mut reader = BufReader::new(resp.into_reader());
     let mut acc = StreamAccumulator::default();
-    let mut line = String::new();
     let mut cancelled = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| lf!("Stream interrupted: {e}", "Обрив стріму: {e}"))?;
-        if n == 0 {
-            break;
-        }
+        let line = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Wire::Sent(at)) => {
+                sent = at;
+                start = Instant::now();
+                continue;
+            }
+            Ok(Wire::Line(line)) => line,
+            Ok(Wire::End) => break,
+            Ok(Wire::Fail(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(l!("Stream interrupted", "Обрив стріму").into()),
+        };
         for ev in acc.feed(&line) {
             first.get_or_insert_with(Instant::now);
             on(ev);
@@ -556,7 +714,8 @@ pub fn stream_chat(
             first = Some(Instant::now());
         }
     }
-    for ev in acc.finish() {
+    let tail = if cancelled { acc.finish() } else { acc.finish_body()? };
+    for ev in tail {
         on(ev);
     }
     let gen = first.map(|f| f.elapsed()).unwrap_or_else(|| start.elapsed());
@@ -705,7 +864,137 @@ mod tests {
     fn tool_call_without_id_gets_generated_id() {
         let mut acc = StreamAccumulator::default();
         acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ls","arguments":"{}"}}]}}]}"#);
-        assert_eq!(acc.tool_calls()[0].id, "call_0_ls");
+        let a = acc.tool_calls()[0].id.clone();
+        assert!(a.starts_with("call_") && a.ends_with("_0"), "{a}");
+        // наступний крок/хід з тим самим тулом не повторює id (GUI зіставляє результати за id по всій історії)
+        let mut acc2 = StreamAccumulator::default();
+        acc2.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ls","arguments":"{}"}}]}}]}"#);
+        assert_ne!(acc2.tool_calls()[0].id, a);
+    }
+
+    #[test]
+    fn tool_calls_without_index_are_not_merged() {
+        let mut acc = StreamAccumulator::default();
+        acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"ls","arguments":"{}"}},{"id":"b","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]}"#);
+        // продовження без index і без id дописується до останнього виклику
+        acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"grep","arguments":"{\"q\":"}}]}}]}"#);
+        acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"x\"}"}}]}}]}"#);
+        let c = acc.tool_calls();
+        assert_eq!(c.len(), 3);
+        assert_eq!((c[0].name.as_str(), c[0].arguments.as_str()), ("ls", "{}"));
+        assert_eq!((c[1].name.as_str(), c[1].arguments.as_str()), ("read", r#"{"path":"a"}"#));
+        assert_eq!((c[2].name.as_str(), c[2].arguments.as_str()), ("grep", r#"{"q":"x"}"#));
+    }
+
+    #[test]
+    fn huge_tool_call_index_is_ignored() {
+        let mut acc = StreamAccumulator::default();
+        acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1000000000000000000,"function":{"name":"ls","arguments":"{}"}}]}}]}"#);
+        assert!(acc.calls.len() <= MAX_CALLS);
+        assert!(acc.tool_calls().is_empty());
+    }
+
+    #[test]
+    fn stream_errors_are_reported() {
+        let mut acc = StreamAccumulator::default();
+        acc.feed(r#"data: {"choices":[{"delta":{"content":"по"}}]}"#);
+        acc.feed(r#"error: {"code":500,"message":"context size exceeded","type":"server_error"}"#);
+        assert!(acc.finish_body().unwrap_err().contains("context size exceeded"));
+        let mut acc = StreamAccumulator::default();
+        acc.feed(r#"data: {"error":{"message":"rate limited","code":429}}"#);
+        assert!(acc.finish_body().unwrap_err().contains("rate limited"));
+        // звичайний SSE без помилок
+        let mut acc = StreamAccumulator::default();
+        acc.feed(r#"data: {"choices":[{"delta":{"content":"ок"}}]}"#);
+        assert_eq!(acc.finish_body().unwrap(), vec![]);
+        assert_eq!(acc.content, "ок");
+    }
+
+    #[test]
+    fn non_streaming_json_body_is_parsed() {
+        let mut acc = StreamAccumulator::default();
+        for l in ["{", r#"  "choices": [{"message": {"role": "assistant", "content": "<think>хм</think>Привіт", "#, r#"    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]}}],"#, r#"  "usage": {"prompt_tokens": 5, "completion_tokens": 2}"#, "}"] {
+            assert!(acc.feed(l).is_empty());
+        }
+        let evs = acc.finish_body().unwrap();
+        assert!(evs.contains(&StreamEvent::Text("Привіт".into())), "{evs:?}");
+        assert_eq!(acc.reasoning, "хм");
+        assert_eq!(acc.tool_calls()[0].id, "c1");
+        assert_eq!(acc.usage, Some(Usage { prompt_tokens: 5, completion_tokens: 2 }));
+        let mut acc = StreamAccumulator::default();
+        acc.feed("<html>502 Bad Gateway</html>");
+        assert!(acc.finish_body().unwrap_err().contains("502"));
+        let mut acc = StreamAccumulator::default();
+        acc.feed(r#"{"error":{"message":"model not loaded"}}"#);
+        assert!(acc.finish_body().unwrap_err().contains("model not loaded"));
+    }
+
+    /// Мінімальний HTTP-сервер на loopback: читає один запит, чекає `hold`, віддає `resp` (якщо є).
+    fn serve_once(resp: Option<String>, hold: Duration) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // заголовки + тіло за Content-Length
+            loop {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if buf.len() >= h + 4 + len {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(hold);
+            if let Some(r) = resp {
+                let _ = s.write_all(r.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    fn chat_with(base: String, cancel: &AtomicBool) -> Result<ChatResult, String> {
+        let api = ApiSettings { base_url: base, ..Default::default() };
+        let t = ChatTarget { api: &api, model: "m", thinking: ThinkingLevel::Low };
+        stream_chat(&t, &[Message::user("hi")], None, cancel, &mut |_| {})
+    }
+
+    #[test]
+    fn stop_is_honoured_while_waiting_for_the_server() {
+        // сервер «думає» 20 с і нічого не шле (prefill довгого промпту)
+        let base = serve_once(None, Duration::from_secs(20));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            c.store(true, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        let res = chat_with(base, &cancel).unwrap();
+        assert!(res.cancelled);
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn sse_and_plain_json_responses_over_http() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"при\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"віт\"}}]}\n\ndata: [DONE]\n\n";
+        let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+        let res = chat_with(serve_once(Some(r), Duration::ZERO), &AtomicBool::new(false)).unwrap();
+        assert_eq!(res.content, "привіт");
+        assert!(!res.cancelled);
+        let json = r#"{"choices":[{"message":{"role":"assistant","content":"готово"}}]}"#;
+        let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len());
+        assert_eq!(chat_with(serve_once(Some(r), Duration::ZERO), &AtomicBool::new(false)).unwrap().content, "готово");
+        let r = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom".to_string();
+        assert!(chat_with(serve_once(Some(r), Duration::ZERO), &AtomicBool::new(false)).unwrap_err().contains("boom"));
     }
 
     #[test]
