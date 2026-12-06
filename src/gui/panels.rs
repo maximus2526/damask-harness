@@ -585,7 +585,7 @@ pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Acti
                                 if crate::openai::image_mime(&p).is_some() {
                                     app.attach.push(p);
                                 } else {
-                                    app.input.push_str(&p);
+                                    append_path(&mut app.input, &p);
                                 }
                             }
                             ui.horizontal(|ui| {
@@ -1059,11 +1059,36 @@ fn project_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
     });
 }
 
+/// Дописати перетягнутий шлях у поле вводу через пробіл (не зліплюючи з текстом і попереднім шляхом).
+fn append_path(input: &mut String, path: &str) {
+    if !input.is_empty() && !input.ends_with(char::is_whitespace) {
+        input.push(' ');
+    }
+    input.push_str(path);
+}
+
 pub fn short(s: &str, n: usize) -> String {
     let s = s.replace('\n', " ");
     if s.chars().count() <= n {
         s
     } else {
         format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_paths_are_separated() {
+        let mut s = String::new();
+        append_path(&mut s, "C:\\a.txt");
+        assert_eq!(s, "C:\\a.txt");
+        append_path(&mut s, "C:\\b.rs");
+        assert_eq!(s, "C:\\a.txt C:\\b.rs");
+        let mut s = String::from("look at\n");
+        append_path(&mut s, "C:\\c.md");
+        assert_eq!(s, "look at\nC:\\c.md");
     }
 }

@@ -21,6 +21,8 @@ pub const KNOWN: &[(&str, u16)] = &[
 pub struct Candidate {
     pub name: String,
     pub base: String,
+    /// Надсилати API-ключ: лише налаштованому `api.base_url`, а не кожному порту, що відповів.
+    pub send_key: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,10 +39,11 @@ fn norm(base: &str) -> String {
 /// Список адрес для перевірки: поточний API, бекенди з конфігу, потім типові порти. Без дублів.
 pub fn candidates(cfg: &Config) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
+    let cur = norm(&cfg.api.base_url);
     let mut push = |name: String, base: String| {
         let base = norm(&base);
         if !base.is_empty() && !out.iter().any(|c| c.base == base) {
-            out.push(Candidate { name, base });
+            out.push(Candidate { name, send_key: base == cur, base });
         }
     };
     for b in cfg.backends.iter().filter(|b| b.kind != BackendKind::App && !b.url.is_empty()) {
@@ -49,9 +52,8 @@ pub fn candidates(cfg: &Config) -> Vec<Candidate> {
     for (name, port) in KNOWN {
         push(name.to_string(), format!("http://127.0.0.1:{port}/v1"));
     }
-    let cur = norm(&cfg.api.base_url);
     if !out.iter().any(|c| c.base == cur) {
-        out.insert(0, Candidate { name: l!("current", "поточний").into(), base: cur });
+        out.insert(0, Candidate { name: l!("current", "поточний").into(), base: cur, send_key: true });
     }
     out
 }
@@ -70,7 +72,7 @@ pub fn parse_models(v: &serde_json::Value) -> Option<Vec<String>> {
 pub fn probe(c: &Candidate, key: &str) -> Option<Found> {
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_millis(350)).timeout(Duration::from_millis(2500)).build();
     let mut req = agent.get(&format!("{}/models", c.base));
-    if !key.is_empty() {
+    if c.send_key && !key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
     let v: serde_json::Value = req.call().ok()?.into_json().ok()?;
@@ -134,6 +136,34 @@ mod tests {
     }
 
     #[test]
+    fn api_key_goes_only_to_configured_base() {
+        let mut cfg = Config::default();
+        cfg.api.base_url = "http://localhost:11434/v1".into();
+        let c = candidates(&cfg);
+        let keyed: Vec<_> = c.iter().filter(|c| c.send_key).map(|c| c.base.as_str()).collect();
+        assert_eq!(keyed, vec!["http://127.0.0.1:11434/v1"]);
+        // ключ не йде на чужий порт навіть під час скану
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(2) {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_lowercase().contains("authorization: bearer secret"));
+                let body = r#"{"data":[{"id":"m"}]}"#;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}/v1");
+        assert_eq!(scan(vec![Candidate { name: "other".into(), base: base.clone(), send_key: false }], "secret".into()).len(), 1);
+        assert!(!rx.recv().unwrap(), "ключ надіслано чужому серверу");
+        assert_eq!(scan(vec![Candidate { name: "cur".into(), base, send_key: true }], "secret".into()).len(), 1);
+        assert!(rx.recv().unwrap(), "поточному серверу ключ потрібен");
+    }
+
+    #[test]
     fn pick_prefers_current_and_skips_embeddings() {
         let f = Found { name: "x".into(), base: "b".into(), models: vec!["nomic-embed".into(), "qwen".into()] };
         assert_eq!(pick_model(&f, "zzz").as_deref(), Some("qwen"));
@@ -155,8 +185,8 @@ mod tests {
         // мертвий порт: прив'язати й одразу закрити
         let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let cands = vec![
-            Candidate { name: "dead".into(), base: format!("http://127.0.0.1:{dead}/v1") },
-            Candidate { name: "live".into(), base: format!("http://127.0.0.1:{port}/v1") },
+            Candidate { name: "dead".into(), base: format!("http://127.0.0.1:{dead}/v1"), send_key: false },
+            Candidate { name: "live".into(), base: format!("http://127.0.0.1:{port}/v1"), send_key: false },
         ];
         let t = std::time::Instant::now();
         let found = scan(cands, String::new());
