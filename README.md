@@ -180,3 +180,7 @@ Environment variables for UI tests:
 - `MK_SEND=<text>`, where `|||` separates several messages;
 - `MK_MODELS=1` opens the model manager;
 - `MK_AUTOEXEC=1` runs the plan right after planning.
+
+## License
+
+[MIT](LICENSE).
