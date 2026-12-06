@@ -299,7 +299,7 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, 
                 actions.push(Action::Copy(text.clone()));
             }
             if !busy {
-                if mini_icon(ui, "✎", l!("Edit: put the text back into the input and remove everything after it", "Редагувати: повернути текст у поле вводу і прибрати все після нього")).clicked() {
+                if mini_icon(ui, "✎", l!("Edit: put the text back into the input and remove everything after it (files the agent changed after it are restored)", "Редагувати: повернути текст у поле вводу і прибрати все після нього (файли, змінені агентом після нього, повертаються)")).clicked() {
                     actions.push(Action::EditFrom(i));
                 }
                 // файл-маніфест є лише там, де агент щось змінював
@@ -539,7 +539,7 @@ fn live(app: &DamaskApp, ui: &mut egui::Ui) {
 }
 
 fn error_card(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    let Some(err) = &app.last_error else { return };
+    let Some(err) = app.active_error() else { return };
     if app.is_running() {
         return;
     }
