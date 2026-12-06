@@ -1,8 +1,10 @@
 pub mod agent;
 pub mod backends;
+pub mod checkpoint;
 pub mod config;
 pub mod discover;
 pub mod mcp;
+pub mod models;
 pub mod openai;
 pub mod project;
 pub mod sysmon;

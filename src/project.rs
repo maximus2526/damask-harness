@@ -14,17 +14,180 @@ pub struct Skill {
     pub global: bool,
 }
 
+/// Власна слеш-команда: `.damask/commands/<name>.md` (проєкт; старе `.mk/` теж читається) або `%APPDATA%/Damask Harness/commands/<name>.md`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub global: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProjectInfo {
     pub cwd: PathBuf,
     /// (файл, вміст обрізаний до AGENTS_CAP, повна довжина)
     pub agents: Option<(PathBuf, String, usize)>,
     pub skills: Vec<Skill>,
+    pub commands: Vec<Command>,
+    /// Відносні шляхи файлів проєкту (для @-згадок), до FILES_CAP. Заповнюється у фоні.
+    pub files: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ProjectInfo {
     pub fn scan(cwd: &Path) -> ProjectInfo {
-        ProjectInfo { cwd: cwd.to_path_buf(), agents: read_agents(cwd), skills: find_skills(cwd) }
+        let info = ProjectInfo { cwd: cwd.to_path_buf(), agents: read_agents(cwd), skills: find_skills(cwd), commands: find_commands(cwd), files: Default::default() };
+        // обхід тек може бути повільним (OneDrive, великі репо) — не блокуємо інтерфейс
+        let (dir, slot) = (cwd.to_path_buf(), info.files.clone());
+        std::thread::spawn(move || {
+            let list = list_files(&dir, FILES_CAP);
+            if let Ok(mut f) = slot.lock() {
+                *f = list;
+            }
+        });
+        info
+    }
+}
+
+pub const FILES_CAP: usize = 5000;
+/// Найбільший файл, що вставляється через @-згадку.
+pub const MENTION_CAP: u64 = 60_000;
+/// Маркери службових частин запиту (у бульбашці не показуються).
+pub const ATTACHED_MARK: &str = "\n\n[Attached files]";
+pub const COMMAND_MARK: &str = "\n\n[Command]";
+
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", ".idea", ".vs", ".next", "out", "bin", "obj"];
+
+pub fn global_commands_dir() -> PathBuf {
+    crate::config::data_dir().join("commands")
+}
+
+/// Команди проєкту перекривають глобальні з тим самим ім'ям.
+pub fn find_commands(cwd: &Path) -> Vec<Command> {
+    let mut out: Vec<Command> = Vec::new();
+    for (dir, global) in [(cwd.join(".damask").join("commands"), false), (cwd.join(".mk").join("commands"), false), (global_commands_dir(), true)] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut items: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+        items.sort();
+        for path in items {
+            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_lowercase().replace(' ', "-")) else { continue };
+            if out.iter().any(|c| c.name == stem) {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let (_, description) = parse_skill(&text, &stem);
+            out.push(Command { name: stem, description, body: strip_frontmatter(&text).trim().to_string(), global });
+        }
+    }
+    out
+}
+
+fn strip_frontmatter(text: &str) -> &str {
+    let t = text.trim_start();
+    if let Some(rest) = t.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            let after = &rest[end + 4..];
+            return after.strip_prefix('\n').or_else(|| after.strip_prefix("\r\n")).unwrap_or(after);
+        }
+    }
+    text
+}
+
+/// Підставити аргументи: $ARGUMENTS — увесь рядок, $1..$9 — слова. Без плейсхолдерів аргументи дописуються в кінець.
+pub fn expand_command(body: &str, args: &str) -> String {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let mut out = body.replace("$ARGUMENTS", args);
+    for i in (1..=9).rev() {
+        out = out.replace(&format!("${i}"), words.get(i - 1).copied().unwrap_or(""));
+    }
+    if out == body && !args.is_empty() {
+        out = format!("{body}\n\n{args}");
+    }
+    out
+}
+
+/// Файли проєкту (відносні шляхи через /), без службових і збіркових тек.
+pub fn list_files(cwd: &Path, cap: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![cwd.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_str()) && !(name.starts_with('.') && name != ".damask" && name != ".mk" && name != ".github") {
+                    stack.push(e.path());
+                }
+            } else if ft.is_file() {
+                if let Ok(r) = e.path().strip_prefix(cwd) {
+                    out.push(r.to_string_lossy().replace('\\', "/"));
+                    if out.len() >= cap {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Найкращі збіги для @-запиту: спершу за початком імені файлу, потім за входженням у шлях.
+pub fn match_files<'a>(files: &'a [String], q: &str, n: usize) -> Vec<&'a String> {
+    let q = q.to_lowercase();
+    let mut scored: Vec<(u8, usize, &String)> = files
+        .iter()
+        .filter_map(|f| {
+            let lf = f.to_lowercase();
+            let name = lf.rsplit('/').next().unwrap_or(&lf);
+            let score = if q.is_empty() || name.starts_with(&q) {
+                0
+            } else if name.contains(&q) {
+                1
+            } else if lf.contains(&q) {
+                2
+            } else {
+                return None;
+            };
+            Some((score, f.len(), f))
+        })
+        .collect();
+    scored.sort();
+    scored.into_iter().take(n).map(|(_, _, f)| f).collect()
+}
+
+/// `@шлях` у тексті → вміст файлу в кінці запиту (модель не витрачає крок на read).
+pub fn expand_mentions(cwd: &Path, text: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut parts = String::new();
+    for tok in text.split_whitespace() {
+        let Some(path) = tok.strip_prefix('@') else { continue };
+        let path = path.trim_end_matches([',', '.', ';', ':', ')', '!', '?']);
+        if path.is_empty() || seen.iter().any(|p| p == path) {
+            continue;
+        }
+        let full = cwd.join(path);
+        let Ok(md) = fs::metadata(&full) else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        seen.push(path.to_string());
+        if md.len() > MENTION_CAP {
+            parts.push_str(&format!("\n<file path=\"{path}\">[{} KB — too large to inline; use read with offset/limit]</file>", md.len() / 1024));
+            continue;
+        }
+        match fs::read(&full) {
+            Ok(b) if !b.contains(&0) => parts.push_str(&format!("\n<file path=\"{path}\">\n{}\n</file>", String::from_utf8_lossy(&b).trim_end())),
+            _ => parts.push_str(&format!("\n<file path=\"{path}\">[binary file]</file>")),
+        }
+    }
+    if parts.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}{ATTACHED_MARK}{parts}")
     }
 }
 
@@ -34,7 +197,7 @@ pub fn global_skills_dir() -> PathBuf {
 
 /// AGENTS.md (або CLAUDE.md як запасний варіант) з кореня проєкту.
 pub fn read_agents(cwd: &Path) -> Option<(PathBuf, String, usize)> {
-    for name in ["AGENTS.md", "CLAUDE.md", ".mk/AGENTS.md"] {
+    for name in ["AGENTS.md", "CLAUDE.md", ".damask/AGENTS.md", ".mk/AGENTS.md"] {
         let p = cwd.join(name);
         if let Ok(s) = fs::read_to_string(&p) {
             let s = s.trim().to_string();
@@ -54,10 +217,10 @@ pub fn read_agents(cwd: &Path) -> Option<(PathBuf, String, usize)> {
     None
 }
 
-/// Скайли: `<cwd>/.mk/skills/*/SKILL.md` + глобальні `%APPDATA%/MK-Harness/skills/*/SKILL.md`.
+/// Скайли: `<cwd>/.damask/skills/*/SKILL.md` (або `.mk/`) + глобальні `%APPDATA%/Damask Harness/skills/*/SKILL.md`.
 pub fn find_skills(cwd: &Path) -> Vec<Skill> {
     let mut out = Vec::new();
-    for (dir, global) in [(cwd.join(".mk").join("skills"), false), (global_skills_dir(), true)] {
+    for (dir, global) in [(cwd.join(".damask").join("skills"), false), (cwd.join(".mk").join("skills"), false), (global_skills_dir(), true)] {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         let mut items: Vec<_> = rd.flatten().filter(|e| e.path().join("SKILL.md").is_file()).collect();
         items.sort_by_key(|e| e.file_name());
@@ -111,6 +274,31 @@ pub const AGENTS_TEMPLATE: &str = "# Інструкції для агента\n\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_mentions_and_file_matching() {
+        let dir = std::env::temp_dir().join("mk_project_cmds");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".mk/commands")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::write(dir.join(".mk/commands/Review.md"), "---\ndescription: код-рев'ю\n---\nЗроби рев'ю $1, фокус: $ARGUMENTS").unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(dir.join("target/debug/x.rs"), "skip").unwrap();
+        let cmds = find_commands(&dir);
+        let c = cmds.iter().find(|c| c.name == "review").expect("command");
+        assert_eq!(c.description, "код-рев'ю");
+        assert_eq!(expand_command(&c.body, "src/a.rs"), "Зроби рев'ю src/a.rs, фокус: src/a.rs");
+        assert_eq!(expand_command("Поясни", "це"), "Поясни\n\nце");
+        let files = list_files(&dir, 100);
+        assert!(files.contains(&"src/main.rs".to_string()));
+        assert!(!files.iter().any(|f| f.starts_with("target")));
+        assert_eq!(match_files(&files, "mai", 5)[0], "src/main.rs");
+        let t = expand_mentions(&dir, "подивись @src/main.rs, будь ласка");
+        assert!(t.starts_with("подивись @src/main.rs, будь ласка\n\n[Attached files]"));
+        assert!(t.contains("fn main() {}"));
+        assert_eq!(expand_mentions(&dir, "лист на @nobody"), "лист на @nobody");
+    }
 
     #[test]
     fn skills_and_agents_are_discovered() {

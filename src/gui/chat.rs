@@ -2,7 +2,7 @@
 use super::markdown;
 use super::panels::short;
 use super::theme::*;
-use super::{Action, Conn, MkApp};
+use super::{Action, Conn, DamaskApp};
 use crate::openai::Message;
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
 use std::collections::HashMap;
@@ -33,7 +33,7 @@ const SUGGEST: [(&str, &str); 4] = [
     ("🗺", "Опиши архітектуру проєкту і створи AGENTS.md"),
 ];
 
-pub fn show(app: &mut MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let visible: usize = app.active().history.iter().filter(|m| m.role != "system").count();
     if visible == 0 && !app.running_here() {
         empty_state(app, ui, actions);
@@ -49,6 +49,7 @@ pub fn show(app: &mut MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 ui.add_space(18.0);
                 messages(app, ui, actions);
                 live(app, ui);
+                queued(app, ui, actions);
                 error_card(app, ui, actions);
                 ui.add_space(14.0);
             });
@@ -56,10 +57,26 @@ pub fn show(app: &mut MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
-fn empty_state(app: &mut MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn empty_state(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let w = ui.available_width().min(560.0);
     ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.2).max(20.0));
+        ui.add_space((ui.available_height() * 0.16).max(20.0));
+        if std::env::var_os("MK_MOODS").is_some() {
+            // тестовий хук: усі вирази маскота в ряд (для скріншотів)
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 8.0 * 66.0).max(0.0) / 2.0);
+                for m in [Mood::Idle, Mood::Happy, Mood::Thinking, Mood::Reading, Mood::Writing, Mood::Running, Mood::Asking, Mood::Error] {
+                    ui.vertical(|ui| {
+                        ui.set_width(58.0);
+                        mascot(ui, 56.0, m, "");
+                        ui.label(faint(m.label()));
+                    });
+                }
+            });
+            ui.add_space(10.0);
+        }
+        mascot(ui, 88.0, app.mood(), "Привіт! Я Damask — ковадло, на якому кується твій код");
+        ui.add_space(14.0);
         ui.label(RichText::new("Чим займемось?").size(26.0).color(TX).family(bold_family()));
         ui.add_space(4.0);
         let folder = app.project.cwd.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| app.project.cwd.display().to_string());
@@ -76,7 +93,7 @@ fn empty_state(app: &mut MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     if app.scanning || matches!(app.conn, Conn::Checking) {
                         ui.horizontal(|ui| {
                             spinner(ui);
-                            ui.label(dim("Шукаю локальний ШІ (Damask, PolyStrata, Ollama, LM Studio…)"));
+                            ui.label(dim("Шукаю локальний ШІ (Damask Engine, PolyStrata, Ollama, LM Studio…)"));
                         });
                     } else {
                         ui.label(bold("ШІ не підключено", 14.0));
@@ -85,6 +102,9 @@ fn empty_state(app: &mut MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                         ui.horizontal(|ui| {
                             if primary(ui, "🔍 Знайти й підключити").clicked() {
                                 app.discover(true);
+                            }
+                            if chip(ui, "⬇ Завантажити модель", false).on_hover_text("Damask Engine і Qwen4 для 12 ГБ VRAM").clicked() {
+                                super::model_manager::open(app);
                             }
                             if chip(ui, "▶ Запустити модель…", false).clicked() {
                                 app.cfg.show_right = true;
@@ -116,7 +136,7 @@ fn empty_state(app: &mut MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
-fn messages(app: &MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let s = app.active();
     let h = &s.history;
     let results: HashMap<&str, &Message> = h.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m))).collect();
@@ -131,30 +151,41 @@ fn messages(app: &MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
     let last_assistant = h.iter().rposition(|m| m.role == "assistant" && !m.content.as_text().is_empty());
     let busy = app.is_running();
+    // ходи з контрольними точками (для кнопки «Відкотити»)
+    let cps: Vec<(usize, u64)> = h.iter().enumerate().filter(|(_, m)| m.role == "user" && m.cp > 0).map(|(i, m)| (i, m.cp)).collect();
+    let mut prev_todo = false; // кілька «план оновлено» поспіль показуємо одним рядком
     for (i, m) in h.iter().enumerate().skip(start) {
+        if m.role != "tool" && m.role != "assistant" {
+            prev_todo = false;
+        }
         match m.role.as_str() {
             "user" if m.auto => {
                 let t = m.content.as_text();
                 if t != "[image from read]" {
-                    let stage = stage_label(&t);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("⟳").size(11.0).color(BLUE));
-                        ui.label(faint(stage)).on_hover_text(short(&t, 600));
-                    });
-                    ui.add_space(6.0);
+                    divider(ui, stage_label(&t), FAINT, &short(&t, 600));
                 }
             }
-            "user" => user_bubble(ui, m, i, busy, actions),
+            "user" if is_plan_execution(&m.content.as_text()) => {
+                divider(ui, "▶  Виконання за планом", BLUE, visible_user_text(&m.content.as_text()));
+            }
+            "user" => user_bubble(ui, m, i, busy, (s.id, &cps), actions),
             "assistant" => {
                 if let Some(r) = m.reasoning.as_ref().filter(|_| app.cfg.ui.show_thinking) {
                     thinking(ui, r, m.ms, ("think", s.id, i));
                 }
                 let text = strip_done(&m.content.as_text());
                 if !text.is_empty() {
-                    assistant_card(ui, &text, i as u64 + s.id as u64 * 100_000, Some(i) == last_assistant && !busy, actions);
+                    assistant_card(ui, &text, i as u64 + s.id as u64 * 100_000, Some(i) == last_assistant && !busy, (m.pp, m.tg), actions);
+                }
+                if !text.is_empty() {
+                    prev_todo = false;
                 }
                 if let Some(calls) = &m.tool_calls {
-                    tool_group(ui, calls, &results, (s.id, i));
+                    let todo_only = !calls.is_empty() && calls.iter().all(|c| c.function.name == "todo");
+                    if !(todo_only && prev_todo) {
+                        tool_group(ui, calls, &results, (s.id, i));
+                    }
+                    prev_todo = todo_only;
                 }
             }
             _ => {}
@@ -162,18 +193,43 @@ fn messages(app: &MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
 }
 
+/// Хід «Виконати за планом»: задачу вже показано в бульбашці планування — не дублюємо.
+pub fn is_plan_execution(t: &str) -> bool {
+    t.contains("\n\n[Autonomous mode] Execute the existing todo plan")
+}
+
+/// Тонкий роздільник з підписом посередині (етапи автономної роботи).
+fn divider(ui: &mut egui::Ui, label: &str, color: egui::Color32, tip: &str) {
+    ui.add_space(4.0);
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), egui::Sense::hover());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), color);
+    let c = rect.center();
+    let half = galley.size().x / 2.0 + 10.0;
+    let st = Stroke::new(1.0, LINE_SOFT);
+    if c.x - half > rect.left() + 20.0 {
+        ui.painter().line_segment([egui::pos2(rect.left() + 20.0, c.y), egui::pos2(c.x - half, c.y)], st);
+        ui.painter().line_segment([egui::pos2(c.x + half, c.y), egui::pos2(rect.right() - 20.0, c.y)], st);
+    }
+    ui.painter().galley(c - galley.size() / 2.0, galley, color);
+    if !tip.is_empty() {
+        resp.on_hover_text(tip);
+    }
+    ui.add_space(10.0);
+}
+
 /// Коротка мітка етапу автономної роботи замість службового англійського промпту.
 pub fn stage_label(t: &str) -> &'static str {
     if t.starts_with("All plan items are done") {
-        "етап: перевірка результату (збірка, тести)"
+        "Перевірка результату"
     } else if t.contains("min remain") {
-        "етап: покращення до кінця часу"
+        "Покращення до кінця часу"
     } else if t.starts_with("Continue") {
-        "етап: продовження плану"
+        "Продовження плану"
     } else if t.contains("context") || t.contains("Summary") {
-        "службове: стиснення контексту"
+        "Контекст стиснуто"
     } else {
-        "автономний крок"
+        "Автономний крок"
     }
 }
 
@@ -189,14 +245,14 @@ pub fn strip_done(t: &str) -> String {
 
 /// Текст запиту без службових інструкцій харнесу ([Planning mode], [Autonomous mode]).
 pub fn visible_user_text(t: &str) -> &str {
-    let cut = ["\n\n[Planning mode]", "\n\n[Autonomous mode]"].iter().filter_map(|m| t.find(m)).min();
+    let cut = ["\n\n[Planning mode]", "\n\n[Autonomous mode]", crate::project::ATTACHED_MARK, crate::project::COMMAND_MARK, crate::agent::PLAN_MARK].iter().filter_map(|m| t.find(m)).min();
     match cut {
         Some(i) => &t[..i],
         None => t,
     }
 }
 
-fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, actions: &mut Vec<Action>) {
+fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, &[(usize, u64)]), actions: &mut Vec<Action>) {
     let raw = m.content.as_text();
     let mode = if raw.contains("\n\n[Planning mode]") {
         Some("📋 планування")
@@ -207,6 +263,7 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, actions: &m
     };
     let text = visible_user_text(&raw).to_string();
     let imgs = m.content.image_count();
+    let top = ui.cursor().top();
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         let max = ui.available_width() * 0.8;
         let r = egui::Frame::none()
@@ -226,21 +283,82 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, actions: &m
                 }
             })
             .response;
-        if !busy && ui.rect_contains_pointer(r.rect.expand(4.0)) {
-            ui.vertical(|ui| {
-                if icon(ui, "✏", "Редагувати: повернути текст у поле вводу і прибрати все після нього").clicked() {
+        let _ = r;
+    });
+    // дії — тихий рядок під бульбашкою праворуч; висота зарезервована, щоб нічого не стрибало
+    let hovered = ui.rect_contains_pointer(egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), top), egui::pos2(ui.max_rect().right(), ui.cursor().top() + 24.0)));
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.set_height(24.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if hovered {
+            if mini_icon(ui, "⧉", "Копіювати").clicked() {
+                actions.push(Action::Copy(text.clone()));
+            }
+            if !busy {
+                if mini_icon(ui, "✎", "Редагувати: повернути текст у поле вводу і прибрати все після нього").clicked() {
                     actions.push(Action::EditFrom(i));
                 }
-                if icon(ui, "⧉", "Копіювати").clicked() {
-                    actions.push(Action::Copy(text.clone()));
+                // файл-маніфест є лише там, де агент щось змінював
+                let (sid, list) = cps;
+                let changed = list.iter().filter(|(j, _)| *j >= i).any(|(_, cp)| crate::checkpoint::turn_dir(sid, *cp).join("manifest.json").exists());
+                if changed && mini_icon(ui, "↶", "Відкотити: повернути файли й розмову до стану перед цим повідомленням").clicked() {
+                    actions.push(Action::Rewind(i));
                 }
-            });
+            }
         }
     });
-    ui.add_space(12.0);
+    ui.add_space(4.0);
 }
 
-fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, actions: &mut Vec<Action>) {
+/// Маленька іконка-дія (24×24) для рядків під повідомленнями.
+fn mini_icon(ui: &mut egui::Ui, ic: &str, tip: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 6.0, HOVER);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(13.0), if resp.hovered() { TX } else { FAINT });
+    resp.on_hover_text(tip)
+}
+
+/// Запити в черзі: видно в чаті як надіслані, підуть разом одним повідомленням після поточної задачі.
+fn queued(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let sid = app.active().id;
+    let mine: Vec<(usize, &String)> = app.queue.iter().enumerate().filter(|(_, q)| q.0 == sid).map(|(k, q)| (k, &q.1)).collect();
+    if mine.is_empty() {
+        return;
+    }
+    ui.add_space(10.0);
+    for (k, text) in &mine {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let max = ui.available_width() * 0.8;
+            let r = egui::Frame::none()
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, LINE))
+                .rounding(16.0)
+                .inner_margin(Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(max);
+                    ui.add(egui::Label::new(RichText::new(visible_user_text(text)).size(14.0).color(DIM)).wrap());
+                })
+                .response;
+            if ui.rect_contains_pointer(r.rect.expand(30.0)) {
+                if mini_icon(ui, "✕", "Прибрати з черги").clicked() {
+                    actions.push(Action::Unqueue(*k));
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let n = mine.len();
+        let label = if n == 1 { "⏳ у черзі — піде, щойно агент завершить".to_string() } else { format!("⏳ у черзі {n} — підуть разом одним повідомленням") };
+        ui.label(RichText::new(label).size(11.5).color(FAINT));
+    });
+    ui.add_space(8.0);
+}
+
+fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (f32, f32), actions: &mut Vec<Action>) {
     let r = ui.vertical(|ui| {
         ui.set_max_width(ui.available_width());
         markdown::render(ui, text, salt);
@@ -249,13 +367,28 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, actions:
     // дії під відповіддю: видно на останній або при наведенні; місце резервується, щоб нічого не стрибало
     ui.horizontal(|ui| {
         ui.set_min_height(22.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
         if hovered || last {
-            if icon(ui, "⧉", "Копіювати відповідь").clicked() {
+            if mini_icon(ui, "⧉", "Копіювати відповідь").clicked() {
                 actions.push(Action::Copy(text.to_string()));
             }
-            if last && icon(ui, "↻", "Згенерувати відповідь заново").clicked() {
+            if last && mini_icon(ui, "↻", "Згенерувати відповідь заново").clicked() {
                 actions.push(Action::Retry);
             }
+        }
+        // швидкість моделі: генерація (decode) і обробка промпту (prefill)
+        let (pp, tg) = speed;
+        if tg > 0.0 || pp > 0.0 {
+            ui.add_space(8.0);
+            let mut parts = Vec::new();
+            if tg > 0.0 {
+                parts.push(format!("decode {tg:.1} т/с"));
+            }
+            if pp > 0.0 {
+                parts.push(format!("prefill {pp:.0} т/с"));
+            }
+            ui.label(RichText::new(parts.join(" · ")).size(11.0).color(FAINT))
+                .on_hover_text("decode — швидкість генерації відповіді\nprefill — швидкість читання промпту (контексту)");
         }
     });
     ui.add_space(6.0);
@@ -272,48 +405,73 @@ fn thinking(ui: &mut egui::Ui, text: &str, ms: u64, salt: impl std::hash::Hash) 
 
 fn tool_group(ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: &HashMap<&str, &Message>, salt: (u32, usize)) {
     let n = calls.len();
-    let ok = calls.iter().filter(|c| results.get(c.id.as_str()).map(|r| !is_error_output(&r.content.as_text())).unwrap_or(false)).count();
     let failed = calls.iter().filter(|c| results.get(c.id.as_str()).map(|r| is_error_output(&r.content.as_text())).unwrap_or(false)).count();
     let total_ms: u64 = calls.iter().filter_map(|c| results.get(c.id.as_str()).map(|r| r.ms)).sum();
     let names: Vec<&str> = calls.iter().map(|c| c.function.name.as_str()).collect();
-    ui.horizontal(|ui| {
-        egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 8.0);
-            let mut head = format!("{}  ·  ", short(&names.join(", "), 50));
-            head.push_str(&format!("{ok}/{n} ✓"));
-            if failed > 0 {
-                head.push_str(&format!("  ·  {failed} ✗"));
-            }
-            head.push_str(&format!("  ·  {:.1}с", total_ms as f32 / 1000.0));
-            egui::CollapsingHeader::new(RichText::new(head).size(12.5).color(if failed > 0 { YELLOW } else { DIM })).id_salt(("tools", salt)).default_open(false).show(ui, |ui| {
-                for c in calls {
-                    let res = results.get(c.id.as_str());
-                    let out = res.map(|r| r.content.as_text()).unwrap_or_default();
-                    let bad = is_error_output(&out);
-                    let status = match res {
-                        None => "…".to_string(),
-                        Some(r) => format!("{} {:.1}с", if bad { "✗" } else { "✓" }, r.ms as f32 / 1000.0),
-                    };
-                    let line = format!("{} {}  {}   {status}", tool_icon(&c.function.name), c.function.name, short(&crate::tools::summarize_args(&c.function.name, &c.function.arguments), 70));
-                    egui::CollapsingHeader::new(RichText::new(line).monospace().size(12.0).color(if bad { RED } else { BLUE })).id_salt(("tool", &c.id)).default_open(false).show(ui, |ui| {
-                        if c.function.name == "bash" || c.function.name == "edit" || c.function.name == "write" {
-                            let args = crate::tools::summarize_args(&c.function.name, &c.function.arguments);
-                            ui.label(RichText::new(format!("$ {}", short(&args, 400))).monospace().size(11.5).color(FAINT));
-                        }
-                        let shown: String = out.chars().take(4000).collect();
-                        egui::Frame::none().fill(CODE_BG).rounding(8.0).inner_margin(Margin::same(8.0)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(if shown.is_empty() { "(порожньо)".into() } else { shown }).monospace().size(11.5).color(DIM)).wrap());
-                        });
-                    });
-                }
-            });
+    // оновлення плану видно на панелі «План» — тут лише тихий рядок
+    if failed == 0 && names.iter().all(|n| *n == "todo") {
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("📋 план оновлено").size(12.0).color(FAINT)).on_hover_text("Деталі — на панелі «План»");
         });
+        ui.add_space(6.0);
+        return;
+    }
+    let mut head = if n == 1 {
+        let c = &calls[0];
+        format!("{} {}  {}", tool_icon(&c.function.name), c.function.name, short(&crate::tools::summarize_args(&c.function.name, &c.function.arguments), 60))
+    } else {
+        let mut uniq: Vec<&str> = Vec::new();
+        for n in &names {
+            if !uniq.contains(n) {
+                uniq.push(n);
+            }
+        }
+        format!("{} {}  ·  {n}", tool_icon(uniq[0]), short(&uniq.join(", "), 50))
+    };
+    if failed > 0 {
+        head.push_str(&format!("  ·  {failed} ✗"));
+    }
+    if total_ms >= 100 {
+        head.push_str(&format!("  ·  {:.1}с", total_ms as f32 / 1000.0));
+    }
+    let single = n == 1;
+    egui::CollapsingHeader::new(RichText::new(head).size(12.5).color(if failed > 0 { YELLOW } else { FAINT })).id_salt(("tools", salt)).default_open(false).show(ui, |ui| {
+        for c in calls {
+            let res = results.get(c.id.as_str());
+            let out = res.map(|r| r.content.as_text()).unwrap_or_default();
+            if single {
+                // один виклик: заголовок уже описує його — одразу вивід
+                tool_output(ui, c, &out);
+                continue;
+            }
+            let bad = is_error_output(&out);
+            let status = match res {
+                None => "…".to_string(),
+                Some(r) => format!("{} {:.1}с", if bad { "✗" } else { "✓" }, r.ms as f32 / 1000.0),
+            };
+            let line = format!("{} {}  {}   {status}", tool_icon(&c.function.name), c.function.name, short(&crate::tools::summarize_args(&c.function.name, &c.function.arguments), 70));
+            egui::CollapsingHeader::new(RichText::new(line).monospace().size(12.0).color(if bad { RED } else { DIM })).id_salt(("tool", &c.id)).default_open(false).show(ui, |ui| {
+                tool_output(ui, c, &out);
+            });
+        }
     });
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 }
 
-fn live(app: &MkApp, ui: &mut egui::Ui) {
+fn tool_output(ui: &mut egui::Ui, c: &crate::openai::ToolCallMsg, out: &str) {
+    if matches!(c.function.name.as_str(), "bash" | "edit" | "write") {
+        let args = crate::tools::summarize_args(&c.function.name, &c.function.arguments);
+        ui.label(RichText::new(format!("$ {}", short(&args, 400))).monospace().size(11.5).color(FAINT));
+    }
+    let shown: String = out.chars().take(4000).collect();
+    egui::Frame::none().fill(CODE_BG).rounding(8.0).inner_margin(Margin::same(8.0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(if shown.is_empty() { "(порожньо)".into() } else { shown }).monospace().size(11.5).color(DIM)).wrap());
+    });
+}
+
+fn live(app: &DamaskApp, ui: &mut egui::Ui) {
     let Some(run) = &app.run else { return };
     if run.session_id != app.active().id {
         return;
@@ -351,8 +509,8 @@ fn live(app: &MkApp, ui: &mut egui::Ui) {
         {
             if run.live_text.is_empty() {
                 ui.horizontal(|ui| {
-                    spinner(ui);
-                    ui.label(RichText::new(short(&run.status, 80)).italics().color(DIM));
+                    mascot(ui, 22.0, app.mood(), "");
+                    ui.label(RichText::new(short(&run.status, 80)).size(12.0).color(FAINT));
                 });
             } else {
                 markdown::render(ui, &run.live_text, 7_777_777);
@@ -365,7 +523,7 @@ fn live(app: &MkApp, ui: &mut egui::Ui) {
     });
 }
 
-fn error_card(app: &MkApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn error_card(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let Some(err) = &app.last_error else { return };
     if app.is_running() {
         return;
@@ -399,7 +557,9 @@ mod visible_tests {
         assert_eq!(super::strip_done("Тести пройшли.\nDONE"), "Тести пройшли.");
         assert_eq!(super::strip_done("**DONE**"), "✓ Готово");
         assert_eq!(super::strip_done("done with it"), "done with it");
-        assert_eq!(super::stage_label("All plan items are done. Verify"), "етап: перевірка результату (збірка, тести)");
+        assert_eq!(super::stage_label("All plan items are done. Verify"), "Перевірка результату");
+        assert!(super::is_plan_execution("задача\n\n[Autonomous mode] Execute the existing todo plan now"));
+        assert!(!super::is_plan_execution("задача\n\n[Autonomous mode] Work"));
     }
 
     #[test]

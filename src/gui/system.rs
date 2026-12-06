@@ -1,8 +1,8 @@
 //! Вкладка «Система»: моніторинг ПК (CPU/RAM/GPU/VRAM/диск, процеси на GPU)
-//! і панель локальних моделей (Damask, PolyStrata, Bonsai, Ollama, Strata).
+//! і панель локальних моделей (Damask Engine, PolyStrata, Bonsai, Ollama, Strata).
 use super::panels::short;
 use super::theme::*;
-use super::MkApp;
+use super::DamaskApp;
 use crate::config::BackendKind;
 use crate::sysmon::gib;
 use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
@@ -10,7 +10,7 @@ use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
 /// Поріг «GPU зайнятий» — як у guard-gpu.ps1.
 pub const GPU_BUSY_PCT: f32 = 30.0;
 
-pub fn show(app: &mut MkApp, ui: &mut egui::Ui) {
+pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui) {
     monitor(app, ui);
     ui.add_space(14.0);
     models(app, ui);
@@ -38,7 +38,7 @@ fn metric(ui: &mut egui::Ui, label: &str, value: String, pct: f32, hist: Option<
     ui.add_space(6.0);
 }
 
-fn monitor(app: &mut MkApp, ui: &mut egui::Ui) {
+fn monitor(app: &mut DamaskApp, ui: &mut egui::Ui) {
     let s = app.monitor.snap.lock().map(|s| s.clone()).unwrap_or_default();
     ui.label(faint("МОНІТОРИНГ ПК"));
     let hist = |k: usize| -> Vec<f32> { s.hist.iter().map(|h| [h.0, h.1, h.2][k]).collect() };
@@ -74,10 +74,13 @@ fn monitor(app: &mut MkApp, ui: &mut egui::Ui) {
     }
 }
 
-fn models(app: &mut MkApp, ui: &mut egui::Ui) {
+fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(faint("ЛОКАЛЬНІ МОДЕЛІ"));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if chip(ui, "⬇ Моделі", false).on_hover_text("Встановити Damask Engine і завантажити Qwen4").clicked() {
+                super::model_manager::open(app);
+            }
             if icon(ui, "⟳", "Оновити статус").clicked() {
                 app.refresh_backends(true);
             }
@@ -185,11 +188,11 @@ fn models(app: &mut MkApp, ui: &mut egui::Ui) {
         });
         ui.add_space(6.0);
     }
-    ui.label(faint("Damask і PolyStrata ділять порт 8080 — працює один із них. Команди та пресети редагуються в налаштуваннях."));
+    ui.label(faint("Damask Engine і PolyStrata ділять порт 8080 — працює один із них. Команди та пресети редагуються в налаштуваннях."));
 }
 
 /// Підключити харнес до бекенда: адреса API, модель, вікно контексту з пресета.
-pub fn use_backend(app: &mut MkApp, i: usize, st: &crate::backends::BackendStatus, preset_ctx: u32) {
+pub fn use_backend(app: &mut DamaskApp, i: usize, st: &crate::backends::BackendStatus, preset_ctx: u32) {
     let b = &app.cfg.backends[i];
     app.cfg.api.base_url = b.api_base();
     let model = st.loaded.first().map(|m| m.0.clone()).or_else(|| st.models.first().cloned());

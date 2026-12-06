@@ -1,4 +1,4 @@
-//! Міні mock MCP-сервер (stdio) для інтеграційних тестів MK-Harness.
+//! Міні mock MCP-сервер (stdio) для інтеграційних тестів Damask Harness.
 //! Відповідає на initialize / tools/list / tools/call (тул "echo").
 use std::io::{self, BufRead, Write};
 

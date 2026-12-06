@@ -1,20 +1,21 @@
 //! Панелі: сайдбар, топбар, рядок стану, композер, права панель.
 //! Принцип: на екрані лише головне, деталі — за наведенням або кліком.
 use super::theme::*;
-use super::{Action, Conn, EvKind, MkApp, Tab};
+use super::{Action, Conn, EvKind, DamaskApp, Tab};
 use crate::agent::{todos_done, TodoStatus};
 use crate::config::{Permission, ThinkingLevel};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 
-const SLASH: [(&str, &str); 8] = [
+const SLASH: &[(&str, &str)] = &[
     ("/compact", "стиснути контекст зараз"),
     ("/clear", "очистити історію сесії"),
     ("/retry", "повторити останній запит"),
+    ("/undo", "відкотити зміни файлів останнього запиту"),
     ("/model ", "змінити модель сесії"),
     ("/think ", "мислення: none · low · medium · high"),
     ("/cwd", "вибрати папку проєкту"),
     ("/export", "експорт сесії в Markdown"),
-    ("/complex ", "комплексна робота з цією задачею"),
+    ("/complex ", "автономна робота: план → виконання"),
 ];
 
 fn think_short(l: ThinkingLevel) -> &'static str {
@@ -27,9 +28,11 @@ fn think_short(l: ThinkingLevel) -> &'static str {
 }
 
 /// Кнопка стану підключення: ● Damask · qwen3 — клік відкриває «Підключення до ШІ».
-pub fn conn_button(app: &mut MkApp, ui: &mut egui::Ui) {
+pub fn conn_button(app: &mut DamaskApp, ui: &mut egui::Ui, narrow: bool) {
     let (col, text) = match &app.conn {
+        Conn::Online if narrow => (GREEN, short(&app.active().model, 16)),
         Conn::Online => (GREEN, format!("{} · {}", app.server_name(), short(&app.active().model, 26))),
+        Conn::Offline(_) if narrow && !app.scanning => (RED, "підключити ШІ".to_string()),
         Conn::Checking => (YELLOW, "перевіряю з'єднання…".to_string()),
         Conn::Offline(_) if app.scanning => (YELLOW, "шукаю локальний ШІ…".to_string()),
         Conn::Offline(_) => (RED, "ШІ не підключено — підключити".to_string()),
@@ -49,7 +52,7 @@ pub fn conn_button(app: &mut MkApp, ui: &mut egui::Ui) {
                 ui.painter().circle_filled(r.center(), 3.5, col);
             }
             ui.label(RichText::new(text).size(12.5).color(if col == GREEN { TX } else { col }));
-            ui.label(RichText::new("⌄").size(11.0).color(FAINT));
+            chevron_slot(ui, FAINT);
         });
     });
     let resp = r.response.interact(Sense::click()).on_hover_text(tip);
@@ -64,7 +67,7 @@ pub fn conn_button(app: &mut MkApp, ui: &mut egui::Ui) {
     }
 }
 
-pub fn top_bar(app: &mut MkApp, ctx: &egui::Context) {
+pub fn top_bar(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("top")
         .exact_height(46.0)
         .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(16.0, 0.0)))
@@ -78,17 +81,30 @@ pub fn top_bar(app: &mut MkApp, ctx: &egui::Context) {
                 ui.painter().rect_filled(bar, Rounding::ZERO, if frac >= 1.0 { GREEN } else { ACC });
             }
             ui.horizontal_centered(|ui| {
+                let narrow = ui.available_width() < 640.0;
+                if app.ui.compact {
+                    let tip = if app.ui.side_open { "Сховати сесії" } else { "Сесії та налаштування" };
+                    if icon(ui, "☰", tip).clicked() {
+                        app.ui.side_open = !app.ui.side_open;
+                    }
+                    if !app.ui.side_open {
+                        let mood = app.mood();
+                        mascot(ui, 20.0, mood, &format!("Damask · {}", mood.label()));
+                    }
+                    ui.add_space(4.0);
+                }
                 let name = app.active().name.clone();
-                let r = ui.add(egui::Label::new(bold(short(&name, 40), 14.0)).sense(Sense::click())).on_hover_text("Подвійний клік — перейменувати");
+                let r = ui.add(egui::Label::new(bold(short(&name, if narrow { 16 } else { 40 }), 14.0)).sense(Sense::click())).on_hover_text(format!("{name}\nПодвійний клік — перейменувати"));
                 if r.double_clicked() {
                     app.ui.rename = Some((app.cfg.active, name));
                 }
                 ui.add_space(8.0);
-                conn_button(app, ui);
+                conn_button(app, ui, narrow);
                 // мислення — компактне меню
                 let th = app.active().thinking;
                 let col = if th == ThinkingLevel::None { FAINT } else { DIM };
-                dropdown(ui, "think_menu", RichText::new(format!("✦ {}  ⌄", think_short(th))).size(12.0).color(col), "Глибина міркувань моделі для цієї сесії", |ui| {
+                let think_text = if narrow { "✦".to_string() } else { format!("✦ {}", think_short(th)) };
+                dropdown(ui, "think_menu", RichText::new(think_text).size(12.0).color(col), "Глибина міркувань моделі для цієї сесії", |ui| {
                     for l in ThinkingLevel::all() {
                         if ui.selectable_label(l == th, l.label()).clicked() {
                             app.active_mut().thinking = l;
@@ -131,7 +147,7 @@ pub fn top_bar(app: &mut MkApp, ctx: &egui::Context) {
         });
 }
 
-pub fn status_bar(app: &mut MkApp, ctx: &egui::Context) {
+pub fn status_bar(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("status")
         .exact_height(24.0)
         .frame(egui::Frame::none().fill(SIDE).inner_margin(Margin::symmetric(14.0, 0.0)).stroke(Stroke::new(1.0, LINE_SOFT)))
@@ -140,7 +156,8 @@ pub fn status_bar(app: &mut MkApp, ctx: &egui::Context) {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 if let Some(r) = &app.run {
                     spinner(ui);
-                    ui.label(RichText::new(short(&r.status, 70)).size(11.5).color(DIM));
+                    let n = ((ui.available_width() - 160.0) / 7.0).clamp(12.0, 70.0) as usize;
+                    ui.label(RichText::new(short(&r.status, n)).size(11.5).color(DIM));
                 }
                 if !app.queue.is_empty() {
                     ui.label(RichText::new(format!("черга: {}", app.queue.len())).color(YELLOW).size(11.5));
@@ -198,7 +215,7 @@ fn day_group(updated: u64) -> usize {
 }
 const GROUPS: [&str; 5] = ["Сьогодні", "Вчора", "Останні 7 днів", "Останні 30 днів", "Раніше"];
 
-pub fn sidebar(app: &mut MkApp, ctx: &egui::Context) {
+pub fn sidebar(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::SidePanel::left("side")
         .resizable(false)
         .exact_width(252.0)
@@ -206,10 +223,11 @@ pub fn sidebar(app: &mut MkApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             egui::Frame::none().inner_margin(Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 6.0 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    ui.painter().rect_filled(r, Rounding::same(7.0), ACC);
-                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "MK", egui::FontId::new(10.5, bold_family()), Color32::from_rgb(0x14, 0x14, 0x14));
-                    ui.label(bold("MK-Harness", 14.0)).on_hover_text(format!("локальний агент · v{}", env!("CARGO_PKG_VERSION")));
+                    let mood = app.mood();
+                    mascot(ui, 26.0, mood, &format!("Damask · {}", mood.label()));
+                    ui.add_space(2.0);
+                    ui.label(bold("Damask", 14.5));
+                    ui.label(RichText::new("Harness").size(14.5).color(DIM));
                 });
                 ui.add_space(10.0);
                 let r = ui.add(
@@ -252,7 +270,7 @@ fn side_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ghost(ui, RichText::new(text).size(12.5).color(DIM), "")
 }
 
-fn session_list(app: &mut MkApp, ui: &mut egui::Ui) {
+fn session_list(app: &mut DamaskApp, ui: &mut egui::Ui) {
     let q = app.ui.session_q.trim().to_lowercase();
     let mut order: Vec<usize> = (0..app.cfg.sessions.len()).filter(|&i| q.is_empty() || app.cfg.sessions[i].name.to_lowercase().contains(&q)).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(app.cfg.sessions[i].updated));
@@ -313,7 +331,7 @@ fn session_list(app: &mut MkApp, ui: &mut egui::Ui) {
         if hovered || menu_open {
             let br = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(BTN_H));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
-            dropdown(&mut child, ("sess_menu", sid), RichText::new("⋯").size(14.0), "Дії із сесією", |ui| session_menu(app, ui, i, &name));
+            dots_menu(&mut child, ("sess_menu", sid), "Дії із сесією", |ui| session_menu(app, ui, i, &name));
         }
         if resp.clicked() {
             switch = Some(i);
@@ -325,13 +343,15 @@ fn session_list(app: &mut MkApp, ui: &mut egui::Ui) {
             .context_menu(|ui| session_menu(app, ui, i, &name));
     }
     if let Some(i) = switch {
+        app.ui.side_open = false;
+        app.ui.plan_edit = None;
         if i != app.cfg.active {
             app.switch_session(i);
         }
     }
 }
 
-fn session_menu(app: &mut MkApp, ui: &mut egui::Ui, i: usize, name: &str) {
+fn session_menu(app: &mut DamaskApp, ui: &mut egui::Ui, i: usize, name: &str) {
     if ui.button("✎ Перейменувати").clicked() {
         app.ui.rename = Some((i, name.to_string()));
         ui.close_menu();
@@ -352,6 +372,41 @@ fn session_menu(app: &mut MkApp, ui: &mut egui::Ui, i: usize, name: &str) {
     }
 }
 
+/// Підказки поля вводу: (повний текст після вибору, мітка, опис).
+fn suggestions(app: &DamaskApp) -> Vec<(String, String, String)> {
+    let input = &app.input;
+    if input.contains('\n') {
+        return Vec::new();
+    }
+    if input.starts_with('/') {
+        let q = input.split(' ').next().unwrap_or("");
+        if input.contains(' ') {
+            return Vec::new(); // уже пишуться аргументи
+        }
+        let mut out: Vec<(String, String, String)> = SLASH.iter().filter(|(c, _)| c.trim().starts_with(q)).map(|(c, d)| (c.to_string(), c.trim().to_string(), d.to_string())).collect();
+        for c in &app.project.commands {
+            let name = format!("/{}", c.name);
+            if name.starts_with(q) && !out.iter().any(|o| o.1 == name) {
+                let desc = if c.description.is_empty() { "власна команда".to_string() } else { c.description.clone() };
+                out.push((format!("{name} "), name, format!("{desc}{}", if c.global { " · глобальна" } else { "" })));
+            }
+        }
+        return out;
+    }
+    // @-згадка: останнє слово, що починається з @
+    if input.ends_with(char::is_whitespace) {
+        return Vec::new();
+    }
+    let start = input.char_indices().rev().find(|(_, c)| c.is_whitespace()).map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+    let Some(q) = input[start..].strip_prefix('@') else { return Vec::new() };
+    let files = app.project.files.lock().map(|f| f.clone()).unwrap_or_default();
+    crate::project::match_files(&files, q, 8)
+        .into_iter()
+        .filter(|f| f.as_str() != q)
+        .map(|f| (format!("{}@{f} ", &input[..start]), format!("@{}", f.rsplit('/').next().unwrap_or(f)), f.clone()))
+        .collect()
+}
+
 /// Чи можна надіслати Enter (а не новий рядок).
 fn consume_enter(ui: &egui::Ui, id: egui::Id) -> bool {
     let focused = ui.ctx().memory(|m| m.has_focus(id));
@@ -363,51 +418,80 @@ fn tool_btn(ui: &mut egui::Ui, text: impl Into<RichText>, tip: &str) -> egui::Re
     ghost(ui, text, tip)
 }
 
-pub fn composer(app: &mut MkApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     egui::TopBottomPanel::bottom("composer")
         .show_separator_line(false)
-        .frame(egui::Frame::none().fill(BG).inner_margin(Margin { left: 22.0, right: 22.0, top: 6.0, bottom: 14.0 }))
+        .frame(egui::Frame::none().fill(BG).inner_margin(if ctx.screen_rect().width() < 700.0 { Margin { left: 10.0, right: 10.0, top: 6.0, bottom: 10.0 } } else { Margin { left: 22.0, right: 22.0, top: 6.0, bottom: 14.0 } }))
         .show(ctx, |ui| {
             let w = ui.available_width().min(780.0);
+            let tight = w < 520.0;
             let pad = (ui.available_width() - w) / 2.0;
             ui.horizontal(|ui| {
                 ui.add_space(pad);
                 ui.vertical(|ui| {
                     ui.set_width(w);
-                    // черга
-                    if !app.queue.is_empty() {
-                        let mut rm = None;
-                        for (i, (_, q, _)) in app.queue.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(faint(format!("⏳ у черзі: {}", short(q, 80))));
-                                if icon(ui, "✕", "Прибрати з черги").clicked() {
-                                    rm = Some(i);
+                    // підказки: /команди (вбудовані й власні) та @файли проєкту
+                    let sugg = suggestions(app);
+                    if !sugg.is_empty() {
+                        app.ui.suggest_sel = app.ui.suggest_sel.min(sugg.len() - 1);
+                        let id = egui::Id::new("composer_input");
+                        let focused = ui.ctx().memory(|m| m.has_focus(id));
+                        // точно набрана команда без аргументів — Enter виконує, а не підставляє
+                        let exact = sugg.len() == 1 && sugg[0].0.trim() == app.input.trim();
+                        let (down, up, accept) = if focused {
+                            ui.input_mut(|i| {
+                                (
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) || (!exact && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)),
+                                )
+                            })
+                        } else {
+                            (false, false, false)
+                        };
+                        if down {
+                            app.ui.suggest_sel = (app.ui.suggest_sel + 1).min(sugg.len() - 1);
+                        }
+                        if up {
+                            app.ui.suggest_sel = app.ui.suggest_sel.saturating_sub(1);
+                        }
+                        let mut pick: Option<String> = if accept { Some(sugg[app.ui.suggest_sel].0.clone()) } else { None };
+                        egui::Frame::none().fill(CARD2).stroke(Stroke::new(1.0, LINE)).rounding(12.0).inner_margin(Margin::same(5.0)).show(ui, |ui| {
+                            ui.set_width(w - 10.0);
+                            for (k, (insert, label, desc)) in sugg.iter().enumerate() {
+                                let on = k == app.ui.suggest_sel;
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+                                let p = ui.painter();
+                                if on || resp.hovered() {
+                                    p.rect_filled(rect, 7.0, if on { HOVER2 } else { HOVER });
                                 }
-                            });
-                        }
-                        if let Some(i) = rm {
-                            app.queue.remove(i);
-                        }
-                    }
-                    // слеш-підказки
-                    if app.input.starts_with('/') && !app.input.contains('\n') {
-                        let q = app.input.split(' ').next().unwrap_or("").to_string();
-                        let hits: Vec<_> = SLASH.iter().filter(|(c, _)| c.trim().starts_with(q.as_str())).collect();
-                        if !hits.is_empty() {
-                            egui::Frame::none().fill(CARD2).stroke(Stroke::new(1.0, LINE)).rounding(12.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
-                                ui.set_width(w - 12.0);
-                                for (c, d) in hits {
-                                    let r = ui.horizontal(|ui| {
-                                        ui.label(RichText::new(c.trim()).monospace().color(BLUE));
-                                        ui.label(dim(*d));
-                                    });
-                                    if r.response.interact(Sense::click()).clicked() {
-                                        app.input = c.to_string();
-                                        app.ui.focus_input = true;
-                                    }
+                                let lg = p.layout_no_wrap(label.clone(), egui::FontId::new(12.5, bold_family()), BLUE);
+                                let lw = lg.size().x;
+                                p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - lg.size().y / 2.0), lg, BLUE);
+                                let dg = p.layout_no_wrap(short(desc, 70), egui::FontId::proportional(12.0), DIM);
+                                p.galley(egui::pos2(rect.left() + 24.0 + lw, rect.center().y - dg.size().y / 2.0), dg, DIM);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                            });
+                                if resp.clicked() {
+                                    pick = Some(insert.clone());
+                                }
+                            }
+                            ui.label(faint("↑↓ вибір · Tab/Enter — вставити"));
+                        });
+                        if let Some(text) = pick {
+                            app.input = text;
+                            app.ui.suggest_sel = 0;
+                            app.ui.focus_input = true;
+                            // курсор у кінець вставленого тексту
+                            let len = app.input.chars().count();
+                            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(len))));
+                                st.store(ui.ctx(), id);
+                            }
                         }
+                    } else {
+                        app.ui.suggest_sel = 0;
                     }
                     // вкладення
                     if !app.attach.is_empty() {
@@ -425,16 +509,16 @@ pub fn composer(app: &mut MkApp, ctx: &egui::Context, actions: &mut Vec<Action>)
                         });
                     }
                     // план готовий → головна дія тут, під рукою
-                    if app.can_execute_plan() {
+                    if app.can_execute_plan() && !(app.cfg.show_right && app.ui.tab == Tab::Plan) {
                         let total = app.active().todos.len();
                         let open = app.active().todos.iter().filter(|t| t.status != TodoStatus::Done).count();
                         egui::Frame::none().fill(Color32::from_rgb(0x16, 0x1f, 0x2e)).stroke(Stroke::new(1.0, Color32::from_rgb(0x2a, 0x3c, 0x5c))).rounding(12.0).inner_margin(Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                             ui.set_width(w - 24.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("📋 План готовий: {open} з {total} кроків")).size(12.5).color(TX))
+                                ui.label(RichText::new(if tight { format!("📋 План {}/{total}", total - open) } else { format!("📋 План: виконано {} з {total}", total - open) }).size(12.5).color(TX))
                                     .on_hover_text("Перевір план у панелі праворуч. Щоб змінити — просто напиши, що поправити.");
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if primary(ui, "▶ Виконати за планом").on_hover_text("Агент виконає всі кроки сам, з перевіркою збіркою/тестами").clicked() {
+                                    if primary(ui, if tight { "▶ Виконати" } else { "▶ Виконати за планом" }).on_hover_text("Агент виконає всі кроки сам, з перевіркою збіркою/тестами").clicked() {
                                         actions.push(Action::ExecutePlan);
                                     }
                                     if icon(ui, "⚙", "Опції: ліміт раундів, режим по часу").clicked() {
@@ -467,7 +551,7 @@ pub fn composer(app: &mut MkApp, ctx: &egui::Context, actions: &mut Vec<Action>)
                             } else if app.ui.autonomous {
                                 "Опиши задачу — спершу складу план, потім виконаю його автономно…"
                             } else {
-                                "Напиши задачу…  ( / — команди )"
+                                "Напиши задачу…   / — команди · @ — файл"
                             };
                             let r = ui.add(
                                 egui::TextEdit::multiline(&mut app.input)
@@ -501,14 +585,15 @@ pub fn composer(app: &mut MkApp, ctx: &egui::Context, actions: &mut Vec<Action>)
                                 }
                                 let cwd = app.active().cwd_path();
                                 let folder = cwd.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| cwd.display().to_string());
-                                if tool_btn(ui, RichText::new(format!("📁 {}", short(&folder, 18))).color(DIM), &format!("Папка проєкту: {}\nклік — змінити", cwd.display())).clicked() {
+                                let folder_text = if tight { "📁".to_string() } else { format!("📁 {}", short(&folder, 18)) };
+                                if tool_btn(ui, RichText::new(folder_text).color(DIM), &format!("Папка проєкту: {}\nклік — змінити", cwd.display())).clicked() {
                                     actions.push(Action::PickFolder);
                                 }
                                 let ask = app.cfg.permission == Permission::Ask;
                                 let (t, c, tip) = if ask {
-                                    ("🔒 Питати", YELLOW, "Режим Ask: bash/write/edit питають дозволу.\nклік — Auto (агент діє сам)")
+                                    (if tight { "🔒" } else { "🔒 Питати" }, YELLOW, "Режим Ask: bash/write/edit питають дозволу.\nклік — Auto (агент діє сам)")
                                 } else {
-                                    ("⚡ Авто", DIM, "Режим Auto: агент діє сам, без підтверджень.\nклік — Ask (питати перед змінами)")
+                                    (if tight { "⚡" } else { "⚡ Авто" }, DIM, "Режим Auto: агент діє сам, без підтверджень.\nклік — Ask (питати перед змінами)")
                                 };
                                 if tool_btn(ui, RichText::new(t).color(c), tip).clicked() {
                                     app.cfg.permission = if ask { Permission::Auto } else { Permission::Ask };
@@ -518,15 +603,13 @@ pub fn composer(app: &mut MkApp, ctx: &egui::Context, actions: &mut Vec<Action>)
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let running = app.is_running();
                                     if running {
-                                        let r = ui.add(egui::Button::new(RichText::new("■").color(TX).size(13.0)).fill(Color32::from_rgb(0x4a, 0x26, 0x30)).rounding(16.0).min_size(Vec2::splat(32.0)));
-                                        if r.on_hover_text("Зупинити (Esc)").clicked() {
+                                        if stop_button(ui).on_hover_text("Зупинити (Esc)").clicked() {
                                             actions.push(Action::Stop);
                                         }
                                     } else {
-                                        let empty = app.input.trim().is_empty() && app.attach.is_empty();
-                                        let fill = if empty { CARD2 } else { ACC };
-                                        let r = ui.add(egui::Button::new(RichText::new("➤").color(if empty { FAINT } else { Color32::from_rgb(0x14, 0x14, 0x14) }).size(14.0)).fill(fill).rounding(16.0).min_size(Vec2::splat(32.0)));
-                                        if r.on_hover_text("Надіслати (Enter)").clicked() {
+                                        let ready = !(app.input.trim().is_empty() && app.attach.is_empty());
+                                        let tip = if ready { "Надіслати (Enter)" } else { "Напиши задачу, щоб надіслати" };
+                                        if send_button(ui, ready).on_hover_text(tip).clicked() && ready {
                                             app.submit(ctx);
                                         }
                                     }
@@ -543,10 +626,11 @@ pub fn composer(app: &mut MkApp, ctx: &egui::Context, actions: &mut Vec<Action>)
                                         "Автономно: ВИМК.
 клік — увімкнути: агент складе план, а потім виконає його сам до кінця (Ctrl+Enter)"
                                     };
+                                    let label = if tight { "⟳" } else { "⟳ Автономно" };
                                     let r = if on {
-                                        paint_btn(ui, RichText::new("⟳ Автономно").size(12.5).color(BLUE), BLUE, Some(Color32::from_rgb(0x18, 0x24, 0x3a)), Color32::from_rgb(0x1e, 0x2d, 0x48), Stroke::new(1.0, Color32::from_rgb(0x2f, 0x4a, 0x7a)), 8.0, 0.0)
+                                        paint_btn(ui, RichText::new(label).size(12.5).color(BLUE), BLUE, Some(Color32::from_rgb(0x18, 0x24, 0x3a)), Color32::from_rgb(0x1e, 0x2d, 0x48), Stroke::new(1.0, Color32::from_rgb(0x2f, 0x4a, 0x7a)), 8.0, 0.0)
                                     } else {
-                                        ghost(ui, RichText::new("⟳ Автономно").color(DIM), "")
+                                        ghost(ui, RichText::new(label).color(DIM), "")
                                     };
                                     if r.on_hover_text(tip).clicked() {
                                         app.ui.autonomous = !on;
@@ -559,7 +643,7 @@ pub fn composer(app: &mut MkApp, ctx: &egui::Context, actions: &mut Vec<Action>)
         });
 }
 
-pub fn right_panel(app: &mut MkApp, ctx: &egui::Context) {
+pub fn right_panel(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::SidePanel::right("right")
         .resizable(true)
         .default_width(320.0)
@@ -598,83 +682,261 @@ pub fn right_panel(app: &mut MkApp, ctx: &egui::Context) {
         });
 }
 
-fn plan_tab(app: &mut MkApp, ui: &mut egui::Ui) {
+/// Кружок статусу кроку: порожній — чекає, жовтий — в роботі, зелений з галочкою — готово.
+fn status_dot(ui: &mut egui::Ui, st: TodoStatus, live: bool, clickable: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), if clickable { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let c = rect.center();
+    let hov = clickable && resp.hovered();
+    match st {
+        TodoStatus::Pending => {
+            p.circle_stroke(c, 6.5, Stroke::new(1.4, if hov { DIM } else { FAINT }));
+        }
+        TodoStatus::InProgress => {
+            p.circle_stroke(c, 6.5, Stroke::new(1.4, YELLOW.linear_multiply(0.45)));
+            if live {
+                let t = ui.input(|i| i.time) as f32;
+                let pts: Vec<egui::Pos2> = (0..=12).map(|k| { let a = t * 4.0 + k as f32 / 12.0 * 2.2; c + egui::vec2(a.cos(), a.sin()) * 6.5 }).collect();
+                p.add(egui::Shape::line(pts, Stroke::new(1.6, YELLOW)));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            p.circle_filled(c, 3.0, YELLOW);
+        }
+        TodoStatus::Done => {
+            p.circle_filled(c, 7.0, if hov { GREEN.linear_multiply(0.8) } else { GREEN });
+            let st = Stroke::new(1.7, Color32::from_rgb(0x10, 0x1a, 0x12));
+            p.line_segment([egui::pos2(c.x - 3.2, c.y + 0.2), egui::pos2(c.x - 0.8, c.y + 2.6)], st);
+            p.line_segment([egui::pos2(c.x - 0.8, c.y + 2.6), egui::pos2(c.x + 3.4, c.y - 2.4)], st);
+        }
+    }
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn plan_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
     let todos = app.active().todos.clone();
     let running_here = app.running_here();
-    if todos.is_empty() {
-        ui.add_space(8.0);
-        ui.label(bold("План порожній", 14.0));
-        ui.label(dim("Увімкни «Автономно» в полі вводу: агент спершу складе план, ти його перевіриш, а потім він виконає все сам."));
-        ui.add_space(6.0);
-        if !app.is_running() && chip(ui, RichText::new("⟳ Увімкнути автономний режим").color(BLUE), app.ui.autonomous).clicked() {
-            app.ui.autonomous = true;
-            app.ui.focus_input = true;
+    let locked = running_here;
+    let n = todos.len();
+    let done = todos_done(&todos);
+    // заголовок + прогрес
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(bold("План", 14.0));
+        if n > 0 {
+            ui.label(faint(format!("{done} з {n}")));
         }
-    } else {
-        let done = todos_done(&todos);
-        ui.horizontal(|ui| {
-            ui.label(bold("План роботи", 14.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(faint(format!("{done}/{} виконано", todos.len())));
-            });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if n > 0 && !locked {
+                dots_menu(ui, "plan_menu", "Дії з планом", |ui| {
+                    if done > 0 && ui.button("Прибрати виконані").clicked() {
+                        app.active_mut().todos.retain(|t| t.status != TodoStatus::Done);
+                        app.save_active();
+                    }
+                    if done > 0 && ui.button("Скинути статуси").clicked() {
+                        for t in &mut app.active_mut().todos {
+                            t.status = TodoStatus::Pending;
+                        }
+                        app.save_active();
+                    }
+                    if ui.button("Очистити план").clicked() {
+                        app.active_mut().todos.clear();
+                        app.save_active();
+                    }
+                });
+            }
         });
-        bar(ui, done as f32 / todos.len() as f32, ui.available_width(), 4.0, if done == todos.len() { GREEN } else { YELLOW });
-        ui.add_space(6.0);
-        let mut remove = None;
-        for (i, t) in todos.iter().enumerate() {
-            let (ic, col, stroke) = match t.status {
-                TodoStatus::Done => ("✓", GREEN, LINE),
-                TodoStatus::InProgress => (if running_here { "◐" } else { "●" }, YELLOW, GREEN),
-                TodoStatus::Pending => ("○", FAINT, LINE),
-            };
-            let r = egui::Frame::none()
-                .fill(CARD)
-                .stroke(Stroke::new(if t.status == TodoStatus::InProgress { 1.5 } else { 1.0 }, stroke))
-                .rounding(12.0)
-                .inner_margin(Margin::symmetric(12.0, 9.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(ic).color(col).size(15.0));
-                        let txt = RichText::new(&t.text).size(12.5).color(if t.status == TodoStatus::Done { FAINT } else { TX });
-                        ui.add(egui::Label::new(if t.status == TodoStatus::Done { txt.strikethrough() } else { txt }).wrap());
-                    });
-                })
-                .response;
-            r.context_menu(|ui| {
-                if ui.button("🗑 Прибрати з плану").clicked() {
-                    remove = Some(i);
-                    ui.close_menu();
-                }
+    });
+    if n > 0 {
+        ui.add_space(2.0);
+        bar(ui, done as f32 / n as f32, ui.available_width(), 3.0, if done == n { GREEN } else { ACC });
+    }
+    ui.add_space(10.0);
+    if n == 0 {
+        ui.label(dim("Для задач із кількох кроків агент сам складає план і відмічає прогрес — він з'явиться тут."));
+        ui.add_space(4.0);
+        ui.label(faint("Можеш додати кроки вручну — агент їх побачить і виконає."));
+        ui.add_space(10.0);
+    }
+    // кроки
+    let mut op: Option<(usize, &str)> = None;
+    if app.ui.plan_edit.as_ref().map(|(i, _)| *i >= n).unwrap_or(false) {
+        app.ui.plan_edit = None;
+    }
+    let editing = app.ui.plan_edit.as_ref().map(|(i, _)| *i);
+    for (i, t) in todos.iter().enumerate() {
+        let active = t.status == TodoStatus::InProgress;
+        let row = egui::Frame::none()
+            .fill(if active { Color32::from_rgb(0x1d, 0x1f, 0x22) } else { Color32::TRANSPARENT })
+            .stroke(if active { Stroke::new(1.0, Color32::from_rgb(0x4a, 0x41, 0x2a)) } else { Stroke::NONE })
+            .rounding(10.0)
+            .inner_margin(Margin::symmetric(8.0, 6.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let tip = match t.status {
+                        TodoStatus::Pending => "Чекає · клік — позначити «в роботі»",
+                        TodoStatus::InProgress => "В роботі · клік — позначити виконаним",
+                        TodoStatus::Done => "Виконано · клік — повернути в план",
+                    };
+                    let d = status_dot(ui, t.status, running_here, !locked);
+                    if !locked && d.on_hover_text(tip).clicked() {
+                        op = Some((i, "cycle"));
+                    }
+                    if editing == Some(i) {
+                        let (_, buf) = app.ui.plan_edit.as_mut().unwrap();
+                        let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width()).font(egui::FontId::proportional(12.5)));
+                        if !r.has_focus() && !r.lost_focus() {
+                            r.request_focus();
+                        }
+                        if r.lost_focus() {
+                            op = Some((i, "save"));
+                        }
+                    } else {
+                        let col = match t.status {
+                            TodoStatus::Done => FAINT,
+                            TodoStatus::InProgress => TX,
+                            TodoStatus::Pending => Color32::from_rgb(0xc9, 0xce, 0xd8),
+                        };
+                        let txt = RichText::new(&t.text).size(12.5).color(col);
+                        let txt = if t.status == TodoStatus::Done { txt.strikethrough() } else { txt };
+                        let r = ui.add(egui::Label::new(txt).wrap().sense(Sense::click()));
+                        if !locked && r.double_clicked() {
+                            op = Some((i, "edit"));
+                        }
+                    }
+                });
             });
-        }
-        if let Some(i) = remove {
-            if !running_here {
-                app.active_mut().todos.remove(i);
-                app.save_active();
+        let rect = row.response.rect;
+        // дії при наведенні — поверх правого краю рядка
+        if !locked && editing != Some(i) && ui.rect_contains_pointer(rect) {
+            let w = 82.0;
+            let br = egui::Rect::from_min_size(egui::pos2(rect.right() - w - 4.0, rect.top() + 3.0), Vec2::new(w, 24.0));
+            ui.painter().rect_filled(br, 7.0, CARD2);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(Layout::right_to_left(Align::Center)));
+            child.spacing_mut().item_spacing.x = 0.0;
+            for (ic, tip, what) in [("✕", "Прибрати", "del"), ("✎", "Редагувати (або подвійний клік)", "edit"), ("↓", "Нижче", "down"), ("↑", "Вище", "up")] {
+                let (r, resp) = child.allocate_exact_size(Vec2::new(20.0, 24.0), Sense::click());
+                if resp.hovered() {
+                    child.painter().rect_filled(r.shrink(1.0), 5.0, HOVER2);
+                    child.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                child.painter().text(r.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(12.0), if what == "del" && resp.hovered() { RED } else { DIM });
+                if resp.on_hover_text(tip).clicked() {
+                    op = Some((i, what));
+                }
             }
         }
     }
-    ui.add_space(8.0);
-    if running_here {
-        ui.label(faint("Під час роботи план веде агент. Зміни — після зупинки."));
+    if let Some((i, what)) = op {
+        let mut save = true;
+        match what {
+            "cycle" => {
+                let s = &mut app.active_mut().todos[i].status;
+                *s = match *s {
+                    TodoStatus::Pending => TodoStatus::InProgress,
+                    TodoStatus::InProgress => TodoStatus::Done,
+                    TodoStatus::Done => TodoStatus::Pending,
+                };
+            }
+            "up" if i > 0 => app.active_mut().todos.swap(i, i - 1),
+            "down" if i + 1 < n => app.active_mut().todos.swap(i, i + 1),
+            "del" => {
+                app.active_mut().todos.remove(i);
+            }
+            "edit" => {
+                app.ui.plan_edit = Some((i, todos[i].text.clone()));
+                save = false;
+            }
+            "save" => {
+                if let Some((_, text)) = app.ui.plan_edit.take() {
+                    let text = text.trim().to_string();
+                    if text.is_empty() {
+                        app.active_mut().todos.remove(i);
+                    } else {
+                        app.active_mut().todos[i].text = text;
+                    }
+                }
+            }
+            _ => save = false,
+        }
+        if save {
+            app.save_active();
+        }
+    }
+    if locked {
+        ui.add_space(8.0);
+        ui.label(faint("Агент працює і сам оновлює план. Редагування — після зупинки."));
         return;
     }
-    ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut app.ui.plan_input).hint_text("+ Додати крок у план… (Enter)").desired_width(ui.available_width() - 36.0));
-        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (enter || chip(ui, "+", false).clicked()) && !app.ui.plan_input.trim().is_empty() {
-            let t = std::mem::take(&mut app.ui.plan_input).trim().to_string();
-            app.add_plan_item(t);
-        }
-    });
-    if !todos.is_empty() && !app.is_running() && todos_done(&todos) < todos.len() {
-        ui.add_space(6.0);
-        ui.label(faint("Кнопка «▶ Виконати за планом» — над полем вводу."));
+    // додати крок: поле й кнопка «+» в одній рамці, вирівняні по центру
+    ui.add_space(6.0);
+    let id = egui::Id::new("plan_input");
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let mut add = false;
+    egui::Frame::none()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, if focused { Color32::from_rgb(0x4a, 0x4f, 0x5c) } else { LINE }))
+        .rounding(10.0)
+        .inner_margin(Margin { left: 10.0, right: 4.0, top: 3.0, bottom: 3.0 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_height(26.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut app.ui.plan_input)
+                        .id(id)
+                        .frame(false)
+                        .vertical_align(Align::Center)
+                        .hint_text(RichText::new("Додати крок…").color(FAINT))
+                        .desired_width(ui.available_width() - 26.0 - ui.spacing().item_spacing.x),
+                );
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    add = true;
+                    r.request_focus();
+                }
+                let ready = !app.ui.plan_input.trim().is_empty();
+                let (br, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                let p = ui.painter();
+                if ready {
+                    p.rect_filled(br, 7.0, if resp.hovered() { ACC_HI } else { ACC });
+                } else if resp.hovered() {
+                    p.rect_filled(br, 7.0, HOVER);
+                }
+                let c = br.center();
+                let col = if ready { Color32::from_rgb(0x1a, 0x10, 0x0a) } else { FAINT };
+                p.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], Stroke::new(1.8, col));
+                p.line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], Stroke::new(1.8, col));
+                if resp.on_hover_text("Додати крок (Enter)").clicked() {
+                    add = true;
+                }
+            });
+        });
+    if add && !app.ui.plan_input.trim().is_empty() {
+        let t = std::mem::take(&mut app.ui.plan_input).trim().to_string();
+        app.add_plan_item(t);
+    }
+    // виконання — без обов'язкового «Автономно»
+    if n > 0 && done < n && !app.is_running() {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if primary(ui, "▶ Виконати план").on_hover_text("Агент пройде всі невиконані кроки сам і перевірить результат").clicked() {
+                let ctx = ui.ctx().clone();
+                app.execute_plan(&ctx);
+            }
+            if ghost(ui, RichText::new("⚙").color(DIM), "Ліміт раундів, режим по часу").clicked() {
+                app.ui.complex = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(faint("Або просто пиши в чат — агент бачить план і відмічає кроки."));
     }
 }
 
-fn events_tab(app: &mut MkApp, ui: &mut egui::Ui) {
+fn events_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
     if app.events.is_empty() {
         ui.label(dim("Тут з'являться виклики тулів, зміни плану, стиснення контексту й помилки."));
         return;
@@ -702,7 +964,7 @@ fn events_tab(app: &mut MkApp, ui: &mut egui::Ui) {
     }
 }
 
-fn project_tab(app: &mut MkApp, ui: &mut egui::Ui) {
+fn project_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
     let cwd = app.project.cwd.clone();
     ui.label(faint("ПАПКА ПРОЄКТУ"));
     ui.add(egui::Label::new(RichText::new(cwd.display().to_string()).monospace().size(12.0).color(TX)).wrap());

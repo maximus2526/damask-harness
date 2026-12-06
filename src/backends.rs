@@ -93,6 +93,105 @@ pub fn probe(b: &Backend) -> BackendStatus {
     st
 }
 
+/// Опитати всі бекенди. Кілька серверів можуть ділити один порт (Damask Engine і PolyStrata — 8080):
+/// тоді «онлайн» лише той, чия тека є в командному рядку процесу, що слухає порт.
+pub fn probe_all(list: &[Backend]) -> Vec<BackendStatus> {
+    let mut st: Vec<BackendStatus> = list.iter().map(probe).collect();
+    let mut seen: Vec<String> = Vec::new();
+    for i in 0..list.len() {
+        let url = list[i].url.trim_end_matches('/').to_lowercase();
+        if list[i].kind != BackendKind::OpenAi || !st[i].online || seen.contains(&url) {
+            continue;
+        }
+        seen.push(url.clone());
+        let group: Vec<usize> = (0..list.len()).filter(|&j| list[j].kind == BackendKind::OpenAi && st[j].online && list[j].url.trim_end_matches('/').to_lowercase() == url).collect();
+        if group.len() < 2 {
+            continue;
+        }
+        let Some(cmdline) = port_of(&url).and_then(owner_cmdline) else { continue };
+        let owners: Vec<usize> = group.iter().copied().filter(|&j| install_root(&list[j]).map(|r| has_root(&cmdline, &r)).unwrap_or(false)).collect();
+        if owners.len() == 1 {
+            let owner = &list[owners[0]].name;
+            for &j in &group {
+                if j != owners[0] {
+                    st[j] = BackendStatus { detail: format!("не запущено · порт зайняв {owner}"), ..Default::default() };
+                }
+            }
+        }
+    }
+    st
+}
+
+/// Чи згадано теку `root` у командному рядку як цілу теку (а не префікс «d:\\polystrata-data»).
+fn has_root(cmdline: &str, root: &str) -> bool {
+    cmdline.match_indices(root).any(|(i, _)| matches!(cmdline[i + root.len()..].chars().next(), None | Some('\\' | '/' | '"' | ' ' | '\n')))
+}
+
+fn port_of(url: &str) -> Option<u16> {
+    let host = url.split("://").nth(1).unwrap_or(url);
+    let hp = host.split('/').next()?;
+    hp.rsplit_once(':').and_then(|(_, p)| p.parse().ok())
+}
+
+/// Тека встановлення бекенда (як є, без зміни регістру) — з команди старту.
+pub fn script_root(b: &Backend) -> Option<std::path::PathBuf> {
+    let cmd = b.start.trim();
+    let path = if let Some(rest) = cmd.strip_prefix('"') { rest.split('"').next()? } else { cmd.split_whitespace().next()? };
+    let mut dir = std::path::Path::new(path).parent()?;
+    if dir.file_name().map(|n| matches!(n.to_string_lossy().to_lowercase().as_str(), "win" | "bin" | "scripts")).unwrap_or(false) {
+        dir = dir.parent()?;
+    }
+    Some(dir.to_path_buf())
+}
+
+/// Тека встановлення бекенда — з команди старту: тека скрипта, без кінцевого `win`/`bin`.
+pub fn install_root(b: &Backend) -> Option<String> {
+    let s = script_root(b)?.to_string_lossy().to_lowercase();
+    // «D:\» чи порожньо — надто загально, щоб щось розрізнити
+    (s.len() > 3).then_some(s)
+}
+
+/// Командні рядки процесу, що слухає порт, і двох його батьків (lowercase). Кешується за PID.
+fn owner_cmdline(port: u16) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::collections::HashMap;
+        use std::os::windows::process::CommandExt;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<u32, (std::time::Instant, String)>>> = OnceLock::new();
+        let out = Command::new("netstat").args(["-ano", "-p", "tcp"]).creation_flags(crate::tools::CREATE_NO_WINDOW).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid: u32 = text.lines().find_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // стан «LISTENING» локалізований — орієнтуємось на порожню віддалену адресу
+            let listen = f.len() >= 5 && f[0] == "TCP" && matches!(f[2], "0.0.0.0:0" | "[::]:0");
+            (listen && f[1].ends_with(&format!(":{port}"))).then(|| f[4].parse().ok()).flatten()
+        })?;
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        // PID на Windows перевикористовуються — кеш живе недовго
+        if let Some((t, c)) = cache.lock().ok()?.get(&pid) {
+            if t.elapsed() < std::time::Duration::from_secs(20) {
+                return Some(c.clone());
+            }
+        }
+        let script = format!(
+            "$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; $o=@(); for($i=0;$i -lt 3 -and $p;$i++){{ $o+=[string]$p.CommandLine; $o+=[string]$p.ExecutablePath; $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\" }}; $o -join \"`n\""
+        );
+        let out = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).creation_flags(crate::tools::CREATE_NO_WINDOW).output().ok()?;
+        let cl = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        if cl.trim().is_empty() {
+            return None;
+        }
+        cache.lock().ok()?.insert(pid, (std::time::Instant::now(), cl.clone()));
+        Some(cl)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
+}
+
 fn short_model(m: &str) -> String {
     let base = m.rsplit(['/', '\\']).next().unwrap_or(m);
     base.trim_end_matches(".gguf").to_string()
@@ -197,5 +296,25 @@ mod tests {
         let st = probe(&b);
         assert!(!st.online);
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn install_root_and_port() {
+        let b = crate::config::default_backends();
+        let damask = install_root(&b[0]).unwrap();
+        assert!(damask.ends_with("damask-lean"), "{damask}");
+        assert_eq!(install_root(&b[1]).as_deref(), Some("d:\\polystrata"));
+        // командний рядок Damask містить «c:\polystrata-data», але не «d:\polystrata»
+        let cl = "python server.py --config c:\\users\\x\\desktop\\llms\\damask-lean\\data\\run.json c:\\polystrata-data\\models\\q.gguf";
+        assert!(!cl.contains(&install_root(&b[1]).unwrap()));
+        assert!(has_root("python c:\\x\\damask-lean\\data\\a.json", "c:\\x\\damask-lean"));
+        assert!(!has_root("c:\\polystrata-data\\m.gguf", "c:\\polystrata"));
+        assert_eq!(port_of("http://127.0.0.1:8080"), Some(8080));
+        assert_eq!(port_of("http://localhost:9292/"), Some(9292));
     }
 }

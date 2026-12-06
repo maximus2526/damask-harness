@@ -20,6 +20,16 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct ToolCtx<'a> {
     pub cwd: &'a Path,
     pub cancel: &'a AtomicBool,
+    /// Папка контрольної точки ходу: оригінали файлів перед write/edit.
+    pub snap: Option<&'a Path>,
+}
+
+impl ToolCtx<'_> {
+    fn snapshot(&self, file: &Path) {
+        if let Some(dir) = self.snap {
+            crate::checkpoint::snapshot(dir, file);
+        }
+    }
 }
 
 fn floor_boundary(s: &str, mut i: usize) -> usize {
@@ -51,7 +61,28 @@ pub fn cap_head_tail(s: String) -> String {
     format!("{}\n…[пропущено {} байт]…\n{}", &s[..head], tail - head, &s[tail..])
 }
 
+/// Синоніми імен аргументів, які плутають малі моделі.
+fn aliases(key: &str) -> &'static [&'static str] {
+    match key {
+        "path" => &["file_path", "filepath", "file", "filename", "dir", "directory"],
+        "cmd" => &["command", "script", "shell"],
+        "old_text" => &["old_string", "old", "search", "find", "original"],
+        "new_text" => &["new_string", "new", "replace", "replacement"],
+        "content" => &["contents", "text", "data", "body"],
+        "pattern" => &["query", "regex", "search", "text"],
+        "url" => &["link", "href"],
+        _ => &[],
+    }
+}
+
 fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    if args.get(key).is_none() {
+        for k in aliases(key) {
+            if let Some(v) = args.get(*k).and_then(|v| v.as_str()) {
+                return Ok(v);
+            }
+        }
+    }
     args.get(key)
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("ERROR: argument '{key}' is missing or not a string"))
@@ -301,6 +332,7 @@ fn run_write(args: &Value, ctx: &ToolCtx) -> String {
         let _ = fs::create_dir_all(dir);
     }
     let existed = path.exists();
+    ctx.snapshot(&path);
     match fs::write(&path, content) {
         Ok(_) => format!(
             "{} {p}: {} lines, {} bytes",
@@ -312,21 +344,68 @@ fn run_write(args: &Value, ctx: &ToolCtx) -> String {
     }
 }
 
-// --- edit (точна заміна) ------------------------------------------------
+// --- edit (заміна; терпить розбіжності у відступах; кілька правок за раз) ----
 fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
-    let (p, old, new) = match (str_arg(args, "path"), str_arg(args, "old_text"), str_arg(args, "new_text")) {
-        (Ok(p), Ok(o), Ok(n)) => (p, o, n),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+    let p = match str_arg(args, "path") {
+        Ok(p) => p,
+        Err(e) => return e,
     };
-    if old.is_empty() {
-        return "ERROR: old_text is empty; use write to create files".into();
-    }
     let all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    // список правок: edits=[{old_text,new_text}] або одна пара
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+        for (i, e) in arr.iter().enumerate() {
+            match (str_arg(e, "old_text"), str_arg(e, "new_text")) {
+                (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
+                _ => return format!("ERROR: edits[{i}] needs old_text and new_text"),
+            }
+        }
+    } else {
+        match (str_arg(args, "old_text"), str_arg(args, "new_text")) {
+            (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
+            (Err(e), _) | (_, Err(e)) => return e,
+        }
+    }
     let path = resolve(ctx.cwd, p);
-    let s = match fs::read_to_string(&path) {
+    let orig = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => return format!("ERROR: cannot read {p}: {e}"),
     };
+    let mut s = orig.clone();
+    let mut notes: Vec<String> = Vec::new();
+    for (k, (old, new)) in pairs.iter().enumerate() {
+        let tag = if pairs.len() > 1 { format!("edit {}: ", k + 1) } else { String::new() };
+        match apply_edit(&s, old, new, all) {
+            Ok(r) => {
+                s = r.text;
+                notes.push(format!("{tag}{} replacement(s) at line {}{}", r.count, r.line, if r.fuzzy { " (matched ignoring indentation)" } else { "" }));
+            }
+            // атомарно: жодна правка не застосовується, якщо одна не вдалась
+            Err(e) => return format!("ERROR: {tag}{e} in {p}. No changes were made."),
+        }
+    }
+    if s == orig {
+        return format!("ERROR: edit left {p} unchanged (new_text equals old_text)");
+    }
+    ctx.snapshot(&path);
+    match fs::write(&path, &s) {
+        Ok(_) => format!("edited {p}: {}", notes.join("; ")),
+        Err(e) => format!("ERROR: cannot write {p}: {e}"),
+    }
+}
+
+struct EditResult {
+    text: String,
+    line: usize,
+    count: usize,
+    fuzzy: bool,
+}
+
+/// Одна заміна: спершу точно, потім без урахування відступів і пробілів у кінці рядків.
+fn apply_edit(s: &str, old: &str, new: &str, all: bool) -> Result<EditResult, String> {
+    if old.is_empty() {
+        return Err("old_text is empty; use write to create files".into());
+    }
     // файли з CRLF: модель зазвичай шле LF
     let crlf = s.contains("\r\n");
     let (old_n, new_n) = if crlf && !old.contains("\r\n") {
@@ -335,17 +414,150 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
         (old.to_string(), new.to_string())
     };
     let count = s.matches(&old_n).count();
-    if count == 0 {
-        return format!("ERROR: old_text not found in {p}.{}", closest_hint(&s, old));
-    }
     if count > 1 && !all {
-        return format!("ERROR: old_text occurs {count} times in {p}; add surrounding lines or set replace_all=true");
+        return Err(format!("old_text occurs {count} times; add surrounding lines or set replace_all=true"));
     }
-    let line = s[..s.find(&old_n).unwrap_or(0)].lines().count().max(1);
-    let updated = if all { s.replace(&old_n, &new_n) } else { s.replacen(&old_n, &new_n, 1) };
-    match fs::write(&path, &updated) {
-        Ok(_) => format!("edited {p}: {} replacement(s) at line {line}", if all { count } else { 1 }),
-        Err(e) => format!("ERROR: cannot write {p}: {e}"),
+    if count >= 1 {
+        let line = s[..s.find(&old_n).unwrap_or(0)].lines().count().max(1);
+        let text = if all { s.replace(&old_n, &new_n) } else { s.replacen(&old_n, &new_n, 1) };
+        return Ok(EditResult { text, line, count: if all { count } else { 1 }, fuzzy: false });
+    }
+    fuzzy_edit(s, old, new, crlf).ok_or_else(|| format!("old_text not found.{}", closest_hint(s, old)))
+}
+
+/// Пошук блоку рядків, рівних old_text після trim; новий текст отримує відступ знайденого блоку.
+fn fuzzy_edit(s: &str, old: &str, new: &str, crlf: bool) -> Option<EditResult> {
+    let norm = |l: &str| l.trim().to_string();
+    let old_lines: Vec<&str> = old.trim_matches('\n').lines().collect();
+    let want: Vec<String> = old_lines.iter().map(|l| norm(l)).collect();
+    if want.iter().all(|l| l.is_empty()) {
+        return None;
+    }
+    let lines: Vec<&str> = s.split('\n').collect();
+    let n = want.len();
+    let hits: Vec<usize> = (0..lines.len().saturating_sub(n - 1)).filter(|&i| (0..n).all(|k| norm(lines[i + k]) == want[k])).collect();
+    if hits.len() != 1 {
+        return None;
+    }
+    let i = hits[0];
+    let indent_of = |l: &str| l.len() - l.trim_start().len();
+    let file_ind = &lines[i][..indent_of(lines[i])];
+    let old_ind = indent_of(old_lines[0]);
+    let eol = if crlf { "\r" } else { "" };
+    let repl: Vec<String> = new
+        .trim_matches('\n')
+        .lines()
+        .map(|l| {
+            let l = l.trim_end_matches('\r');
+            if l.trim().is_empty() {
+                eol.to_string()
+            } else {
+                // зберегти відносний відступ рядка всередині блоку
+                let extra = indent_of(l).saturating_sub(old_ind);
+                format!("{file_ind}{}{}{eol}", " ".repeat(extra), l.trim_start())
+            }
+        })
+        .collect();
+    let mut out: Vec<String> = lines[..i].iter().map(|x| x.to_string()).collect();
+    out.extend(repl);
+    out.extend(lines[i + n..].iter().map(|x| x.to_string()));
+    Some(EditResult { text: out.join("\n"), line: i + 1, count: 1, fuzzy: true })
+}
+
+/// Канонічна назва вбудованого тула (малі моделі вигадують синоніми).
+pub fn canonical_name(name: &str) -> &str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "run" | "execute" | "exec" | "cmd" | "terminal" | "run_command" | "run_shell" | "powershell" => "bash",
+        "read" | "read_file" | "cat" | "view" | "open" | "view_file" => "read",
+        "write" | "write_file" | "create_file" | "save" | "save_file" => "write",
+        "edit" | "edit_file" | "str_replace" | "replace" | "multi_edit" | "multiedit" | "apply_edit" | "str_replace_editor" => "edit",
+        "ls" | "list" | "list_dir" | "list_files" | "dir" | "list_directory" => "ls",
+        "grep" | "search" | "find" | "grep_search" | "search_files" | "ripgrep" | "rg" => "grep",
+        "fetch" | "web_fetch" | "http_get" | "curl" => "fetch",
+        "todo" | "todos" | "todo_write" | "todowrite" | "plan" | "update_plan" => "todo",
+        _ => name,
+    }
+}
+
+/// Розібрати аргументи тула поблажливо: ```-обгортки, зайві коми, текст навколо JSON, подвійне кодування.
+pub fn parse_args(raw: &str) -> Result<Value, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let first_err = match serde_json::from_str::<Value>(t) {
+        Ok(Value::String(inner)) => return parse_args(&inner),
+        Ok(v) => return Ok(v),
+        Err(e) => e.to_string(),
+    };
+    let body = match (t.find('{'), t.rfind('}')) {
+        (Some(a), Some(b)) if b > a => &t[a..=b],
+        _ => return Err(first_err),
+    };
+    serde_json::from_str::<Value>(&strip_trailing_commas(body)).map_err(|_| first_err)
+}
+
+/// Прибрати коми перед } і ] поза рядками.
+fn strip_trailing_commas(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let (mut in_str, mut esc) = (false, false);
+    for (i, &c) in chars.iter().enumerate() {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        }
+        if c == ',' {
+            let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+            if matches!(next, Some('}') | Some(']')) {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Виклики тулів, які модель написала текстом (`<tool_call>{"name":..,"arguments":..}</tool_call>`),
+/// коли сервер не розпарсив їх сам. Повертає (текст без викликів, [(name, arguments_json)]).
+pub fn extract_text_calls(content: &str) -> Option<(String, Vec<(String, String)>)> {
+    let mut rest = content;
+    let mut clean = String::new();
+    let mut calls = Vec::new();
+    while let Some(a) = rest.find("<tool_call>") {
+        clean.push_str(&rest[..a]);
+        let after = &rest[a + "<tool_call>".len()..];
+        let (inner, tail) = match after.find("</tool_call>") {
+            Some(b) => (&after[..b], &after[b + "</tool_call>".len()..]),
+            None => (after, ""),
+        };
+        if let Ok(v) = parse_args(inner) {
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                let args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or(serde_json::json!({}));
+                let args = match args {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                calls.push((name.to_string(), args));
+            }
+        }
+        rest = tail;
+    }
+    clean.push_str(rest);
+    if calls.is_empty() {
+        None
+    } else {
+        Some((clean.trim().to_string(), calls))
     }
 }
 
@@ -507,7 +719,7 @@ fn run_fetch(args: &Value) -> String {
     };
     let resp = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
-        .user_agent("mk-harness/1.0")
+        .user_agent("damask-harness/1.0")
         .build()
         .get(url)
         .call();
@@ -593,9 +805,9 @@ pub fn run(name: &str, args: &Value, ctx: &ToolCtx) -> String {
 
 /// Короткий опис виклику для GUI (команда/шлях/патерн).
 pub fn summarize_args(name: &str, args: &str) -> String {
-    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
-    let pick = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
-    let s = match name {
+    let v: Value = parse_args(args).unwrap_or(Value::Null);
+    let pick = |k: &str| str_arg(&v, k).ok().map(String::from);
+    let s = match canonical_name(name) {
         "bash" => pick("cmd").or_else(|| pick("command")),
         "read" | "write" | "edit" | "ls" => pick("path"),
         "grep" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| format!(" у {x}")).unwrap_or_default())),
@@ -626,8 +838,8 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "edit",
-            "Replace exact old_text with new_text in a file. old_text must be unique unless replace_all.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_text","new_text"]}),
+            "Replace old_text with new_text in a file (unique unless replace_all). For several changes pass edits=[{old_text,new_text}] — applied all-or-nothing.",
+            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}),
         ),
         ToolDef::new(
             "ls",
@@ -663,7 +875,7 @@ mod tests {
     #[test]
     fn write_read_edit_relative_to_cwd() {
         let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_rw"));
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
         let r = run("write", &json!({"path": "sub/a.txt", "content": "one\ntwo\nthree\ntwo"}), &ctx);
         assert!(r.starts_with("created"), "{r}");
         assert!(dir.join("sub/a.txt").exists());
@@ -687,9 +899,42 @@ mod tests {
     }
 
     #[test]
+    fn edit_fuzzy_indent_and_multi_edits() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_fuzzy"));
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        fs::write(dir.join("f.rs"), "fn a() {\n    let x = 1;\n    let y = 2;\n}\n").unwrap();
+        // модель загубила відступи
+        let out = run("edit", &json!({"path":"f.rs","old_text":"let x = 1;\nlet y = 2;","new_text":"let x = 10;\nlet y = 20;"}), &ctx);
+        assert!(out.contains("ignoring indentation"), "{out}");
+        assert_eq!(fs::read_to_string(dir.join("f.rs")).unwrap(), "fn a() {\n    let x = 10;\n    let y = 20;\n}\n");
+        // кілька правок, одна невдала — файл не змінюється
+        let bad = run("edit", &json!({"path":"f.rs","edits":[{"old_text":"x = 10","new_text":"x = 11"},{"old_text":"nope","new_text":"z"}]}), &ctx);
+        assert!(bad.contains("No changes"), "{bad}");
+        assert!(fs::read_to_string(dir.join("f.rs")).unwrap().contains("x = 10"));
+        let ok = run("edit", &json!({"file_path":"f.rs","edits":[{"old_string":"x = 10","new_string":"x = 11"},{"old_text":"y = 20","new_text":"y = 21"}]}), &ctx);
+        assert!(ok.starts_with("edited"), "{ok}");
+        assert!(fs::read_to_string(dir.join("f.rs")).unwrap().contains("y = 21"));
+    }
+
+    #[test]
+    fn lenient_args_names_and_text_calls() {
+        assert_eq!(parse_args("```json\n{\"path\": \"a\",}\n```").unwrap()["path"], "a");
+        assert_eq!(parse_args("\"{\\\"cmd\\\":\\\"dir\\\"}\"").unwrap()["cmd"], "dir");
+        assert!(parse_args("not json").is_err());
+        assert_eq!(canonical_name("read_file"), "read");
+        assert_eq!(canonical_name("str_replace"), "edit");
+        assert_eq!(canonical_name("my_mcp_tool"), "my_mcp_tool");
+        let (clean, calls) = extract_text_calls("Дивлюсь.\n<tool_call>\n{\"name\": \"ls\", \"arguments\": {\"path\": \".\"}}\n</tool_call>").unwrap();
+        assert_eq!(clean, "Дивлюсь.");
+        assert_eq!(calls[0].0, "ls");
+        assert!(calls[0].1.contains("\"path\""));
+        assert!(extract_text_calls("звичайна відповідь").is_none());
+    }
+
+    #[test]
     fn edit_handles_crlf_files() {
         let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_crlf"));
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
         fs::write(dir.join("w.txt"), "a\r\nb\r\nc\r\n").unwrap();
         let r = run("edit", &json!({"path": "w.txt", "old_text": "a\nb", "new_text": "A\nB"}), &ctx);
         assert!(r.starts_with("edited"), "{r}");
@@ -701,7 +946,7 @@ mod tests {
     fn bash_runs_in_cwd_and_reports_exit() {
         let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_bash"));
         fs::write(dir.join("marker.txt"), "x").unwrap();
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
         let r = run("bash", &json!({"cmd": "dir /b"}), &ctx);
         assert!(r.contains("marker.txt"), "{r}");
         let r = run("bash", &json!({"cmd": "echo привет"}), &ctx);
@@ -738,7 +983,7 @@ mod tests {
         let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_grep"));
         fs::write(dir.join("x.rs"), "aaa\nNeedle here\n").unwrap();
         fs::write(dir.join("y.txt"), "needle\n").unwrap();
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
         let r = run("grep", &json!({"pattern": "needle", "ignore_case": true, "ext": "rs"}), &ctx);
         assert!(r.contains("x.rs:2") && !r.contains("y.txt"), "{r}");
         let r = run("grep", &json!({"pattern": "zzz"}), &ctx);

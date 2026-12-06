@@ -28,6 +28,9 @@ pub struct Todo {
     pub status: TodoStatus,
 }
 
+/// Маркер блоку з поточним планом у повідомленні користувача (GUI його ховає).
+pub const PLAN_MARK: &str = "\n\n[Current plan]";
+
 pub fn todos_done(t: &[Todo]) -> usize {
     t.iter().filter(|x| x.status == TodoStatus::Done).count()
 }
@@ -89,7 +92,7 @@ pub fn estimate_tokens(history: &[Message]) -> u32 {
 /// Системний промпт: англійською (менше токенів), стабільний між ходами (KV-кеш сервера).
 pub fn system_prompt(cfg: &Config, project: &ProjectInfo, has_mcp: bool) -> String {
     let mut s = format!(
-        "You are MK, an autonomous coding agent on the user's Windows PC.\n\
+        "You are Damask, an autonomous coding agent on the user's Windows PC.\n\
 Working directory: {cwd}\n\
 Rules:\n\
 - Work through tools; never invent file contents, APIs or command output. Unsure? Check with grep/read first.\n\
@@ -171,11 +174,14 @@ pub struct Agent<'a> {
     recent: Vec<String>,
     /// Режим планування: write/edit заборонені.
     pub plan_only: bool,
+    /// Папка контрольних точок сесії (None — без відкату, напр. у тестах).
+    pub checkpoints: Option<PathBuf>,
+    cp_dir: Option<PathBuf>,
 }
 
 impl<'a> Agent<'a> {
     pub fn new(cfg: &'a Config, cwd: PathBuf, chat: ChatFn<'a>, cancel: &'a AtomicBool, on: &'a mut dyn FnMut(AgentEvent)) -> Self {
-        Agent { cfg, cwd, chat, cancel, mcp: None, on, todos: Vec::new(), ratio: 1.0, always: false, recent: Vec::new(), plan_only: false }
+        Agent { cfg, cwd, chat, cancel, mcp: None, on, todos: Vec::new(), ratio: 1.0, always: false, recent: Vec::new(), plan_only: false, checkpoints: None, cp_dir: None }
     }
 
     fn cancelled(&self) -> bool {
@@ -216,6 +222,31 @@ impl<'a> Agent<'a> {
             let urls: Vec<String> = images.iter().filter_map(|p| openai::image_data_url(p)).collect();
             Message::user_media(input, &urls)
         };
+        let mut user = user;
+        // унікальний id ходу для викликів, витягнутих з тексту (step починається з 0 щоходу)
+        let turn_id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        // звичайний (не автономний) хід: показати моделі поточний план, якщо в ньому є невиконане
+        if !auto && !self.plan_only && self.todos.iter().any(|t| t.status != TodoStatus::Done) {
+            if let openai::Content::Text(t) = &mut user.content {
+                t.push_str(PLAN_MARK);
+                for td in &self.todos {
+                    let mark = match td.status {
+                        TodoStatus::Done => "x",
+                        TodoStatus::InProgress => "~",
+                        TodoStatus::Pending => " ",
+                    };
+                    t.push_str(&format!("\n- [{mark}] {}", td.text));
+                }
+                t.push_str("\nUse it if relevant to the request; keep statuses current with the todo tool.");
+            }
+        }
+        if let Some(root) = &self.checkpoints {
+            // монотонний id ходу: мілісекунди, але завжди більший за попередній
+            let last = history.iter().map(|m| m.cp).max().unwrap_or(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            user.cp = now.max(last + 1);
+            self.cp_dir = Some(root.join(user.cp.to_string()));
+        }
         self.push(history, user);
         let defs = self.tool_defs();
         let max = self.cfg.max_steps.max(1);
@@ -224,7 +255,9 @@ impl<'a> Agent<'a> {
                 return Ok(TurnEnd::Cancelled);
             }
             self.maybe_compact(history)?;
-            self.emit(AgentEvent::Status(format!("крок {}/{max}", step + 1)));
+            // це лічильник звернень до моделі (ліміт max_steps), а не кроки плану — не показуємо «N/40»
+            let status = if step == 0 { "думаю…" } else { "аналізую результат…" };
+            self.emit(AgentEvent::Status(status.into()));
             let est = estimate_tokens(history);
             let chat = self.chat;
             let on = &mut *self.on;
@@ -238,10 +271,21 @@ impl<'a> Agent<'a> {
                 }
                 self.emit(AgentEvent::Usage { prompt: u.prompt_tokens, completion: u.completion_tokens, tps: res.tps });
             }
-            let calls: Vec<ToolCall> = res.calls.clone();
+            let mut calls: Vec<ToolCall> = res.calls.clone();
+            let mut content = res.content.clone();
+            // модель написала виклик текстом (<tool_call>…), а сервер його не розпізнав
+            if calls.is_empty() && !res.cancelled {
+                if let Some((clean, found)) = tools::extract_text_calls(&content) {
+                    calls = found.into_iter().enumerate().map(|(k, (name, arguments))| ToolCall { id: format!("call_txt_{turn_id}_{step}_{k}"), name, arguments }).collect();
+                    content = clean;
+                }
+            }
+            let res = openai::ChatResult { content, ..res };
             let mut msg = Message::assistant(&res.content, None);
             msg.reasoning = Some(res.reasoning.clone()).filter(|r| !r.is_empty());
             msg.ms = res.gen_ms;
+            msg.pp = res.pp;
+            msg.tg = res.tps;
             if res.cancelled || calls.is_empty() {
                 if !res.content.is_empty() || msg.reasoning.is_some() {
                     self.push(history, msg);
@@ -301,13 +345,19 @@ impl<'a> Agent<'a> {
         if repeats >= 2 {
             return "REPEAT: you already made this exact call twice with the same result. Change your approach.".into();
         }
-        let args: Value = if call.arguments.trim().is_empty() {
-            json!({})
+        let args: Value = match tools::parse_args(&call.arguments) {
+            Ok(v) => v,
+            Err(e) => return format!("ERROR: invalid JSON arguments ({e}). Resend the call with valid JSON."),
+        };
+        // синоніми назв вбудованих тулів (read_file → read); MCP-тули з такою назвою мають пріоритет
+        let mcp_has = |n: &str| self.mcp.and_then(|p| p.lock().ok().map(|p| p.defs().iter().any(|d| d.function.name == n))).unwrap_or(false);
+        let canon = tools::canonical_name(&call.name);
+        let fixed;
+        let call = if canon != call.name && !mcp_has(&call.name) {
+            fixed = ToolCall { id: call.id.clone(), name: canon.to_string(), arguments: call.arguments.clone() };
+            &fixed
         } else {
-            match serde_json::from_str(&call.arguments) {
-                Ok(v) => v,
-                Err(e) => return format!("ERROR: invalid JSON arguments ({e}). Resend the call with valid JSON."),
-            }
+            call
         };
         if call.name == "todo" {
             return self.update_todos(&args);
@@ -321,7 +371,7 @@ impl<'a> Agent<'a> {
             if tools::needs_approval(&call.name) && !self.approve(&call.name, &detail) {
                 return "DENIED: the user rejected this action. Ask or choose another way.".into();
             }
-            let ctx = ToolCtx { cwd: &self.cwd, cancel: self.cancel };
+            let ctx = ToolCtx { cwd: &self.cwd, cancel: self.cancel, snap: self.cp_dir.as_deref() };
             return tools::run(&call.name, &args, &ctx);
         }
         if let Some(pool) = self.mcp {
@@ -695,6 +745,34 @@ mod tests {
         assert_eq!(a.todos.len(), 2);
         assert!(!a.plan_only, "після плану режим знято");
         assert!(h.iter().any(|m| m.role == "user" && m.content.as_text().contains("[Planning mode]")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn text_tool_calls_run_and_writes_are_checkpointed() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_textcall");
+        let cps = dir.join("_cps");
+        std::fs::write(dir.join("a.txt"), "old").unwrap();
+        let chat = scripted(vec![
+            // сервер не розпізнав виклик: він прийшов текстом, ще й із синонімами назв
+            ChatResult::text("Пишу файл.\n<tool_call>{\"name\": \"write_file\", \"arguments\": {\"file_path\": \"a.txt\", \"content\": \"new\",}}</tool_call>"),
+            ChatResult::text("готово"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        a.checkpoints = Some(cps.clone());
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "онови файл", &[], false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "new");
+        let asst = h.iter().find(|m| m.role == "assistant").unwrap();
+        assert_eq!(asst.content.as_text(), "Пишу файл.", "тег виклику прибрано з тексту");
+        assert_eq!(asst.tool_calls.as_ref().unwrap()[0].function.name, "write_file");
+        let cp = h.iter().find(|m| m.role == "user").unwrap().cp;
+        assert!(cp > 0);
+        crate::checkpoint::restore(&cps.join(cp.to_string()));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "old", "відкат повертає оригінал");
         std::fs::remove_dir_all(&dir).ok();
     }
 

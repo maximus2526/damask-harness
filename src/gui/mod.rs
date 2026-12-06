@@ -1,18 +1,20 @@
-//! GUI MK-Harness 1.0: сесії, чат, план, події, система (моніторинг + моделі), проєкт.
+//! GUI Damask Harness 1.0: сесії, чат, план, події, система (моніторинг + моделі), проєкт.
 mod chat;
 mod dialogs;
 mod markdown;
+mod model_manager;
 mod panels;
 mod system;
 pub mod theme;
 
 use crate::agent::{self, AgentEvent, Approval, Todo};
 use crate::backends::BackendStatus;
+use crate::checkpoint;
 use crate::config::{self, Config, ThinkingLevel};
 use crate::discover::{self, Found};
 use crate::mcp::{McpPool, McpStatus};
 use crate::openai::{self, Message};
-use crate::project::ProjectInfo;
+use crate::project::{self, ProjectInfo};
 use crate::sysmon::{self, Monitor};
 use eframe::egui;
 use std::collections::{HashMap, VecDeque};
@@ -81,6 +83,7 @@ pub enum Action {
     SetInput(String),
     Retry,
     EditFrom(usize),
+    Rewind(usize),
     Copy(String),
     OpenSettings,
     OpenConnect,
@@ -88,6 +91,7 @@ pub enum Action {
     PickFolder,
     ExecutePlan,
     Stop,
+    Unqueue(usize),
 }
 
 /// Стан діалогів і дрібниць інтерфейсу.
@@ -114,6 +118,10 @@ pub struct UiState {
     pub focus_input: bool,
     /// Підтвердження старту бекенда при зайнятому GPU: (індекс, пресет).
     pub confirm_start: Option<(usize, Option<String>)>,
+    /// «Відкотити до повідомлення i» — чекає підтвердження.
+    pub confirm_rewind: Option<usize>,
+    /// Вибраний рядок підказок поля вводу (/команди, @файли).
+    pub suggest_sel: usize,
     pub backend_preset: Vec<usize>,
     pub ollama_pick: String,
     pub conn_test: Option<String>,
@@ -121,9 +129,18 @@ pub struct UiState {
     pub connect: bool,
     pub session_q: String,
     pub settings_page: usize,
+    /// Вузьке вікно: сайдбар ховається, відкривається кнопкою ☰.
+    pub compact: bool,
+    pub side_open: bool,
+    /// Крок плану, що редагується: (індекс, текст).
+    pub plan_edit: Option<(usize, String)>,
+    /// Активна сесія минулого кадру (щоб скинути стан, прив'язаний до індексів).
+    pub last_active: u32,
+    /// Вікно «Моделі».
+    pub models: bool,
 }
 
-pub struct MkApp {
+pub struct DamaskApp {
     pub cfg: Config,
     pub input: String,
     pub attach: Vec<String>,
@@ -159,6 +176,10 @@ pub struct MkApp {
     pending_send: Option<String>,
     /// session id → задача, для якої складено план (для «Виконати за планом»).
     pub plan_task: HashMap<u32, String>,
+    /// Коли востаннє успішно завершено задачу (маскот кілька секунд радіє).
+    pub done_at: Option<Instant>,
+    /// Менеджер моделей: маніфест, завантаження.
+    pub mm: model_manager::State,
 }
 
 fn now_hm() -> String {
@@ -203,7 +224,7 @@ pub fn open_path(p: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(p).spawn();
 }
 
-impl MkApp {
+impl DamaskApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&cc.egui_ctx);
         let cfg = Config::load();
@@ -214,7 +235,7 @@ impl MkApp {
             *p = cwd.to_string_lossy().to_string();
         }
         let n_back = cfg.backends.len();
-        let mut app = MkApp {
+        let mut app = DamaskApp {
             project: ProjectInfo::scan(&cwd),
             cfg,
             input: String::new(),
@@ -256,12 +277,19 @@ impl MkApp {
                 show_n: 80,
                 focus_input: true,
                 confirm_start: None,
+                confirm_rewind: None,
+                suggest_sel: 0,
                 backend_preset: vec![0; n_back],
                 ollama_pick: String::new(),
                 conn_test: None,
                 connect: false,
                 session_q: String::new(),
                 settings_page: 0,
+                compact: false,
+                side_open: false,
+                plan_edit: None,
+                last_active: 0,
+                models: false,
             },
             title: String::new(),
             conn: Conn::Checking,
@@ -272,11 +300,22 @@ impl MkApp {
             auto_tried: false,
             pending_send: std::env::var("MK_SEND").ok().filter(|s| !s.is_empty()),
             plan_task: HashMap::new(),
+            done_at: None,
+            mm: model_manager::State::default(),
         };
         cc.egui_ctx.set_zoom_factor(app.cfg.ui.scale);
+        if std::env::var_os("MK_MODELS").is_some() {
+            // тестовий хук: одразу відкрити менеджер моделей
+            model_manager::open(&mut app);
+        }
         for w in config::take_load_warnings() {
             app.event(EvKind::Error, w.clone());
             app.toast(format!("⚠ {w}"));
+        }
+        // для скріншот-тестів: MK_INPUT — текст у полі вводу (без надсилання)
+        if let Ok(v) = std::env::var("MK_INPUT") {
+            app.input = v;
+            app.ui.focus_input = true;
         }
         // для скріншот-тестів: MK_OPEN=settings[:N]|connect|system|palette|complex
         if let Ok(v) = std::env::var("MK_OPEN") {
@@ -351,7 +390,6 @@ impl MkApp {
             match job {
                 Job::Turn { text, images } => {
                     self.queue.push((sid, text, images));
-                    self.toast("Додано в чергу — піде після поточної задачі");
                 }
                 _ => self.toast("Агент зараз працює — дочекайся завершення або зупини (Esc)"),
             }
@@ -516,6 +554,7 @@ impl MkApp {
         if cancelled {
             self.event(EvKind::Info, "зупинено користувачем");
         } else if self.last_error.is_none() {
+            self.done_at = Some(Instant::now());
             let plan_ready = self.plan_task.contains_key(&sid) && self.session_by_id(sid).map(|s| s.todos.iter().any(|t| t.status != agent::TodoStatus::Done)).unwrap_or(false);
             if run.complex {
                 self.plan_task.remove(&sid);
@@ -532,12 +571,17 @@ impl MkApp {
             self.event(EvKind::Info, format!("черга ({n}) скасована: задачу зупинено або сталася помилка"));
         }
         // наступне з черги — у ту сесію, з якої його надіслали (якщо вона ще існує)
-        while !self.queue.is_empty() {
-            let (qsid, text, images) = self.queue.remove(0);
-            if self.cfg.sessions.iter().any(|s| s.id == qsid) {
-                self.start_for(qsid, Job::Turn { text, images }, ctx);
-                break;
-            }
+        // усі запити цієї сесії з черги — одним повідомленням: модель читає їх разом
+        self.queue.retain(|q| self.cfg.sessions.iter().any(|s| s.id == q.0));
+        if let Some(qsid) = self.queue.first().map(|q| q.0) {
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue).into_iter().partition(|q| q.0 == qsid);
+            self.queue = rest;
+            let mut images = Vec::new();
+            let texts: Vec<String> = mine.into_iter().map(|(_, t, im)| { images.extend(im); t }).collect();
+            // спершу всі запити (видимі), потім спільний блок прикріплених файлів
+            let cwd = self.cfg.sessions.iter().find(|s| s.id == qsid).map(|s| s.cwd_path()).unwrap_or_default();
+            let text = project::expand_mentions(&cwd, &texts.join("\n\n"));
+            self.start_for(qsid, Job::Turn { text, images }, ctx);
         }
     }
 
@@ -553,8 +597,20 @@ impl MkApp {
             return;
         }
         let images = std::mem::take(&mut self.attach);
-        self.touch_active(&text);
-        if self.ui.autonomous && !self.is_running() {
+        self.send_text(text, images, ctx);
+    }
+
+    /// Надіслати запит: назва сесії, @-файли, звичайний чи автономний режим.
+    fn send_text(&mut self, text: String, images: Vec<String>, ctx: &egui::Context) {
+        self.touch_active(chat::visible_user_text(&text));
+        if self.is_running() {
+            // у черзі — сирий текст: @файли прочитаються, коли черга дійде (свіжий вміст)
+            let sid = self.active().id;
+            self.queue.push((sid, text, images));
+            return;
+        }
+        let text = project::expand_mentions(&self.active().cwd_path(), &text);
+        if self.ui.autonomous {
             self.start_autonomous(text, images, ctx);
             return;
         }
@@ -614,6 +670,10 @@ impl MkApp {
             "/clear" => self.clear_session(),
             "/compact" => self.start(Job::Compact, ctx),
             "/retry" => self.retry(ctx),
+            "/undo" => match self.active().history.iter().rposition(|m| m.role == "user" && !m.auto) {
+                Some(i) if !self.running_here() => self.ui.confirm_rewind = Some(i),
+                _ => self.toast("Нема чого відкочувати"),
+            },
             "/model" if !arg.is_empty() => {
                 self.active_mut().model = arg.to_string();
                 self.save_cfg();
@@ -638,8 +698,18 @@ impl MkApp {
                     self.start_autonomous(arg.to_string(), Vec::new(), ctx);
                 }
             }
-            "/help" | "/" => self.toast("Команди: /clear /compact /retry /model /think /cwd /export /complex"),
-            _ => self.toast(format!("Невідома команда {name}")),
+            "/help" | "/" => self.toast("Команди: /clear /compact /retry /undo /model /think /cwd /export /complex + власні з .damask/commands"),
+            _ => {
+                let key = name.trim_start_matches('/').to_lowercase();
+                match self.project.commands.iter().find(|c| c.name == key).cloned() {
+                    Some(c) => {
+                        // у бульбашці — «/команда аргументи», модель отримує розгорнутий текст
+                        let body = project::expand_command(&c.body, arg);
+                        self.send_text(format!("{}{}{body}", cmd.trim(), project::COMMAND_MARK), Vec::new(), ctx);
+                    }
+                    None => self.toast(format!("Невідома команда {name}. Свої команди — у .damask/commands/<назва>.md")),
+                }
+            }
         }
     }
 
@@ -651,7 +721,13 @@ impl MkApp {
         let Some(i) = h.iter().rposition(|m| m.role == "user" && !m.auto) else { return };
         let raw = h[i].content.as_text();
         let planning = raw.contains("\n\n[Planning mode]");
-        let text = chat::visible_user_text(&raw).to_string();
+        // зберегти прикріплені @файли й команду; прибрати лише службові блоки режимів і плану
+        let cut = ["
+
+[Planning mode]", "
+
+[Autonomous mode]", agent::PLAN_MARK].iter().filter_map(|m| raw.find(m)).min().unwrap_or(raw.len());
+        let text = raw[..cut].to_string();
         self.active_mut().history.truncate(i);
         // планувальний хід повторюємо як планування (без права на запис), а не як звичайний
         let job = if planning { Job::Plan { text, images: Vec::new() } } else { Job::Turn { text, images: Vec::new() } };
@@ -659,14 +735,76 @@ impl MkApp {
     }
 
     pub fn edit_from(&mut self, i: usize) {
-        if self.is_running() {
+        if self.running_here() {
             return;
         }
         let Some(m) = self.active().history.get(i) else { return };
         self.input = chat::visible_user_text(&m.content.as_text()).to_string();
         self.active_mut().history.truncate(i);
         self.save_active();
+        self.prune_checkpoints();
         self.ui.focus_input = true;
+    }
+
+    pub fn sidebar_visible(&self) -> bool {
+        !self.ui.compact || self.ui.side_open
+    }
+
+    /// Настрій маскота за поточним станом агента.
+    pub fn mood(&self) -> theme::Mood {
+        use theme::Mood;
+        if self.ask.is_some() {
+            return Mood::Asking;
+        }
+        if let Some(run) = &self.run {
+            return match run.pending.first().map(|p| crate::tools::canonical_name(&p.1)) {
+                Some("read" | "ls" | "grep" | "fetch") => Mood::Reading,
+                Some("write" | "edit" | "todo") => Mood::Writing,
+                Some(_) => Mood::Running,
+                None if !run.live_text.is_empty() => Mood::Writing,
+                None => Mood::Thinking,
+            };
+        }
+        if self.last_error.is_some() {
+            return Mood::Error;
+        }
+        if self.done_at.is_some_and(|t| t.elapsed() < Duration::from_secs(6)) {
+            return Mood::Happy;
+        }
+        Mood::Idle
+    }
+
+    /// Контрольні точки ходів, починаючи з повідомлення i.
+    pub fn checkpoints_from(&self, i: usize) -> Vec<u64> {
+        self.active().history.iter().skip(i).filter(|m| m.role == "user" && m.cp > 0).map(|m| m.cp).collect()
+    }
+
+    /// Скільки файлів поверне відкат до повідомлення i.
+    pub fn rewind_file_count(&self, i: usize) -> usize {
+        let sid = self.active().id;
+        self.checkpoints_from(i).into_iter().map(|cp| checkpoint::count(&checkpoint::turn_dir(sid, cp))).sum()
+    }
+
+    /// Відкотити файли й розмову до повідомлення i (текст запиту повертається в поле вводу).
+    pub fn rewind(&mut self, i: usize) {
+        if self.running_here() {
+            self.toast("Спершу зупини агента");
+            return;
+        }
+        let sid = self.active().id;
+        let restored = checkpoint::restore_many(sid, self.checkpoints_from(i));
+        self.edit_from(i);
+        let n = restored.len();
+        self.event(EvKind::Info, format!("Відкат: повернуто файлів — {n}"));
+        self.toast(if n == 0 { "Розмову відкочено (файли не змінювались)".to_string() } else { format!("↶ Відкочено файлів: {n}") });
+    }
+
+    /// Прибрати точки ходів, яких уже нема в історії.
+    fn prune_checkpoints(&self) {
+        let s = self.active();
+        let keep: Vec<u64> = s.history.iter().filter(|m| m.cp > 0).map(|m| m.cp).collect();
+        let sid = s.id;
+        std::thread::spawn(move || checkpoint::prune(sid, &keep));
     }
 
     pub fn clear_session(&mut self) {
@@ -677,6 +815,7 @@ impl MkApp {
         s.history.clear();
         s.todos.clear();
         let id = s.id;
+        checkpoint::remove_session(id);
         self.usage.remove(&id);
         self.last_error = None;
         self.save_active();
@@ -711,6 +850,7 @@ impl MkApp {
         }
         if let Some(id) = self.cfg.remove_session(i) {
             config::delete_session_file(id);
+            checkpoint::remove_session(id);
             self.usage.remove(&id);
             self.plan_task.remove(&id);
             self.queue.retain(|q| q.0 != id);
@@ -854,7 +994,7 @@ impl MkApp {
         let list = self.cfg.backends.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(list.iter().map(crate::backends::probe).collect());
+            let _ = tx.send(crate::backends::probe_all(&list));
         });
         self.backends_rx = Some(rx);
     }
@@ -942,6 +1082,7 @@ impl MkApp {
             }
             Action::Retry => self.retry(ctx),
             Action::EditFrom(i) => self.edit_from(i),
+            Action::Rewind(i) => self.ui.confirm_rewind = Some(i),
             Action::Copy(t) => {
                 ctx.copy_text(t);
                 self.toast("Скопійовано");
@@ -954,6 +1095,11 @@ impl MkApp {
             Action::ShowMore => self.ui.show_n += 80,
             Action::PickFolder => self.pick_folder(),
             Action::ExecutePlan => self.execute_plan(ctx),
+            Action::Unqueue(i) => {
+                if i < self.queue.len() {
+                    self.queue.remove(i);
+                }
+            }
             Action::Stop => self.stop(),
         }
     }
@@ -983,7 +1129,9 @@ impl MkApp {
                 if let Some((_, _, tx)) = self.ask.take() {
                     let _ = tx.send(Approval::No);
                 }
-            } else if self.ui.palette || self.ui.settings || self.ui.complex || self.ui.confirm_delete.is_some() || self.ui.confirm_start.is_some() || self.ui.rename.is_some() || self.ui.connect {
+            } else if self.ui.palette || self.ui.settings || self.ui.complex || self.ui.confirm_delete.is_some() || self.ui.confirm_start.is_some() || self.ui.confirm_rewind.is_some() || self.ui.rename.is_some() || self.ui.connect || self.ui.models {
+                self.ui.models = false;
+                self.ui.confirm_rewind = None;
                 self.ui.connect = false;
                 self.ui.palette = false;
                 self.ui.settings = false;
@@ -1014,8 +1162,8 @@ impl MkApp {
 
     fn update_title(&mut self, ctx: &egui::Context) {
         let t = match &self.run {
-            Some(r) => format!("⏳ {} — MK-Harness", self.cfg.sessions.iter().find(|s| s.id == r.session_id).map(|s| s.name.as_str()).unwrap_or("")),
-            None => format!("{} — MK-Harness", self.active().name),
+            Some(r) => format!("⏳ {} — Damask Harness", self.cfg.sessions.iter().find(|s| s.id == r.session_id).map(|s| s.name.as_str()).unwrap_or("")),
+            None => format!("{} — Damask Harness", self.active().name),
         };
         if t != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
@@ -1061,6 +1209,7 @@ fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex
     let mut on = |e: AgentEvent| send(e);
     let mut a = agent::Agent::new(&cfg, s.cwd_path(), &chat, &cancel, &mut on);
     a.mcp = Some(&pool);
+    a.checkpoints = Some(checkpoint::session_dir(s.id));
     a.todos = s.todos.clone();
     let res = match job {
         Job::Turn { text, images } => a.run_turn(&mut history, &text, &images, false).map(|_| ()),
@@ -1082,7 +1231,7 @@ fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex
 
 pub const NEW_SESSION: &str = "Нова сесія";
 
-impl eframe::App for MkApp {
+impl eframe::App for DamaskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if (ctx.zoom_factor() - self.cfg.ui.scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.cfg.ui.scale);
@@ -1091,8 +1240,11 @@ impl eframe::App for MkApp {
         self.poll_misc();
         if self.conn == Conn::Online && self.run.is_none() {
             if let Some(t) = self.pending_send.take() {
-                self.input = t;
-                self.submit(ctx);
+                // тестовий хук: «a ||| b ||| c» — перший запит іде одразу, решта стає в чергу
+                for part in t.split("|||").map(str::trim).filter(|p| !p.is_empty()) {
+                    self.input = part.to_string();
+                    self.submit(ctx);
+                }
             } else if std::env::var_os("MK_AUTOEXEC").is_some() && self.can_execute_plan() && !self.plan_task.is_empty() && !self.active().todos.iter().any(|t| t.status == agent::TodoStatus::Done) {
                 self.execute_plan(ctx);
             }
@@ -1118,10 +1270,25 @@ impl eframe::App for MkApp {
         }
 
         let mut actions: Vec<Action> = Vec::new();
+        let sid_now = self.active().id;
+        if self.ui.last_active != sid_now {
+            self.ui.last_active = sid_now;
+            self.ui.confirm_rewind = None;
+            self.ui.plan_edit = None;
+        }
+        // адаптивність: на вузькому вікні (або коли відкрита права панель і місця мало)
+        // сайдбар ховається за кнопкою ☰, щоб чат не стискався до нечитабельного
+        let width = ctx.screen_rect().width();
+        self.ui.compact = width < 900.0 || (self.cfg.show_right && width < 1180.0);
+        if !self.ui.compact {
+            self.ui.side_open = false;
+        }
         panels::top_bar(self, ctx);
         panels::status_bar(self, ctx);
-        panels::sidebar(self, ctx);
-        if self.cfg.show_right {
+        if self.sidebar_visible() {
+            panels::sidebar(self, ctx);
+        }
+        if self.cfg.show_right && !(self.ui.side_open && width < 760.0) {
             panels::right_panel(self, ctx);
         }
         panels::composer(self, ctx, &mut actions);

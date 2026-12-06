@@ -12,6 +12,7 @@ pub const LINE_SOFT: Color32 = Color32::from_rgb(0x1f, 0x24, 0x2e);
 pub const TX: Color32 = Color32::from_rgb(0xe6, 0xe9, 0xef);
 pub const DIM: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa7);
 pub const FAINT: Color32 = Color32::from_rgb(0x5b, 0x62, 0x74);
+/// Фірмовий колір Damask: розпечена сталь у горні.
 pub const ACC: Color32 = Color32::from_rgb(0xe8, 0x82, 0x5a);
 pub const BLUE: Color32 = Color32::from_rgb(0x6e, 0xa8, 0xfe);
 pub const GREEN: Color32 = Color32::from_rgb(0x7f, 0xd8, 0x8f);
@@ -137,9 +138,28 @@ pub const BTN_H: f32 = 28.0;
 
 /// Єдиний рендер кнопок: фіксована висота, однакові відступи, м'який ховер без обводки.
 #[allow(clippy::too_many_arguments)]
+/// Маленька намальована стрілка «вниз» (шрифтові ⌄/v виглядають як літера).
+pub fn chevron(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let s = 3.2;
+    p.line_segment([egui::pos2(c.x - s, c.y - s * 0.5), egui::pos2(c.x, c.y + s * 0.5)], Stroke::new(1.4, color));
+    p.line_segment([egui::pos2(c.x, c.y + s * 0.5), egui::pos2(c.x + s, c.y - s * 0.5)], Stroke::new(1.4, color));
+}
+
+/// Місце під стрілку праворуч у кнопці-меню.
+pub fn chevron_slot(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+    chevron(ui.painter(), r.center(), color);
+}
+
 pub fn paint_btn(ui: &mut egui::Ui, text: RichText, fallback: Color32, fill: Option<Color32>, hover: Color32, stroke: Stroke, radius: f32, min_w: f32) -> egui::Response {
+    paint_btn_ex(ui, text, fallback, fill, hover, stroke, radius, min_w, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_btn_ex(ui: &mut egui::Ui, text: RichText, fallback: Color32, fill: Option<Color32>, hover: Color32, stroke: Stroke, radius: f32, min_w: f32, chev: bool) -> egui::Response {
     let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
-    let size = Vec2::new((galley.size().x + 20.0).max(min_w).max(BTN_H), BTN_H);
+    let extra = if chev { 14.0 } else { 0.0 };
+    let size = Vec2::new((galley.size().x + 20.0 + extra).max(min_w).max(BTN_H), BTN_H);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
@@ -150,7 +170,11 @@ pub fn paint_btn(ui: &mut egui::Ui, text: RichText, fallback: Color32, fill: Opt
             ui.painter().rect_stroke(rect, radius, stroke);
         }
         let col = if enabled { fallback } else { FAINT };
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
+        let text_pos = rect.center() - galley.size() / 2.0 - Vec2::new(extra / 2.0, 0.0);
+        ui.painter().galley(text_pos, galley, col);
+        if chev {
+            chevron(ui.painter(), egui::pos2(rect.right() - 13.0, rect.center().y), FAINT);
+        }
     }
     if resp.hovered() && ui.is_enabled() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -190,9 +214,29 @@ pub fn icon(ui: &mut egui::Ui, text: &str, tip: &str) -> egui::Response {
     ghost(ui, RichText::new(text).size(13.0).color(DIM), tip)
 }
 
+/// Кнопка «⋯» без стрілки, що відкриває меню дій.
+pub fn dots_menu(ui: &mut egui::Ui, id: impl std::hash::Hash, tip: &str, body: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let mut resp = paint_btn(ui, RichText::new("⋯").size(14.0), DIM, None, HOVER, Stroke::NONE, 7.0, 0.0);
+    if !tip.is_empty() {
+        resp = resp.on_hover_text(tip);
+    }
+    let pid = egui::Id::new(id);
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(pid));
+    }
+    egui::popup::popup_below_widget(ui, pid, &resp, egui::popup::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(180.0);
+        body(ui);
+    });
+    resp
+}
+
 /// Кнопка, що відкриває випадне меню під собою (однаковий вигляд для всіх меню).
 pub fn dropdown(ui: &mut egui::Ui, id: impl std::hash::Hash, text: impl Into<RichText>, tip: &str, body: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    let resp = ghost(ui, text, tip);
+    let mut resp = paint_btn_ex(ui, text.into().size(12.5), DIM, None, HOVER, Stroke::NONE, 7.0, 0.0, true);
+    if !tip.is_empty() {
+        resp = resp.on_hover_text(tip);
+    }
     let pid = egui::Id::new(id);
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(pid));
@@ -285,8 +329,298 @@ pub fn spinner(ui: &mut egui::Ui) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
 }
 
+/// Кругла кнопка «надіслати»: намальована стрілка вгору; неактивна — приглушена.
+pub fn send_button(ui: &mut egui::Ui, ready: bool) -> egui::Response {
+    let d = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d), egui::Sense::click());
+    let p = ui.painter();
+    let c = rect.center();
+    let hov = resp.hovered();
+    let (fill, fg) = if ready {
+        (if hov { ACC_HI } else { ACC }, Color32::from_rgb(0x1a, 0x10, 0x0a))
+    } else {
+        (if hov { HOVER2 } else { CARD2 }, FAINT)
+    };
+    p.circle_filled(c, d / 2.0, fill);
+    if !ready {
+        p.circle_stroke(c, d / 2.0 - 0.5, Stroke::new(1.0, LINE));
+    }
+    let st = Stroke::new(2.0, fg);
+    p.line_segment([egui::pos2(c.x, c.y + 6.0), egui::pos2(c.x, c.y - 6.0)], st);
+    p.line_segment([egui::pos2(c.x - 5.0, c.y - 1.0), egui::pos2(c.x, c.y - 6.0)], st);
+    p.line_segment([egui::pos2(c.x + 5.0, c.y - 1.0), egui::pos2(c.x, c.y - 6.0)], st);
+    if hov && ready {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Кругла кнопка «зупинити»: квадрат усередині і тонке кільце, що обертається, поки агент працює.
+pub fn stop_button(ui: &mut egui::Ui) -> egui::Response {
+    let d = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d), egui::Sense::click());
+    let p = ui.painter();
+    let c = rect.center();
+    let hov = resp.hovered();
+    p.circle_filled(c, d / 2.0, if hov { Color32::from_rgb(0x3d, 0x22, 0x2a) } else { CARD2 });
+    p.circle_stroke(c, d / 2.0 - 1.0, Stroke::new(1.5, LINE));
+    let t = ui.input(|i| i.time) as f32;
+    let pts: Vec<egui::Pos2> = (0..=20)
+        .map(|k| {
+            let a = t * 3.2 + k as f32 / 20.0 * 1.9;
+            c + egui::vec2(a.cos(), a.sin()) * (d / 2.0 - 1.0)
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new(1.8, ACC)));
+    p.rect_filled(egui::Rect::from_center_size(c, Vec2::splat(10.0)), 2.5, if hov { RED } else { TX });
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    resp
+}
+
 /// Кружечок-індикатор довільного кольору.
 pub fn led_color(ui: &mut egui::Ui, c: Color32) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter().circle_filled(r.center(), 4.0, c);
+}
+
+// ---------- Маскот Damask: усміхнене ковадло з живими очима ----------
+// Координати — в умовній сітці 64×64; маскот займає x 9..55, y 19..52.
+pub const STEEL: Color32 = Color32::from_rgb(0xcf, 0xd6, 0xe1);
+pub const STEEL_SHADE: Color32 = Color32::from_rgb(0xaa, 0xb4, 0xc4);
+pub const STEEL_DARK: Color32 = Color32::from_rgb(0x7d, 0x88, 0x9a);
+pub const EYE: Color32 = Color32::from_rgb(0x16, 0x19, 0x20);
+pub const SCLERA: Color32 = Color32::from_rgb(0xf7, 0xf9, 0xfc);
+const EYES: [(f32, f32); 2] = [(25.0, 27.5), (39.0, 27.5)];
+const SCLERA_R: f32 = 4.5;
+const PUPIL_R: f32 = 2.5;
+const MOUTH: (f32, f32) = (32.0, 36.2);
+
+/// Настрій маскота — міняється від того, що зараз робить агент.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mood {
+    /// Спокій: стежить очима за курсором, зрідка моргає.
+    Idle,
+    /// Задоволений: очі-дужки й широка усмішка.
+    Happy,
+    /// Думає: погляд угору, одна брова піднята.
+    Thinking,
+    /// Читає файли / шукає: очі бігають рядками.
+    Reading,
+    /// Пише або редагує: дивиться вниз, на роботу.
+    Writing,
+    /// Виконує команду: примружений рішучий погляд, іскра.
+    Running,
+    /// Чекає на дозвіл: великі очі, брови вгору.
+    Asking,
+    /// Помилка: стривожені брови, сумний рот.
+    Error,
+}
+
+impl Mood {
+    pub fn animated(self) -> bool {
+        matches!(self, Mood::Thinking | Mood::Reading | Mood::Writing | Mood::Running | Mood::Asking)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Mood::Idle => "готовий",
+            Mood::Happy => "готово",
+            Mood::Thinking => "думає",
+            Mood::Reading => "читає",
+            Mood::Writing => "пише",
+            Mood::Running => "виконує",
+            Mood::Asking => "чекає дозволу",
+            Mood::Error => "помилка",
+        }
+    }
+}
+
+/// Чи точка сітки 64×64 належить тілу ковадла (для растрової іконки).
+fn in_body(x: f32, y: f32) -> bool {
+    let top = (9.0..=55.0).contains(&x) && (19.0..=33.0).contains(&y);
+    // плечі звужуються до талії
+    let waist = (33.0..=43.0).contains(&y) && {
+        let k = ((y - 33.0) / 8.0).min(1.0);
+        x >= 11.0 + 11.0 * k && x <= 53.0 - 11.0 * k
+    };
+    let base = (15.0..=49.0).contains(&x) && (43.0..=52.0).contains(&y);
+    top || waist || base
+}
+
+/// Колір точки маскота в сітці 64×64 (спокійний вираз) — для іконки вікна.
+pub fn mascot_color_at(x: f32, y: f32) -> Option<Color32> {
+    for (cx, cy) in EYES {
+        let (px, py) = (cx + 0.6, cy + 0.4);
+        if (x - px - 0.9).powi(2) + (y - py + 0.9).powi(2) < 0.8 * 0.8 {
+            return Some(Color32::WHITE);
+        }
+        if (x - px).powi(2) + (y - py).powi(2) < PUPIL_R * PUPIL_R {
+            return Some(EYE);
+        }
+        let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+        if d < SCLERA_R {
+            return Some(SCLERA);
+        }
+        if d < SCLERA_R + 0.8 {
+            return Some(STEEL_DARK);
+        }
+    }
+    // усмішка
+    let (mx, my) = MOUTH;
+    let u = (x - mx) / 3.6;
+    if u.abs() <= 1.0 && (y - (my + 1.4 * (1.0 - u * u) - 0.7)).abs() < 0.75 {
+        return Some(EYE);
+    }
+    if in_body(x, y) {
+        return Some(if y > 43.0 { STEEL_SHADE } else { STEEL });
+    }
+    None
+}
+
+/// Дуга-парабола: h < 0 — дужка вгору (очі-усмішка), h > 0 — вниз.
+fn arc(p: &egui::Painter, c: egui::Pos2, w: f32, h: f32, stroke: Stroke) {
+    let pts: Vec<egui::Pos2> = (0..=8)
+        .map(|i| {
+            let u = i as f32 / 4.0 - 1.0;
+            egui::pos2(c.x + u * w, c.y + h * (1.0 - u * u) - h * 0.5)
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, stroke));
+}
+
+/// Намалювати маскота в квадраті `rect` з виразом `mood`.
+/// `t` — час для анімації, `blink` — заплющені очі, `look` — куди дивитися в спокої (−1..1).
+pub fn paint_mascot(p: &egui::Painter, rect: egui::Rect, mood: Mood, t: f64, blink: bool, look: Vec2) {
+    let k = rect.width() / 52.0;
+    let bob = if mood == Mood::Running { ((t * 9.0).sin().abs() as f32) * 1.2 } else { 0.0 };
+    let o = egui::pos2(rect.left() - 6.0 * k, rect.top() - 9.5 * k + bob * k);
+    let at = |x: f32, y: f32| egui::pos2(o.x + x * k, o.y + y * k);
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(at(x0, y0), at(x1, y1));
+    let detail = k >= 0.7;
+    // тіло: основа, талія з плечима, верхня плита
+    p.rect_filled(r(15.0, 43.0, 49.0, 52.0), 2.5 * k, STEEL_SHADE);
+    p.add(egui::Shape::convex_polygon(vec![at(11.0, 32.0), at(53.0, 32.0), at(42.0, 41.0), at(42.0, 44.0), at(22.0, 44.0), at(22.0, 41.0)], STEEL, Stroke::NONE));
+    p.rect_filled(r(9.0, 19.0, 55.0, 33.0), 3.5 * k, STEEL);
+    // іскра під час виконання команд
+    if mood == Mood::Running {
+        let f = (t * 3.0).fract() as f32;
+        let c = at(47.0 + f * 5.0, 15.0 - f * 6.0);
+        let s = (2.6 * (1.0 - f) + 0.6) * k;
+        p.add(egui::Shape::convex_polygon(vec![egui::pos2(c.x, c.y - s), egui::pos2(c.x + s, c.y), egui::pos2(c.x, c.y + s), egui::pos2(c.x - s, c.y)], ACC.linear_multiply(1.0 - f * 0.6), Stroke::NONE));
+    }
+    let line = Stroke::new((2.0 * k).max(1.1), EYE);
+    // напрям погляду (зсув зіниць у межах білка) і розмір білка
+    let (gaze, grow) = match mood {
+        Mood::Thinking => (Vec2::new(0.9 * (t * 0.8).sin() as f32 + 0.5, -1.0), 0.0),
+        Mood::Reading => (Vec2::new((t * 2.6).sin() as f32, 0.45), 0.0),
+        Mood::Writing => (Vec2::new(0.35 * (t * 4.0).sin() as f32, 1.0), 0.0),
+        Mood::Asking => (Vec2::new(0.0, -0.25), 0.7 + 0.25 * (t * 3.5).sin() as f32),
+        Mood::Error => (Vec2::new(0.0, 0.8), -0.2),
+        _ => (look, 0.0),
+    };
+    let sr = SCLERA_R + grow;
+    let reach = sr - PUPIL_R - 0.5;
+    for (i, (ex, ey)) in EYES.into_iter().enumerate() {
+        let side = if i == 0 { -1.0 } else { 1.0 };
+        match mood {
+            Mood::Happy => arc(p, at(ex, ey + 0.6), 3.4 * k, -3.6 * k, line),
+            Mood::Running => {
+                // прищур: білок, перекритий повіками
+                p.rect_filled(egui::Rect::from_center_size(at(ex, ey + 0.4), Vec2::new(8.4 * k, 3.4 * k)), 1.7 * k, SCLERA);
+                p.circle_filled(at(ex, ey + 0.4), 1.6 * k, EYE);
+                p.rect_stroke(egui::Rect::from_center_size(at(ex, ey + 0.4), Vec2::new(8.4 * k, 3.4 * k)), 1.7 * k, Stroke::new((0.8 * k).max(0.6), STEEL_DARK));
+            }
+            _ if blink => {
+                arc(p, at(ex, ey + 0.8), 3.4 * k, 1.4 * k, line);
+            }
+            _ => {
+                p.circle_filled(at(ex, ey), sr * k, SCLERA);
+                p.circle_stroke(at(ex, ey), sr * k, Stroke::new((0.8 * k).max(0.6), STEEL_DARK));
+                let g = if gaze.length() > 1.0 { gaze.normalized() } else { gaze };
+                let c = at(ex + g.x * reach, ey + g.y * reach);
+                p.circle_filled(c, PUPIL_R * k, EYE);
+                if detail {
+                    p.circle_filled(egui::pos2(c.x + 0.9 * k, c.y - 0.9 * k), 0.8 * k, Color32::WHITE);
+                }
+            }
+        }
+        // брови: (зовнішній кінець, внутрішній кінець) — зсув по y від базової лінії
+        if detail {
+            let base = ey - sr - 1.6;
+            let (outer, inner) = match mood {
+                Mood::Thinking => if i == 0 { (-0.2, -0.2) } else { (-1.5, -1.0) },
+                Mood::Asking => (-1.0, -1.3),
+                Mood::Happy => (-0.6, -0.6),
+                Mood::Running => (-0.6, 0.9),
+                Mood::Writing => (0.0, 0.4),
+                Mood::Error => (0.5, -1.1),
+                _ => (0.0, 0.0),
+            };
+            let (x_out, x_in) = (ex + side * 3.4, ex - side * 0.8);
+            p.line_segment([at(x_out, base + outer), at(x_in, base + inner)], Stroke::new((1.5 * k).max(1.0), STEEL_DARK));
+        }
+    }
+    // рот
+    let (mx, my) = MOUTH;
+    let ms = Stroke::new((1.6 * k).max(1.0), EYE);
+    match mood {
+        Mood::Happy => {
+            // широка відкрита усмішка
+            let pts: Vec<egui::Pos2> = (0..=10).map(|i| { let u = i as f32 / 5.0 - 1.0; at(mx + u * 4.6, my - 0.8 + 3.0 * (1.0 - u * u)) }).collect();
+            p.add(egui::Shape::convex_polygon(pts, EYE, Stroke::NONE));
+            if detail {
+                p.circle_filled(at(mx, my + 1.4), 1.1 * k, ACC);
+            }
+        }
+        Mood::Asking => {
+            p.circle_stroke(at(mx, my + 0.4), 1.3 * k, ms);
+        }
+        Mood::Error => arc(p, at(mx, my + 0.8), 3.2 * k, -1.6 * k, ms),
+        Mood::Thinking => {
+            p.line_segment([at(mx - 1.6, my + 0.4), at(mx + 2.6, my - 0.2)], ms);
+        }
+        Mood::Running | Mood::Reading => {
+            p.line_segment([at(mx - 2.4, my + 0.3), at(mx + 2.4, my + 0.3)], ms);
+        }
+        _ => arc(p, at(mx, my), 3.6 * k, 1.4 * k, ms),
+    }
+}
+
+/// Маскот-віджет: квадрат `side`, вираз за настроєм.
+/// У спокої стежить очима за курсором і зрідка моргає (кадр раз на кілька секунд, без постійної перемальовки).
+pub fn mascot(ui: &mut egui::Ui, side: f32, mood: Mood, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+    let t = ui.input(|i| i.time);
+    let mood = if mood == Mood::Idle && resp.hovered() { Mood::Happy } else { mood };
+    // куди дивитися: на курсор, якщо він у вікні
+    let look = ui
+        .input(|i| i.pointer.hover_pos())
+        .map(|pos| {
+            let d = pos - rect.center();
+            let m = (d.length() / (side * 3.0)).min(1.0);
+            if d.length() < 1.0 { Vec2::ZERO } else { d.normalized() * m }
+        })
+        .unwrap_or(Vec2::ZERO);
+    // моргання: 0.14 с кожні ~4.7 с (у кожного віджета свій зсув)
+    let period = 4.7;
+    let phase = (t + rect.left() as f64 * 0.013).rem_euclid(period);
+    let blink = matches!(mood, Mood::Idle | Mood::Thinking | Mood::Reading | Mood::Writing | Mood::Asking) && phase < 0.14;
+    paint_mascot(ui.painter(), rect, mood, t, blink, look);
+    let ms = |s: f64| std::time::Duration::from_secs_f64(s.max(0.016));
+    if mood.animated() {
+        ui.ctx().request_repaint_after(ms(0.04));
+    } else if mood == Mood::Idle {
+        // наступна подія — початок або кінець моргання
+        let next = if phase < 0.14 { 0.14 - phase } else { period - phase };
+        ui.ctx().request_repaint_after(ms(next));
+    } else if mood == Mood::Happy {
+        ui.ctx().request_repaint_after(ms(0.6));
+    }
+    if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    }
 }

@@ -124,10 +124,22 @@ pub struct Message {
     /// Службове повідомлення, згенероване харнесом (автономний режим).
     #[serde(skip_serializing_if = "is_false", default)]
     pub auto: bool,
+    /// Ідентифікатор контрольної точки ходу (для «Відкотити»), лише на user-повідомленнях.
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub cp: u64,
+    /// Швидкість обробки промпту (prefill), ток/с — показ під відповіддю.
+    #[serde(skip_serializing_if = "is_zero_f", default)]
+    pub pp: f32,
+    /// Швидкість генерації (decode), ток/с.
+    #[serde(skip_serializing_if = "is_zero_f", default)]
+    pub tg: f32,
 }
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
+}
+fn is_zero_f(v: &f32) -> bool {
+    *v == 0.0
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -144,6 +156,9 @@ impl Message {
             ms: 0,
             name: None,
             auto: false,
+            cp: 0,
+            pp: 0.0,
+            tg: 0.0,
         }
     }
     pub fn system(s: &str) -> Message {
@@ -306,6 +321,8 @@ pub struct ChatResult {
     pub usage: Option<Usage>,
     /// Токенів/с генерації (якщо сервер дав usage).
     pub tps: f32,
+    /// Швидкість prefill, ток/с (з timings сервера або оцінка за часом до першого токена).
+    pub pp: f32,
     pub gen_ms: u64,
     /// Перервано користувачем (вміст — частковий).
     pub cancelled: bool,
@@ -375,6 +392,8 @@ pub struct StreamAccumulator {
     /// (id, name, arguments) за індексом tool call.
     pub calls: Vec<(String, String, String)>,
     pub usage: Option<Usage>,
+    /// llama.cpp `timings`: (prompt_per_second, predicted_per_second).
+    pub timings: Option<(f32, f32)>,
     split: ThinkSplit,
 }
 
@@ -394,6 +413,10 @@ impl StreamAccumulator {
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             let g = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             self.usage = Some(Usage { prompt_tokens: g("prompt_tokens"), completion_tokens: g("completion_tokens") });
+        }
+        if let Some(t) = v.get("timings").filter(|t| t.is_object()) {
+            let g = |k: &str| t.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            self.timings = Some((g("prompt_per_second"), g("predicted_per_second")));
         }
         let Some(delta) = v.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta")) else {
             return evs;
@@ -486,7 +509,9 @@ pub fn stream_chat(
     let body = serde_json::to_string(&ChatRequest::build(t, messages, tools)).map_err(|e| e.to_string())?;
     let agent = http_agent();
     let mut attempt = 0;
+    let mut sent;
     let resp = loop {
+        sent = Instant::now();
         let mut req = agent.post(&url).set("Content-Type", "application/json");
         if !t.api.api_key.is_empty() {
             req = req.set("Authorization", &format!("Bearer {}", t.api.api_key));
@@ -535,16 +560,30 @@ pub fn stream_chat(
         on(ev);
     }
     let gen = first.map(|f| f.elapsed()).unwrap_or_else(|| start.elapsed());
-    let tps = acc
+    let mut tps = acc
         .usage
         .map(|u| u.completion_tokens as f32 / gen.as_secs_f32().max(0.05))
         .unwrap_or(0.0);
+    // prefill: час до першого токена; кешований префікс завищує оцінку, тому timings сервера — пріоритетніші
+    let mut pp = match (acc.usage, first) {
+        (Some(u), Some(f)) if u.prompt_tokens > 0 && f.duration_since(sent).as_millis() >= 50 => u.prompt_tokens as f32 / f.duration_since(sent).as_secs_f32().max(0.01),
+        _ => 0.0,
+    };
+    if let Some((p, g)) = acc.timings {
+        if p > 0.0 {
+            pp = p;
+        }
+        if g > 0.0 {
+            tps = g;
+        }
+    }
     Ok(ChatResult {
         calls: if cancelled { Vec::new() } else { acc.tool_calls() },
         content: acc.content.trim().to_string(),
         reasoning: acc.reasoning.trim().to_string(),
         usage: acc.usage,
         tps,
+        pp,
         gen_ms: start.elapsed().as_millis() as u64,
         cancelled,
     })

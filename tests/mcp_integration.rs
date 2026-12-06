@@ -1,6 +1,6 @@
 //! Інтеграційний тест MCP-клієнта проти реального mock-сервера (src/bin/mcp_mock.rs).
-use mk_harness::config::McpServer;
-use mk_harness::mcp::{McpConnection, McpPool};
+use damask_harness::config::McpServer;
+use damask_harness::mcp::{McpConnection, McpPool};
 use serde_json::json;
 
 fn mock() -> McpServer {

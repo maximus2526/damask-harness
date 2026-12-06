@@ -106,7 +106,7 @@ impl Default for ApiSettings {
 pub enum BackendKind {
     /// Ollama: /api/ps, /api/tags, load/unload через keep_alive.
     Ollama,
-    /// llama-swap / llama.cpp / Damask / PolyStrata: /health + /v1/models.
+    /// llama-swap / llama.cpp / Damask Engine / PolyStrata: /health + /v1/models.
     OpenAi,
     /// Лише десктоп-застосунок (кнопка запуску).
     App,
@@ -158,7 +158,7 @@ pub fn default_backends() -> Vec<Backend> {
     let damask = format!("{home}\\OneDrive\\Desktop\\LLMs\\Damask-lean\\win");
     vec![
         Backend {
-            name: "Damask".into(),
+            name: "Damask Engine".into(),
             kind: BackendKind::OpenAi,
             url: "http://127.0.0.1:8080".into(),
             start: format!("\"{damask}\\start-damask.cmd\" {{preset}}"),
@@ -379,15 +379,64 @@ impl Config {
     }
 }
 
-/// Тека даних: `%MK_HARNESS_HOME%` або `%APPDATA%\MK-Harness`.
+/// Тека даних: `%DAMASK_HOME%` (або старе `%MK_HARNESS_HOME%`), інакше `%APPDATA%\Damask Harness`.
 pub fn data_dir() -> PathBuf {
-    if let Some(h) = std::env::var_os("MK_HARNESS_HOME") {
-        return PathBuf::from(h);
+    for var in ["DAMASK_HOME", "MK_HARNESS_HOME"] {
+        if let Some(h) = std::env::var_os(var).filter(|h| !h.is_empty()) {
+            return PathBuf::from(h);
+        }
     }
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("MK-Harness")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let new = base.join("Damask Harness");
+        let old = base.join("MK-Harness");
+        // перейменування бренду: переносимо дані старої версії один раз — і лише коли стара версія не запущена
+        if !new.exists() && old.is_dir() {
+            if legacy_instance_running(&old) || fs::rename(&old, &new).is_err() {
+                return old;
+            }
+        }
+        new
+    })
+    .clone()
+}
+
+/// Ім'я м'ютекса «одна копія» для теки даних (старі збірки — префікс MK-Harness).
+pub fn instance_mutex_name(prefix: &str, dir: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dir.to_string_lossy().to_lowercase().hash(&mut h);
+    format!("Local\\{prefix}-{:x}", h.finish())
+}
+
+/// Чи працює стара збірка MK-Harness з цією текою даних.
+pub fn legacy_instance_running(old_dir: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
+            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        }
+        let name: Vec<u16> = instance_mutex_name("MK-Harness", old_dir).encode_utf16().chain([0]).collect();
+        let h = unsafe { OpenMutexW(0x0010_0000, 0, name.as_ptr()) };
+        if h.is_null() {
+            return false;
+        }
+        unsafe { CloseHandle(h) };
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = old_dir;
+        false
+    }
+}
+
+/// Блокнот і PowerShell 5 пишуть UTF-8 з BOM — serde його не приймає.
+pub fn strip_bom(t: &str) -> &str {
+    t.strip_prefix('\u{feff}').unwrap_or(t)
 }
 
 fn default_session_name() -> String {
@@ -517,7 +566,7 @@ impl Config {
         let path = data_dir().join("config.json");
         let mut cfg = match fs::read_to_string(&path) {
             Err(_) => Config::default(),
-            Ok(text) => match serde_json::from_str::<Config>(&text) {
+            Ok(text) => match serde_json::from_str::<Config>(strip_bom(&text)) {
                 Ok(c) => c,
                 Err(e) => {
                     // не перезаписуємо мовчки: копія поруч і попередження в UI
@@ -538,7 +587,7 @@ impl Config {
             if s.history.is_empty() {
                 let sp = session_path(s.id);
                 if let Ok(t) = fs::read_to_string(&sp) {
-                    match serde_json::from_str::<SessionFile>(&t) {
+                    match serde_json::from_str::<SessionFile>(strip_bom(&t)) {
                         Ok(f) => {
                             s.history = f.history;
                             s.todos = f.todos;
@@ -558,6 +607,10 @@ impl Config {
                 let _ = save_session(s);
             }
             let _ = cfg.save();
+        }
+        // ребрендинг: рушій Damask тепер зветься Damask Engine
+        for b in cfg.backends.iter_mut().filter(|b| b.name == "Damask") {
+            b.name = "Damask Engine".into();
         }
         cfg
     }

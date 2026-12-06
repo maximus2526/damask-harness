@@ -1,10 +1,15 @@
-//! Модальні вікна: налаштування, комплексна робота, доступ, палітра, підтвердження, тост.
+//! Модальні вікна: налаштування, автономна робота, доступ, палітра, підтвердження, тост.
 use super::panels::short;
 use super::theme::*;
-use super::{Conn, Job, MkApp, Tab};
+use super::{Conn, Job, DamaskApp, Tab};
 use crate::agent::Approval;
 use crate::config::{BackendKind, McpServer, Permission};
 use eframe::egui::{self, Align, Align2, Color32, Id, Layout, Margin, Order, RichText, Sense, Stroke, Vec2};
+
+/// Модалка для інших модулів GUI.
+pub fn modal_pub(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl FnOnce(&mut egui::Ui)) -> bool {
+    modal(ctx, id, title, width, body)
+}
 
 /// Модалка із затемненням фону. Повертає true, якщо клікнули поза вікном або ✕.
 fn modal(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -42,7 +47,10 @@ fn modal(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl FnOn
     close
 }
 
-pub fn show_all(app: &mut MkApp, ctx: &egui::Context) {
+pub fn show_all(app: &mut DamaskApp, ctx: &egui::Context) {
+    if app.ui.models {
+        super::model_manager::show(app, ctx);
+    }
     if app.ui.settings {
         settings(app, ctx);
     }
@@ -66,7 +74,7 @@ pub fn show_all(app: &mut MkApp, ctx: &egui::Context) {
             ui.label(format!("Сесію «{name}» і її історію буде видалено назавжди."));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("🗑 Видалити").color(RED)).rounding(10.0)).clicked() {
+                if paint_btn(ui, RichText::new("🗑 Видалити").size(12.5), RED, Some(CARD2), HOVER2, Stroke::new(1.0, LINE), 8.0, 0.0).clicked() {
                     yes = true;
                 }
                 if chip(ui, "Скасувати", false).clicked() {
@@ -80,6 +88,35 @@ pub fn show_all(app: &mut MkApp, ctx: &egui::Context) {
         }
         if close {
             app.ui.confirm_delete = None;
+        }
+    }
+    if let Some(i) = app.ui.confirm_rewind {
+        let n = app.rewind_file_count(i);
+        let mut close = false;
+        let mut yes = false;
+        close |= modal(ctx, "confirm_rewind", "Відкотити до цього повідомлення?", 420.0, |ui| {
+            if n > 0 {
+                ui.label(format!("Файли, які агент змінив після нього, повернуться до попереднього стану ({n})."));
+            } else {
+                ui.label("Агент не змінював файлів після цього повідомлення (write/edit).");
+            }
+            ui.label(faint("Розмова після повідомлення зникне, а його текст повернеться в поле вводу. Зміни, зроблені через bash, не відкочуються."));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if primary(ui, "↶ Відкотити").clicked() {
+                    yes = true;
+                }
+                if chip(ui, "Скасувати", false).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if yes {
+            app.rewind(i);
+            close = true;
+        }
+        if close {
+            app.ui.confirm_rewind = None;
         }
     }
     if let Some((i, preset)) = app.ui.confirm_start.clone() {
@@ -147,7 +184,7 @@ fn expert(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn settings(app: &mut MkApp, ctx: &egui::Context) {
+fn settings(app: &mut DamaskApp, ctx: &egui::Context) {
     let mut close = false;
     let h = (ctx.screen_rect().height() * 0.78).min(640.0);
     close |= modal(ctx, "settings", "Налаштування", 780.0, |ui| {
@@ -170,7 +207,7 @@ fn settings(app: &mut MkApp, ctx: &egui::Context) {
                     }
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    ui.label(faint(format!("MK-Harness v{}", env!("CARGO_PKG_VERSION"))));
+                    ui.label(faint(format!("Damask Harness v{}", env!("CARGO_PKG_VERSION"))));
                 });
             });
             ui.add(egui::Separator::default().vertical());
@@ -194,7 +231,7 @@ fn settings(app: &mut MkApp, ctx: &egui::Context) {
     }
 }
 
-fn page_general(app: &mut MkApp, ui: &mut egui::Ui) {
+fn page_general(app: &mut DamaskApp, ui: &mut egui::Ui) {
     section(ui, "Режим доступу", "Що агент може робити без питань.");
     for (p, title, sub) in [
         (Permission::Auto, "⚡ Авто", "діє сам: команди, запис і редагування файлів — для автономної роботи"),
@@ -231,15 +268,15 @@ fn page_general(app: &mut MkApp, ui: &mut egui::Ui) {
         app.save_cfg();
     }
     section(ui, "Гарячі клавіші", "");
-    for (k, d) in [("Enter", "надіслати"), ("Shift+Enter", "новий рядок"), ("Ctrl+Enter", "комплексна робота"), ("Esc", "зупинити / закрити"), ("Ctrl+K", "командна палітра"), ("Ctrl+T", "нова сесія"), ("Ctrl+,", "налаштування")] {
+    for (k, d) in [("Enter", "надіслати"), ("Shift+Enter", "новий рядок"), ("Ctrl+Enter", "автономний режим"), ("Esc", "закрити меню / зупинити"), ("Ctrl+K", "командна палітра"), ("Ctrl+T", "нова сесія"), ("Ctrl+,", "налаштування")] {
         row(ui, d, "", |ui| {
             ui.label(RichText::new(k).monospace().size(12.0).color(DIM));
         });
     }
 }
 
-fn page_connection(app: &mut MkApp, ui: &mut egui::Ui) {
-    section(ui, "Модель", "Харнес працює з будь-яким OpenAI-сумісним сервером: Damask, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM.");
+fn page_connection(app: &mut DamaskApp, ui: &mut egui::Ui) {
+    section(ui, "Модель", "Харнес працює з будь-яким OpenAI-сумісним сервером: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM.");
     egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE)).rounding(10.0).inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -302,7 +339,7 @@ fn page_connection(app: &mut MkApp, ui: &mut egui::Ui) {
     });
 }
 
-fn page_agent(app: &mut MkApp, ui: &mut egui::Ui) {
+fn page_agent(app: &mut DamaskApp, ui: &mut egui::Ui) {
     section(ui, "Інструменти", "Вбудовані завжди: bash, read, write, edit, ls, grep, todo.");
     if ui.checkbox(&mut app.cfg.web_tool, "🌐 Читання веб-сторінок (fetch)").on_hover_text("Додає ~60 токенів схеми; сторінки дорогі для контексту").changed() {
         app.save_cfg();
@@ -339,7 +376,7 @@ fn page_agent(app: &mut MkApp, ui: &mut egui::Ui) {
             app.ui.new_mcp = Default::default();
         }
     });
-    section(ui, "Скіли та інструкції проєкту", "AGENTS.md і .mk/skills/*/SKILL.md підхоплюються автоматично (панель «Проєкт»).");
+    section(ui, "Скіли та інструкції проєкту", "AGENTS.md і .damask/skills/*/SKILL.md підхоплюються автоматично (панель «Проєкт»).");
     expert(ui, "exp_agent", |ui| {
         row(ui, "Ліміт кроків за хід", "Скільки викликів тулів агент може зробити до відповіді", |ui| {
             ui.add(egui::DragValue::new(&mut app.cfg.max_steps).range(5..=300));
@@ -348,7 +385,7 @@ fn page_agent(app: &mut MkApp, ui: &mut egui::Ui) {
     });
 }
 
-fn page_models(app: &mut MkApp, ui: &mut egui::Ui) {
+fn page_models(app: &mut DamaskApp, ui: &mut egui::Ui) {
     section(ui, "Локальні моделі", "Старт, стоп і статус — у панелі «Система». Тут — команди запуску.");
     if chip(ui, "🖥 Відкрити панель «Система»", false).clicked() {
         app.cfg.show_right = true;
@@ -385,13 +422,13 @@ fn page_models(app: &mut MkApp, ui: &mut egui::Ui) {
         });
     }
     ui.add_space(8.0);
-    if chip(ui, "↺ Скинути до стандартних", false).on_hover_text("Damask, PolyStrata, Bonsai, Ollama, Strata з твоїми .cmd-скриптами").clicked() {
+    if chip(ui, "↺ Скинути до стандартних", false).on_hover_text("Damask Engine, PolyStrata, Bonsai, Ollama, Strata з твоїми .cmd-скриптами").clicked() {
         app.cfg.backends = crate::config::default_backends();
         app.save_cfg();
     }
 }
 
-fn page_data(app: &mut MkApp, ui: &mut egui::Ui) {
+fn page_data(app: &mut DamaskApp, ui: &mut egui::Ui) {
     let dir = crate::config::data_dir();
     section(ui, "Де зберігаються дані", "Налаштування — config.json, кожна сесія — окремий файл у sessions/.");
     ui.label(RichText::new(dir.display().to_string()).monospace().size(12.0).color(TX));
@@ -419,9 +456,20 @@ fn page_data(app: &mut MkApp, ui: &mut egui::Ui) {
 }
 
 /// Вікно «Підключення до ШІ»: знайдені сервери й моделі — клік і готово.
-fn connect(app: &mut MkApp, ctx: &egui::Context) {
+fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
     let mut close = false;
     let mut pick: Option<(usize, String)> = None;
+    // щойно відкрили (будь-яким шляхом: кнопка, палітра, порожній стан) — свіжий пошук
+    let frame = ctx.cumulative_pass_nr();
+    let just_opened = ctx.data_mut(|d| {
+        let k = egui::Id::new("connect_seen_frame");
+        let prev: Option<u64> = d.get_temp(k);
+        d.insert_temp(k, frame);
+        prev.map_or(true, |p| p + 1 < frame)
+    });
+    if just_opened {
+        app.discover(false);
+    }
     close |= modal(ctx, "connect", "Підключення до ШІ", 520.0, |ui| {
         ui.horizontal(|ui| {
             ui.label(faint(if app.scanning { "Шукаю на цьому ПК…" } else { "Знайдено на цьому ПК" }));
@@ -505,7 +553,7 @@ fn connect(app: &mut MkApp, ctx: &egui::Context) {
     }
 }
 
-fn complex(app: &mut MkApp, ctx: &egui::Context) {
+fn complex(app: &mut DamaskApp, ctx: &egui::Context) {
     let close = modal(ctx, "complex", "Автономна робота", 560.0, |ui| {
         ui.label(dim("Увімкни «⟳ Автономно» в полі вводу і опиши задачу — агент пройде етапи нижче сам."));
         ui.add_space(8.0);
@@ -536,7 +584,7 @@ fn complex(app: &mut MkApp, ctx: &egui::Context) {
         } else {
             stages.push(("📋", "План + виконання", "агент складає план і одразу виконує"));
         }
-        stages.push(("✅", "Перевірка", "збірка/тести; провал → назад до виконання"));
+        stages.push(("✅", if app.ui.plan_first { "3 · Перевірка" } else { "Перевірка" }, "збірка/тести; провал → назад до виконання"));
         if app.ui.complex_timed {
             stages.push(("🔁", "Покращення до кінця часу", "edge-кейси, спрощення, документація — без поломок"));
         }
@@ -581,7 +629,7 @@ fn stage_row(ui: &mut egui::Ui, ic: &str, name: &str, sub: &str) {
     });
 }
 
-fn ask(app: &mut MkApp, ctx: &egui::Context) {
+fn ask(app: &mut DamaskApp, ctx: &egui::Context) {
     let Some((tool, detail, _)) = app.ask.clone() else { return };
     let mut answer: Option<Approval> = None;
     // Enter схвалює лише коли фокус не в полі вводу (інакше Enter у плані/перейменуванні схвалив би bash)
@@ -604,7 +652,7 @@ fn ask(app: &mut MkApp, ctx: &egui::Context) {
             if chip(ui, "Дозволяти все в цьому запуску", false).clicked() {
                 answer = Some(Approval::Always);
             }
-            if ui.add(egui::Button::new(RichText::new("Відхилити  Esc").color(RED)).rounding(10.0)).clicked() {
+            if paint_btn(ui, RichText::new("Відхилити  Esc").size(12.5), RED, Some(CARD2), HOVER2, Stroke::new(1.0, LINE), 8.0, 0.0).clicked() {
                 answer = Some(Approval::No);
             }
         });
@@ -630,17 +678,20 @@ enum PalItem {
     Clear,
     Tab(Tab),
     TogglePanel,
+    Models,
 }
 
-fn palette(app: &mut MkApp, ctx: &egui::Context) {
-    let mut items: Vec<(String, String, PalItem)> = app.cfg.sessions.iter().enumerate().map(|(i, s)| (format!("💬 {}", s.name), "сесія".into(), PalItem::Session(i))).collect();
+fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
+    // спершу дії, потім сесії (без запиту — лише 8 останніх, щоб дії не губились)
+    let mut items: Vec<(String, String, PalItem)> = Vec::new();
     items.extend([
         ("+ Нова сесія".to_string(), "Ctrl+T".to_string(), PalItem::NewSession),
         ("⟳ Автономний режим: увімк./вимк.".into(), "Ctrl+Enter".into(), PalItem::Complex),
+        ("⬇ Моделі: Damask Engine і Qwen4".into(), "завантажити".into(), PalItem::Models),
         ("🖥 Система: моніторинг і моделі".into(), "панель".into(), PalItem::Tab(Tab::System)),
         ("📋 План".into(), "панель".into(), PalItem::Tab(Tab::Plan)),
         ("📡 Події".into(), "панель".into(), PalItem::Tab(Tab::Events)),
-        ("📁 Проєкт: AGENTS.md і скайли".into(), "панель".into(), PalItem::Tab(Tab::Project)),
+        ("📁 Проєкт: AGENTS.md і скіли".into(), "панель".into(), PalItem::Tab(Tab::Project)),
         ("📂 Вибрати папку проєкту".into(), "/cwd".into(), PalItem::Folder),
         ("🗜 Стиснути контекст".into(), "/compact".into(), PalItem::Compact),
         ("⬇ Експорт у Markdown".into(), "/export".into(), PalItem::Export),
@@ -648,6 +699,12 @@ fn palette(app: &mut MkApp, ctx: &egui::Context) {
         ("◧ Показати/сховати праву панель".into(), "".into(), PalItem::TogglePanel),
         ("⚙ Налаштування".into(), "Ctrl+,".into(), PalItem::Settings),
     ]);
+    let mut order: Vec<usize> = (0..app.cfg.sessions.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(app.cfg.sessions[i].updated));
+    if app.ui.palette_q.trim().is_empty() {
+        order.truncate(8);
+    }
+    items.extend(order.into_iter().map(|i| (format!("💬 {}", app.cfg.sessions[i].name), "сесія".to_string(), PalItem::Session(i))));
     let q = app.ui.palette_q.to_lowercase();
     let filtered: Vec<usize> = items.iter().enumerate().filter(|(_, (t, h, _))| q.is_empty() || t.to_lowercase().contains(&q) || h.to_lowercase().contains(&q)).map(|(i, _)| i).collect();
     let (down, up, enter) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)));
@@ -666,20 +723,34 @@ fn palette(app: &mut MkApp, ctx: &egui::Context) {
             app.ui.palette_sel = 0;
         }
         ui.add_space(6.0);
+        if filtered.is_empty() {
+            ui.add_space(6.0);
+            ui.label(faint("Нічого не знайдено"));
+        }
         egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
             for (k, &idx) in filtered.iter().enumerate() {
                 let (t, h, _) = &items[idx];
                 let on = k == app.ui.palette_sel;
-                let resp = egui::Frame::none().fill(if on { CARD2 } else { Color32::TRANSPARENT }).rounding(9.0).inner_margin(Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(t).size(13.0).color(if on { TX } else { DIM }));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(faint(h));
-                        });
-                    });
-                });
-                if resp.response.interact(Sense::click()).clicked() {
+                // компактний рядок 32px: текст ліворуч, підказка праворуч
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+                if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                    app.ui.palette_sel = k;
+                }
+                let p = ui.painter();
+                if on {
+                    p.rect_filled(rect, 8.0, CARD2);
+                }
+                let tg = p.layout_no_wrap(short(t, 60), egui::FontId::proportional(13.0), if on { TX } else { DIM });
+                p.galley(egui::pos2(rect.left() + 12.0, rect.center().y - tg.size().y / 2.0), tg, TX);
+                let hg = p.layout_no_wrap(h.clone(), egui::FontId::proportional(11.5), FAINT);
+                p.galley(egui::pos2(rect.right() - 12.0 - hg.size().x, rect.center().y - hg.size().y / 2.0), hg, FAINT);
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if on && (down || up) {
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
                     chosen = Some(idx);
                 }
             }
@@ -692,6 +763,7 @@ fn palette(app: &mut MkApp, ctx: &egui::Context) {
             PalItem::NewSession => app.new_session(),
             PalItem::Complex => app.ui.autonomous = !app.ui.autonomous,
             PalItem::Settings => app.ui.settings = true,
+            PalItem::Models => super::model_manager::open(app),
             PalItem::Folder => app.pick_folder(),
             PalItem::Compact => app.start(Job::Compact, ctx),
             PalItem::Export => app.export(),
@@ -707,7 +779,7 @@ fn palette(app: &mut MkApp, ctx: &egui::Context) {
     }
 }
 
-fn toast(app: &mut MkApp, ctx: &egui::Context) {
+fn toast(app: &mut DamaskApp, ctx: &egui::Context) {
     let Some((msg, t)) = &app.toast else { return };
     let alpha = (1.0 - (t.elapsed().as_secs_f32() - 3.4).max(0.0) / 0.6).clamp(0.0, 1.0);
     egui::Area::new(Id::new("toast")).order(Order::Tooltip).anchor(Align2::RIGHT_TOP, [-16.0, 60.0]).interactable(false).show(ctx, |ui| {
