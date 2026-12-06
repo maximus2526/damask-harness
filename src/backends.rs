@@ -55,6 +55,9 @@ pub fn probe(b: &Backend) -> BackendStatus {
                     st.detail = l!("loading model…", "завантажує модель…").into();
                     true
                 }
+                // сервер відповів, але без /health (404, 401…: LM Studio, vLLM з ключем тощо) —
+                // живий, якщо віддає список моделей
+                Err(ureq::Error::Status(_, _)) => get_json(&format!("{base}/v1/models"), 1500).is_some(),
                 Err(_) => false,
             };
             if !ok {
@@ -213,8 +216,23 @@ pub fn start(b: &Backend, preset: Option<&str>, force: bool) -> Result<(), Strin
     }
     let cmd = start_command(b, preset, force);
     let title = b.name.replace('"', "");
-    let line = if b.console { format!("/c start \"{title}\" cmd /k \"{cmd}\"") } else { format!("/c start \"\" {cmd}") };
+    let line = if b.console { console_line(&title, &cmd) } else { format!("/c start \"\" {cmd}") };
     spawn_cmd(&line, true).map_err(|e| lf!("failed to start {}: {e}", "не вдалося запустити {}: {e}", b.name))
+}
+
+/// Аргументи для `cmd.exe`: `/c start "title" cmd /k "<cmd>"`. Зовнішній cmd бачив лапки команди навиворіт
+/// (`""C:\a & b\x.cmd" p"` — шлях поза лапками), тож `&`, `^`, `|` у шляху ламали запуск.
+/// Тому для зовнішнього cmd екрануємо `^` усі лапки і спецсимволи: він знімає `^`,
+/// а внутрішньому `cmd /k` дістається рівно `"<cmd>"`, як і раніше.
+fn console_line(title: &str, cmd: &str) -> String {
+    let mut esc = String::with_capacity(cmd.len() + 8);
+    for ch in cmd.chars() {
+        if matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')') {
+            esc.push('^');
+        }
+        esc.push(ch);
+    }
+    format!("/c start \"{title}\" cmd /k ^\"{esc}^\"")
 }
 
 /// Зупинити: stop-скрипт (тихо) або, для Ollama, вивантажити всі моделі.
@@ -279,6 +297,46 @@ mod tests {
         assert!(c.ends_with("start-damask.cmd\" iq4-64k --force"), "{c}");
         let bonsai = default_backends().into_iter().find(|b| b.name.starts_with("Bonsai")).unwrap();
         assert!(!start_command(&bonsai, None, false).contains("{preset}"));
+    }
+
+    #[test]
+    fn console_line_escapes_specials_for_outer_cmd() {
+        let l = console_line("Damask", r#""C:\a & b\run.cmd" iq4 --force"#);
+        assert_eq!(l, r#"/c start "Damask" cmd /k ^"^"C:\a ^& b\run.cmd^" iq4 --force^""#);
+    }
+
+    /// Зовнішній cmd має передати `start` рівно `"<cmd>"` — перевіряємо справжнім cmd через `echo` (без вікон).
+    #[cfg(windows)]
+    #[test]
+    fn console_line_survives_real_cmd_parsing() {
+        use std::os::windows::process::CommandExt;
+        let cmd = r#""C:\a & b (x)\run.cmd" p1 && echo ok | more > nul"#;
+        let line = console_line("T", cmd);
+        let rest = line.strip_prefix(r#"/c start "T" cmd /k "#).unwrap();
+        let out = Command::new("cmd.exe").raw_arg(format!("/d /c echo {rest}")).creation_flags(crate::tools::CREATE_NO_WINDOW).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), format!("\"{cmd}\""));
+    }
+
+    /// Сервер без /health (404), але з /v1/models — онлайн.
+    #[test]
+    fn server_without_health_is_online_via_models() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(4) {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("GET /v1/models ") { ("200 OK", r#"{"data":[{"id":"lm-model"}]}"#) } else { ("404 Not Found", r#"{"error":"Unexpected endpoint"}"#) };
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let b = Backend { name: "lm".into(), kind: BackendKind::OpenAi, url: format!("http://127.0.0.1:{port}"), start: String::new(), stop: String::new(), console: false, presets: vec![] };
+        let st = probe(&b);
+        assert!(st.online, "{st:?}");
+        assert_eq!(st.models, vec!["lm-model"]);
     }
 
     #[test]

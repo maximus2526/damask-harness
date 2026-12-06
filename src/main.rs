@@ -23,7 +23,7 @@ fn single_instance() -> bool {
     // стара збірка (MK-Harness) з тією ж текою даних — теж «вже запущено»
     let legacy = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("MK-Harness"));
     let old_running = legacy.as_deref().map(damask_harness::config::legacy_instance_running).unwrap_or(false) || damask_harness::config::legacy_instance_running(&dir);
-    let name: Vec<u16> = damask_harness::config::instance_mutex_name("Damask-Harness", &dir).encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = damask_harness::config::instance_mutex_name(damask_harness::config::INSTANCE_PREFIX, &dir).encode_utf16().chain([0]).collect();
     // хендл навмисно не закриваємо: м'ютекс живе, доки живе процес
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     const ERROR_ALREADY_EXISTS: u32 = 183;

@@ -389,19 +389,24 @@ pub fn data_dir() -> PathBuf {
         }
     }
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        let new = base.join("Damask Harness");
-        let old = base.join("MK-Harness");
-        // перейменування бренду: переносимо дані старої версії один раз — і лише коли стара версія не запущена
-        if !new.exists() && old.is_dir() {
-            if legacy_instance_running(&old) || fs::rename(&old, &new).is_err() {
-                return old;
-            }
+    DIR.get_or_init(|| migrate_legacy_dir(&std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))))
+        .clone()
+}
+
+/// Префікс м'ютекса «одна копія» поточних збірок.
+pub const INSTANCE_PREFIX: &str = "Damask-Harness";
+
+/// Перейменування бренду: переносимо `MK-Harness` → `Damask Harness` один раз — і лише коли
+/// старою текою ніхто не користується: ні стара збірка, ні Damask, якому раніше не вдалося перейменувати.
+fn migrate_legacy_dir(base: &std::path::Path) -> PathBuf {
+    let new = base.join("Damask Harness");
+    let old = base.join("MK-Harness");
+    if !new.exists() && old.is_dir() {
+        if legacy_instance_running(&old) || instance_running(INSTANCE_PREFIX, &old) || fs::rename(&old, &new).is_err() {
+            return old;
         }
-        new
-    })
-    .clone()
+    }
+    new
 }
 
 /// Ім'я м'ютекса «одна копія» для теки даних (старі збірки — префікс MK-Harness).
@@ -414,6 +419,11 @@ pub fn instance_mutex_name(prefix: &str, dir: &std::path::Path) -> String {
 
 /// Чи працює стара збірка MK-Harness з цією текою даних.
 pub fn legacy_instance_running(old_dir: &std::path::Path) -> bool {
+    instance_running("MK-Harness", old_dir)
+}
+
+/// Чи тримає хтось м'ютекс «одна копія» з цим префіксом для теки даних.
+pub fn instance_running(prefix: &str, dir: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
@@ -421,7 +431,7 @@ pub fn legacy_instance_running(old_dir: &std::path::Path) -> bool {
             fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
             fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         }
-        let name: Vec<u16> = instance_mutex_name("MK-Harness", old_dir).encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = instance_mutex_name(prefix, dir).encode_utf16().chain([0]).collect();
         let h = unsafe { OpenMutexW(0x0010_0000, 0, name.as_ptr()) };
         if h.is_null() {
             return false;
@@ -431,7 +441,7 @@ pub fn legacy_instance_running(old_dir: &std::path::Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = old_dir;
+        let _ = (prefix, dir);
         false
     }
 }
@@ -452,7 +462,25 @@ fn backup_corrupt(path: &std::path::Path) -> Option<PathBuf> {
     fs::copy(path, &bak).ok().map(|_| bak)
 }
 
-static LOAD_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Прочитати текстовий файл: `Ok(None)` — файлу нема. Решта помилок (не UTF-8, файл зайнятий антивірусом
+/// чи синхронізацією) — `Err`: їх не можна плутати з «файлу нема», бо перше збереження затре дані.
+/// Тимчасову зайнятість пробуємо переждати.
+fn read_text(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    let mut tries = 0;
+    loop {
+        match fs::read_to_string(path) {
+            Ok(t) => return Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData || tries >= 2 => return Err(e),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+}
+
+static LOAD_WARNINGS:std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Попередження, що виникли під час завантаження (показуються в UI один раз).
 pub fn take_load_warnings() -> Vec<String> {
@@ -565,34 +593,15 @@ impl<'de> Deserialize<'de> for Config {
 
 impl Config {
     pub fn load() -> Config {
-        let path = data_dir().join("config.json");
-        let mut cfg = match fs::read_to_string(&path) {
-            Err(_) => Config::default(),
-            Ok(text) => match serde_json::from_str::<Config>(strip_bom(&text)) {
-                Ok(c) => c,
-                Err(e) => {
-                    // не перезаписуємо мовчки: копія поруч і попередження в UI
-                    let bak = backup_corrupt(&path);
-                    warn(lf!(
-                        "config.json is corrupted ({e}). Backup saved: {}. Default settings loaded.",
-                        "config.json пошкоджено ({e}). Копію збережено: {}. Завантажено стандартні налаштування.",
-                        bak.map(|b| b.display().to_string()).unwrap_or_else(|| l!("failed", "не вдалося").into())
-                    ));
-                    let mut c = Config::default();
-                    // повернути сесії з файлів, щоб історія не зникла зі списку
-                    c.recover_sessions_from_files();
-                    c
-                }
-            },
-        };
+        let mut cfg = Self::load_file(&data_dir().join("config.json"));
         // мова — до попереджень нижче, щоб вони були мовою інтерфейсу
         crate::i18n::set(crate::i18n::Lang::from_code(&cfg.ui.lang));
         let mut migrated = false;
         for s in &mut cfg.sessions {
             if s.history.is_empty() {
                 let sp = session_path(s.id);
-                if let Ok(t) = fs::read_to_string(&sp) {
-                    match serde_json::from_str::<SessionFile>(strip_bom(&t)) {
+                match read_text(&sp) {
+                    Ok(Some(t)) => match serde_json::from_str::<SessionFile>(strip_bom(&t)) {
                         Ok(f) => {
                             s.history = f.history;
                             s.todos = f.todos;
@@ -601,6 +610,12 @@ impl Config {
                             let bak = backup_corrupt(&sp);
                             warn(lf!("Could not read session “{}” ({e}); backup: {}", "Сесію «{}» не вдалося прочитати ({e}); копія: {}", s.name, bak.map(|b| b.display().to_string()).unwrap_or_default()));
                         }
+                    },
+                    Ok(None) => {}
+                    // не UTF-8 чи файл зайнятий: копія, інакше наступне збереження затре історію
+                    Err(e) => {
+                        let bak = backup_corrupt(&sp);
+                        warn(lf!("Could not read session “{}” ({e}); backup: {}", "Сесію «{}» не вдалося прочитати ({e}); копія: {}", s.name, bak.map(|b| b.display().to_string()).unwrap_or_default()));
                     }
                 }
             } else {
@@ -620,11 +635,55 @@ impl Config {
         cfg
     }
 
+    /// Прочитати config.json. Файлу нема — стандартні налаштування; пошкоджений чи нечитабельний
+    /// (не UTF-8 після ручного редагування, зайнятий іншим процесом) — копія, попередження і сесії з файлів,
+    /// щоб перше збереження не затерло список сесій і не почало id з початку.
+    fn load_file(path: &std::path::Path) -> Config {
+        let sessions_dir = path.with_file_name("sessions");
+        match read_text(path) {
+            Ok(None) => Config::default(),
+            Err(e) => {
+                let bak = backup_corrupt(path);
+                warn(lf!(
+                    "config.json could not be read ({e}). Backup saved: {}. Default settings loaded.",
+                    "config.json не вдалося прочитати ({e}). Копію збережено: {}. Завантажено стандартні налаштування.",
+                    bak.map(|b| b.display().to_string()).unwrap_or_else(|| l!("failed", "не вдалося").into())
+                ));
+                let mut c = Config::default();
+                c.recover_sessions_from_files(&sessions_dir);
+                c
+            }
+            Ok(Some(text)) => match serde_json::from_str::<Config>(strip_bom(&text)) {
+                Ok(c) => c,
+                Err(e) => {
+                    // не перезаписуємо мовчки: копія поруч і попередження в UI
+                    let bak = backup_corrupt(path);
+                    warn(lf!(
+                        "config.json is corrupted ({e}). Backup saved: {}. Default settings loaded.",
+                        "config.json пошкоджено ({e}). Копію збережено: {}. Завантажено стандартні налаштування.",
+                        bak.map(|b| b.display().to_string()).unwrap_or_else(|| l!("failed", "не вдалося").into())
+                    ));
+                    let mut c = Config::default();
+                    // повернути сесії з файлів, щоб історія не зникла зі списку
+                    c.recover_sessions_from_files(&sessions_dir);
+                    c
+                }
+            },
+        }
+    }
+
     /// Відновити список сесій з файлів sessions/*.json (якщо config.json втрачено).
-    fn recover_sessions_from_files(&mut self) {
-        let Ok(rd) = fs::read_dir(data_dir().join("sessions")) else { return };
-        let mut ids: Vec<u32> = rd.flatten().filter_map(|e| e.path().file_stem()?.to_str()?.parse().ok()).collect();
+    fn recover_sessions_from_files(&mut self, dir: &std::path::Path) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        // лише *.json: недописаний `<id>.tmp` від write_atomic дав би дубль id
+        let mut ids: Vec<u32> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
+            .filter_map(|p| p.file_stem()?.to_str()?.parse().ok())
+            .collect();
         ids.sort_unstable();
+        ids.dedup();
         if ids.is_empty() {
             return;
         }
@@ -732,6 +791,69 @@ mod tests {
         assert!(c.remove_session(0).is_some());
         assert!(c.remove_session(0).is_none());
         assert_eq!(c.sessions.len(), 1);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("damask-cfg-{tag}-{}-{}", std::process::id(), unix_now()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn unreadable_config_is_backed_up_and_sessions_recovered() {
+        let d = temp_dir("utf8");
+        let cfg = d.join("config.json");
+        // ANSI-правка: «Сесія» в cp1251 — не UTF-8
+        fs::write(&cfg, b"{\"sessions\":[{\"id\":7,\"name\":\"\xd1\xe5\xf1\xb3\xff\"}]}").unwrap();
+        fs::create_dir_all(d.join("sessions")).unwrap();
+        for f in ["3.json", "7.json", "7.tmp", "notes.txt"] {
+            fs::write(d.join("sessions").join(f), "{}").unwrap();
+        }
+        let c = Config::load_file(&cfg);
+        let ids: Vec<u32> = c.sessions.iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![3, 7], "сесії відновлено з файлів, без дубля від 7.tmp");
+        assert_eq!(c.last_id, 7, "нові id не перезапишуть старі сесії");
+        let baks = fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("config.json.bak-")).count();
+        assert_eq!(baks, 1, "копія нечитабельного config.json");
+        // файлу нема — просто стандартні налаштування, без копій
+        let fresh = Config::load_file(&d.join("missing").join("config.json"));
+        assert_eq!(fresh.sessions.len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_text_distinguishes_missing_from_unreadable() {
+        let d = temp_dir("read");
+        assert!(read_text(&d.join("none.json")).unwrap().is_none());
+        fs::write(d.join("bad.json"), b"\xff\xfe\x00").unwrap();
+        assert!(read_text(&d.join("bad.json")).is_err());
+        fs::write(d.join("ok.json"), "{}").unwrap();
+        assert_eq!(read_text(&d.join("ok.json")).unwrap().as_deref(), Some("{}"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Damask, що працює на старій теці (перейменування колись не вдалося), не дає її перенести.
+    #[cfg(windows)]
+    #[test]
+    fn legacy_dir_is_not_moved_while_damask_uses_it() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(attr: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        }
+        let base = temp_dir("legacy");
+        let old = base.join("MK-Harness");
+        fs::create_dir_all(&old).unwrap();
+        let name: Vec<u16> = instance_mutex_name(INSTANCE_PREFIX, &old).encode_utf16().chain([0]).collect();
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert!(!h.is_null());
+        assert_eq!(migrate_legacy_dir(&base), old);
+        assert!(old.is_dir(), "тека не перейменована, поки копія працює");
+        unsafe { CloseHandle(h) };
+        assert_eq!(migrate_legacy_dir(&base), base.join("Damask Harness"));
+        assert!(!old.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

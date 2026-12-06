@@ -424,9 +424,10 @@ fn page_models(app: &mut DamaskApp, ui: &mut egui::Ui) {
         app.ui.settings = false;
     }
     ui.add_space(6.0);
-    for b in app.cfg.backends.iter_mut() {
-        egui::CollapsingHeader::new(RichText::new(&b.name).size(13.0)).id_salt(("be", b.name.clone())).show(ui, |ui| {
-            egui::Grid::new(("beg", b.name.clone())).num_columns(2).spacing(Vec2::new(10.0, 6.0)).show(ui, |ui| {
+    // id — за індексом, не за назвою: назву редагують тут же, і зі зміною id секція згорталась, а поле втрачало фокус
+    for (bi, b) in app.cfg.backends.iter_mut().enumerate() {
+        egui::CollapsingHeader::new(RichText::new(&b.name).size(13.0)).id_salt(("be", bi)).show(ui, |ui| {
+            egui::Grid::new(("beg", bi)).num_columns(2).spacing(Vec2::new(10.0, 6.0)).show(ui, |ui| {
                 ui.label(dim(l!("Name", "Назва")));
                 ui.text_edit_singleline(&mut b.name);
                 ui.end_row();
