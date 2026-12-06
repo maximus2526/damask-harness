@@ -311,6 +311,15 @@
   .idea .snm{font-weight:600}
   .idea .ssub{font-size:10.5px;color:var(--faint);margin-top:1px}
   .idea .sact{margin-left:auto;font-size:10.5px;color:var(--green);border:1px solid #2c4432;border-radius:99px;padding:3px 9px;white-space:nowrap;cursor:pointer}
+  /* ── Верифікація в інтернеті ── */
+  .tb.on{border-color:#2a3a52;color:var(--blue);background:#141a24}
+  .verif{margin:8px 0 2px;border:1px solid #2a3a52;border-left:3px solid var(--blue);border-radius:10px;background:#141a24;padding:9px 12px;font-size:11.5px;color:var(--dim);line-height:1.55}
+  .verif .vh{display:flex;gap:8px;align-items:center;font-size:11px;color:var(--blue);font-weight:700;margin-bottom:4px}
+  .verif code{font:10.5px Consolas,monospace;color:var(--blue)}
+  .verif .ok{color:var(--green)} .verif .no{color:var(--red)}
+  .vbadge{display:inline-flex;gap:5px;align-items:center;font-size:10px;border-radius:99px;padding:2px 9px;border:1px solid;margin-left:8px;vertical-align:middle}
+  .vbadge.ok{color:var(--green);border-color:#2c4432;background:#141d16}
+  .vbadge.no{color:var(--yellow);border-color:#4a4026;background:#1d1a12}
 </style>
 </head>
 <body>
@@ -349,6 +358,7 @@
       <div class="seg"><span onclick="segPick(this)">Manual</span><span class="on" onclick="segPick(this)">Auto</span></div>
       <label class="chk"><input type="checkbox"> Manual: запитувати доступи<small>Ручне підтвердження кожної дії над файлами/мережею</small></label>
       <label class="chk"><input type="checkbox"> Manual: запитувати створення скайлів<small>Пропозиції модульних скайлів для повторюваних дій</small></label>
+      <label class="chk"><input type="checkbox" checked> Тільки перевірена інформація<small>Агент звіряє кожен факт з інтернетом (curl); джерело+дата у вердикті; неперевірене = ⚠-мітка</small></label>
     </div>
   </div>
 </div><!-- ═══ Основна частина ═══ -->
@@ -422,6 +432,17 @@
         …отже, метод <code class="i">build_session</code> уже існує — беру його замість вигаданого.
       </div>
     </div>
+    <div class="row bot" data-msg="7">
+      <div class="av a">🤖</div>
+      <div class="msg">
+        <div class="mh"><span class="mn">Агент</span><span class="mt">00:41</span><span class="vbadge ok">✔ перевірено</span></div>
+        <div class="bub">
+          Звіряю факт з інтернетом, щоб не брати «з голови»: чи є <code>ScrollArea::auto_scroll</code> в eframe 0.29?
+          <div class="verif"><div class="vh">🌐 Верифікація в інтернеті</div>запит: <code>curl -m 8 https://docs.rs/eframe/0.29/eframe/struct.ScrollArea.html</code><br>знайдено: eframe 0.29.1 · метод <code>auto_scroll</code> присутній · цитата зі сторінки<br>джерело: docs.rs · отримано 00:41 · <span class="ok">✔ підтверджено</span></div>
+          Факт підтверджений джерелом — використовую його в реалізації.
+        </div>
+      </div>
+    </div>
     <div class="typing" data-msg="5">
       <div class="av a">🤖</div>
       <div class="card">✍ Аналізую вивід тестів… <span class="cur"></span>
@@ -455,6 +476,7 @@
         <button class="tb" title="Прикріпити зображення">📎</button>
         <button class="tb blue" onclick="cmxOpen()" title="Повний цикл: План → Виконання → Перевірка → Якість → Реліз">⚙ Комплексна робота</button>
         <button class="tb" onclick="aiOpen()" title="ШІ аналізує конкурентів і критичні прогалини → ідеї">🤖 Покращення</button>
+        <button class="tb on" id="verBtn" onclick="verToggle(this)" title="Агент звіряє факти з інтернетом перед використанням">🌐 Перевірена</button>
         <button class="tb" onclick="qloopToggle()" title="Повторити промпт кілька разів для якості коду">🔁 Якість <span style="color:var(--green);font-size:10px">62→84</span></button>
         <button class="tb" title="Рівень мислення">🧠 medium ▾</button>
         <button class="send">➤ Надіслати</button>
@@ -471,7 +493,7 @@
     <span>сесія: <b>Minecraft-тест</b></span>
     <span>модель: <b>qwen3.6-27b</b></span>
     <span>історія: <b>12</b></span>
-    <div class="r"><span>черга: <b>1</b></span><span>токени: <b>~4.2k</b></span><span>MCP: <b>1 ✓</b></span><span>🎯 поріг: <b style="color:var(--green)">35%</b></span><span>крок: <b>7/40</b></span></div>
+    <div class="r"><span>черга: <b>1</b></span><span>токени: <b>~4.2k</b></span><span>MCP: <b>1 ✓</b></span><span>🎯 поріг: <b style="color:var(--green)">35%</b></span><span>🌐 верифікація: <b id="verSt" style="color:var(--green)">УВІМК</b></span><span>крок: <b>7/40</b></span></div>
   </div>
 </div><!-- /main -->
 
@@ -691,8 +713,9 @@
   function aiClose(){document.getElementById('aiBack').classList.remove('open')}
   function ideaToggle(el){el.classList.toggle('on');const n=document.querySelectorAll('#aiList .idea.on').length;document.getElementById('aiCount').textContent='обрано '+n;document.querySelector('#aiBack .send').textContent='▶ Виконати обране ('+n+')'}
   function aiRun(){aiClose();const t=document.getElementById('toast');t.textContent='🤖 '+document.querySelectorAll('#aiList .idea.on').length+' ідеї додано в план · виконання розпочнеться';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3200)}
+  function verToggle(el){el.classList.toggle('on');const on=el.classList.contains('on');const st=document.getElementById('verSt');st.textContent=on?'УВІМК':'ВИМК';st.style.color=on?'var(--green)':'var(--faint)';const t=document.getElementById('toast');t.textContent=on?'🌐 Тільки перевірена інформація: УВІМК — агент звірятиме факти з інтернетом':'🌐 Верифікацію вимкнено';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600)}
   // Жива стрічка подій (демо): нові події кожні 5с
-  const _evts=[['q','якість: 84 → 91 · цикл 3/3'],['tool','тул bash · cargo test · 2.1с ✓'],['plan','скайл run-tests активовано (auto)'],['plan','план: крок 4 завершено ✓'],['q','logprobs: entropia 12% · ок'],['q','якість: 91 → 96 · фінально'],['tool','тул read · agent.rs · 0.3с ✓']];
+  const _evts=[['q','якість: 84 → 91 · цикл 3/3'],['tool','тул bash · cargo test · 2.1с ✓'],['plan','скайл run-tests активовано (auto)'],['plan','план: крок 4 завершено ✓'],['q','logprobs: entropia 12% · ок'],['q','🌐 верифіковано: eframe 0.29.1 · docs.rs'],['q','якість: 91 → 96 · фінально'],['tool','тул read · agent.rs · 0.3с ✓']];
   let _ei=0;
   setInterval(()=>{const t=new Date();const hh=String(t.getHours()).padStart(2,'0'),mm=String(t.getMinutes()).padStart(2,'0');const ev=_evts[_ei%_evts.length];_ei++;const d=document.createElement('div');d.className='evt '+ev[0];d.innerHTML='<span class="ed"></span><span class="et">'+hh+':'+mm+'</span>'+ev[1];const p=document.getElementById('evtPane');p.insertBefore(d,p.firstChild);if(p.children.length>30)p.removeChild(p.lastChild)},5000);
 </script>
