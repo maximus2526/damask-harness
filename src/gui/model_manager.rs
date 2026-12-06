@@ -326,7 +326,8 @@ fn model_row(app: &mut DamaskApp, ui: &mut egui::Ui, e: &ModelEntry, dl_root: &s
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(err).size(12.0).color(if err == "скасовано" || err == "cancelled" || err == "canceled" { DIM } else { RED }));
                     if chip(ui, l!("⬇ Resume", "⬇ Докачати"), false).clicked() {
-                        app.mm.jobs.insert(e.id.clone(), models::start_download(e, dl_root));
+                        // у ту ж теку, куди качала задача (недокачане могло лежати не в теці за замовчуванням)
+                        app.mm.jobs.insert(e.id.clone(), models::start_download(e, &j.root));
                     }
                     if ghost(ui, RichText::new(l!("Close", "Закрити")).color(DIM), "").clicked() {
                         app.mm.jobs.remove(&e.id);
