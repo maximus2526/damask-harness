@@ -431,7 +431,7 @@ fn tool_btn(ui: &mut egui::Ui, text: impl Into<RichText>, tip: &str) -> egui::Re
 pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     egui::TopBottomPanel::bottom("composer")
         .show_separator_line(false)
-        .frame(egui::Frame::none().fill(BG).inner_margin(if ctx.screen_rect().width() < 700.0 { Margin { left: 10.0, right: 10.0, top: 6.0, bottom: 10.0 } } else { Margin { left: 22.0, right: 22.0, top: 6.0, bottom: 14.0 } }))
+        .frame(egui::Frame::none().fill(BG).inner_margin(if ctx.screen_rect().width() < 700.0 { Margin { left: 20.0, right: 20.0, top: 6.0, bottom: 10.0 } } else { Margin { left: 22.0, right: 22.0, top: 6.0, bottom: 14.0 } }))
         .show(ctx, |ui| {
             let w = ui.available_width().min(780.0);
             let tight = w < 520.0;

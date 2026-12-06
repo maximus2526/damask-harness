@@ -38,7 +38,9 @@ fn suggest() -> [(&'static str, &'static str); 4] {
 pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let visible: usize = app.active().history.iter().filter(|m| m.role != "system").count();
     if visible == 0 && !app.running_here() {
-        empty_state(app, ui, actions);
+        // вузьке вікно: по боках робочої області лишається відступ 20 px
+        let r = ui.available_rect_before_wrap().shrink2(Vec2::new(20.0, 0.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| empty_state(app, ui, actions));
         return;
     }
     egui::ScrollArea::vertical().id_salt(("chat", app.active().id)).stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
