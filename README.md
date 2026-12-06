@@ -6,7 +6,9 @@
 
 It works best with **[Damask Engine](https://github.com/maximus2526/Damask)**, an engine that runs Qwen4‑35B on an ordinary 12 GB graphics card at 134–159 tokens per second. Ollama, LM Studio, llama.cpp, vLLM, PolyStrata and any other OpenAI-compatible server work too.
 
-![Home screen](docs/screenshot-home.png)
+[![30-second demo: install, complex-task settings, a real run](docs/damask-harness-30s.gif)](docs/damask-harness-30s.mp4)
+
+*30-second demo on an RTX 5070 12 GB: installing models, setting up a complex task, and a real run (shown at 2× speed). [Watch as MP4](docs/damask-harness-30s.mp4).*
 
 ---
 
