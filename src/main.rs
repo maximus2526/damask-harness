@@ -3,36 +3,8 @@ use eframe::egui;
 
 /// Іконка вікна: маскот Damask (ковадло з очима) на темному заокругленому квадраті.
 fn icon() -> egui::IconData {
-    use damask_harness::gui::theme::mascot_color_at;
     let n = 64usize;
-    let bg = [0x16u8, 0x19, 0x20];
-    let mut rgba = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let r = 14.0;
-            let cx = fx.clamp(r, n as f32 - r);
-            let cy = fy.clamp(r, n as f32 - r);
-            if (fx - cx).powi(2) + (fy - cy).powi(2) > r * r {
-                continue;
-            }
-            // згладжування 3×3; маскот трохи збільшено й відцентровано
-            let mut acc = [0u32; 3];
-            for sy in 0..3 {
-                for sx in 0..3 {
-                    let px = (x as f32 + (sx as f32 + 0.5) / 3.0 - 32.0) / 1.12 + 32.0;
-                    let py = (y as f32 + (sy as f32 + 0.5) / 3.0 - 32.0) / 1.12 + 35.5;
-                    let c = mascot_color_at(px, py).map(|c| [c.r(), c.g(), c.b()]).unwrap_or(bg);
-                    for k in 0..3 {
-                        acc[k] += c[k] as u32;
-                    }
-                }
-            }
-            let i = (y * n + x) * 4;
-            rgba[i..i + 4].copy_from_slice(&[(acc[0] / 9) as u8, (acc[1] / 9) as u8, (acc[2] / 9) as u8, 255]);
-        }
-    }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
+    egui::IconData { rgba: damask_harness::gui::theme::app_icon_rgba(n), width: n as u32, height: n as u32 }
 }
 
 /// Одна копія на папку даних: дві копії перезаписували б config.json і сесії одна одної.

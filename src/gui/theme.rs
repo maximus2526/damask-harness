@@ -449,6 +449,49 @@ fn in_body(x: f32, y: f32) -> bool {
     top || waist || base
 }
 
+/// Піксели іконки програми (RGBA, n×n): маскот на темному заокругленому квадраті.
+/// Малюється в просторі 64×64 з надвибіркою, тож чітка в будь-якому розмірі (вікно, exe, панель задач).
+pub fn app_icon_rgba(n: usize) -> Vec<u8> {
+    let bg = [0x16u8, 0x19, 0x20];
+    let ss = if n <= 32 { 6 } else { 4 };
+    let k = 64.0 / n as f32;
+    let r = 14.0;
+    let mut rgba = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let mut acc = [0u32; 3];
+            let mut inside = 0u32;
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    // точка в просторі 64×64
+                    let fx = (x as f32 + (sx as f32 + 0.5) / ss as f32) * k;
+                    let fy = (y as f32 + (sy as f32 + 0.5) / ss as f32) * k;
+                    let cx = fx.clamp(r, 64.0 - r);
+                    let cy = fy.clamp(r, 64.0 - r);
+                    if (fx - cx).powi(2) + (fy - cy).powi(2) > r * r {
+                        continue;
+                    }
+                    inside += 1;
+                    // маскот трохи збільшено й відцентровано
+                    let px = (fx - 32.0) / 1.12 + 32.0;
+                    let py = (fy - 32.0) / 1.12 + 35.5;
+                    let c = mascot_color_at(px, py).map(|c| [c.r(), c.g(), c.b()]).unwrap_or(bg);
+                    for j in 0..3 {
+                        acc[j] += c[j] as u32;
+                    }
+                }
+            }
+            if inside == 0 {
+                continue;
+            }
+            let i = (y * n + x) * 4;
+            let a = inside * 255 / (ss * ss) as u32;
+            rgba[i..i + 4].copy_from_slice(&[(acc[0] / inside) as u8, (acc[1] / inside) as u8, (acc[2] / inside) as u8, a as u8]);
+        }
+    }
+    rgba
+}
+
 /// Колір точки маскота в сітці 64×64 (спокійний вираз) — для іконки вікна.
 pub fn mascot_color_at(x: f32, y: f32) -> Option<Color32> {
     for (cx, cy) in EYES {
@@ -622,5 +665,26 @@ pub fn mascot(ui: &mut egui::Ui, side: f32, mood: Mood, tip: &str) -> egui::Resp
         resp
     } else {
         resp.on_hover_text(tip)
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    #[test]
+    fn icon_is_opaque_in_the_middle() {
+        let px = super::app_icon_rgba(32);
+        assert_eq!(px.len(), 32 * 32 * 4);
+        assert_eq!(px[(16 * 32 + 16) * 4 + 3], 255);
+        assert_eq!(px[3], 0, "кут прозорий");
+    }
+
+    /// `ICON_OUT=<тека> cargo test write_icon_sizes -- --ignored` — сирі RGBA для assets/damask.ico.
+    #[test]
+    #[ignore]
+    fn write_icon_sizes() {
+        let dir = std::env::var("ICON_OUT").expect("ICON_OUT");
+        for n in [16usize, 20, 24, 32, 40, 48, 64, 128, 256] {
+            std::fs::write(format!("{dir}/icon{n}.rgba"), super::app_icon_rgba(n)).unwrap();
+        }
     }
 }
