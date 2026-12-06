@@ -84,7 +84,7 @@ Small local models often get tool calls wrong. Damask understands calls written 
 - `AGENTS.md` or `CLAUDE.md` in the project root (build commands, rules) is read automatically.
 - Skills: `.damask/skills/<name>/SKILL.md`.
 - Custom commands: `.damask/commands/<name>.md` (or `%APPDATA%\Damask Harness\commands`) becomes `/<name>`. Arguments go into `$ARGUMENTS` and `$1…$9`.
-- Small context footprint: a ~1.2k-character system prompt. At 75% of the context window, old tool outputs are masked first; a summary is made only when needed.
+- Small context footprint: a ~900-token first request (system prompt + tool definitions), against ~1,300 for Pi and ~7,100 for OpenCode on the same task ([how it was measured](docs/CONTEXT.md)). At 75% of the context window, old tool outputs are masked first; a summary is made only when needed.
 
 ### Models and your PC
 
