@@ -56,7 +56,18 @@ fn single_instance() -> bool {
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     const ERROR_ALREADY_EXISTS: u32 = 183;
     if old_running || (!handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS) {
-        let text: Vec<u16> = "Damask Harness уже запущено.\nПереключись на відкрите вікно (панель задач).".encode_utf16().chain([0]).collect();
+        // мова інтерфейсу ще не встановлена (GUI не запущено) — беремо її з config.json
+        let lang = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(damask_harness::config::strip_bom(&t)).ok())
+            .and_then(|v| v["ui"]["lang"].as_str().map(String::from))
+            .unwrap_or_default();
+        damask_harness::i18n::set(damask_harness::i18n::Lang::from_code(&lang));
+        let msg = damask_harness::l!(
+            "Damask Harness is already running.\nSwitch to the open window (taskbar).",
+            "Damask Harness уже запущено.\nПереключись на відкрите вікно (панель задач)."
+        );
+        let text: Vec<u16> = msg.encode_utf16().chain([0]).collect();
         let cap: Vec<u16> = "Damask Harness".encode_utf16().chain([0]).collect();
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), cap.as_ptr(), 0x40) };
         return false;

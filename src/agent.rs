@@ -256,7 +256,7 @@ impl<'a> Agent<'a> {
             }
             self.maybe_compact(history)?;
             // це лічильник звернень до моделі (ліміт max_steps), а не кроки плану — не показуємо «N/40»
-            let status = if step == 0 { "думаю…" } else { "аналізую результат…" };
+            let status = if step == 0 { l!("thinking…", "думаю…") } else { l!("analyzing result…", "аналізую результат…") };
             self.emit(AgentEvent::Status(status.into()));
             let est = estimate_tokens(history);
             let chat = self.chat;
@@ -330,7 +330,7 @@ impl<'a> Agent<'a> {
                 self.push(history, m);
             }
         }
-        self.emit(AgentEvent::Error(format!("Ліміт кроків ({max}) вичерпано — збільш його в налаштуваннях або продовж задачу.")));
+        self.emit(AgentEvent::Error(lf!("Step limit ({max}) reached — raise it in Settings or continue the task.", "Ліміт кроків ({max}) вичерпано — збільш його в налаштуваннях або продовж задачу.")));
         Ok(TurnEnd::StepLimit)
     }
 
@@ -443,7 +443,7 @@ impl<'a> Agent<'a> {
             self.emit(AgentEvent::Compacted { before, after: mid, summarized: false });
             return Ok(());
         }
-        self.emit(AgentEvent::Status("стискаю контекст…".into()));
+        self.emit(AgentEvent::Status(l!("compacting context…", "стискаю контекст…").into()));
         self.summarize(history, 6)?;
         let after = self.used_tokens(history);
         self.emit(AgentEvent::Compacted { before, after, summarized: true });
@@ -515,32 +515,32 @@ impl<'a> Agent<'a> {
             }
             let left = deadline.map(|d| d.saturating_sub(start.elapsed()));
             if left == Some(Duration::ZERO) && round > 0 {
-                self.emit(AgentEvent::Progress("час вичерпано — зупинка".into()));
+                self.emit(AgentEvent::Progress(l!("time is up — stopping", "час вичерпано — зупинка").into()));
                 break;
             }
             let open: Vec<String> = self.todos.iter().filter(|t| t.status != TodoStatus::Done).map(|t| t.text.clone()).collect();
             let (stage, input) = if round == 0 && !open.is_empty() {
                 (
-                    "виконання",
+                    l!("executing", "виконання"),
                     format!(
                         "{task}\n\n[Autonomous mode] Execute the existing todo plan now, item by item: mark each in_progress, do it, verify with real commands (build/tests), mark done. Adjust the plan if reality differs. Do not stop until all items are done."
                     ),
                 )
             } else if round == 0 {
                 (
-                    "план",
+                    l!("plan", "план"),
                     format!(
                         "{task}\n\n[Autonomous mode] First make a plan with the todo tool, then execute every item, \
                          verifying with real commands (build/tests). Do not stop until all items are done."
                     ),
                 )
             } else if self.todos.is_empty() {
-                ("план", "Continue the task. Create the todo plan first if it is missing.".to_string())
+                (l!("plan", "план"), "Continue the task. Create the todo plan first if it is missing.".to_string())
             } else if !open.is_empty() {
-                ("виконання", format!("Continue. Unfinished items: {}. Work on them now.", open.join("; ")))
+                (l!("executing", "виконання"), format!("Continue. Unfinished items: {}. Work on them now.", open.join("; ")))
             } else if !verified {
                 (
-                    "перевірка",
+                    l!("verification", "перевірка"),
                     "All plan items are done. Verify the result with real commands (build, tests, run) and fix anything broken. \
                      If everything works, reply with a short summary and DONE on the last line."
                         .to_string(),
@@ -548,22 +548,23 @@ impl<'a> Agent<'a> {
             } else {
                 let mins = left.map(|l| l.as_secs() / 60).unwrap_or(0);
                 (
-                    "покращення",
+                    l!("improvement", "покращення"),
                     format!(
                         "~{mins} min remain. Improve the result without breaking it: add tests for edge cases, simplify \
                          the weakest code, update docs. Re-run tests. Reply DONE when this pass is finished."
                     ),
                 )
             };
-            self.emit(AgentEvent::Progress(format!("раунд {} · {stage}", round + 1)));
+            let checking = stage == l!("verification", "перевірка");
+            self.emit(AgentEvent::Progress(lf!("round {} · {stage}", "раунд {} · {stage}", round + 1)));
             let imgs: &[String] = if round == 0 { images } else { &[] };
             match self.run_turn(history, &input, imgs, round > 0)? {
                 TurnEnd::Cancelled => break,
                 TurnEnd::Answered(text) => {
                     let done = text.lines().rev().take(3).any(|l| l.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("done"));
-                    if stage == "перевірка" && done {
+                    if checking && done {
                         verified = true;
-                        self.emit(AgentEvent::Progress("перевірку пройдено ✓".into()));
+                        self.emit(AgentEvent::Progress(l!("verification passed ✓", "перевірку пройдено ✓").into()));
                         if deadline.is_none() {
                             break;
                         }
@@ -582,7 +583,7 @@ impl<'a> Agent<'a> {
         self.plan_only = true;
         self.todos.clear();
         self.emit(AgentEvent::Todos(Vec::new()));
-        self.emit(AgentEvent::Progress("планування".into()));
+        self.emit(AgentEvent::Progress(l!("planning", "планування").into()));
         let input = format!(
             "{task}\n\n[Planning mode] Do NOT implement anything yet. Inspect the project as needed (ls, read, grep, read-only commands), then record a concrete step-by-step plan with the todo tool (3-12 items, all pending, each verifiable). Finish with a short summary of the approach, risks and open questions."
         );
@@ -922,7 +923,7 @@ mod tests {
         a.run_complex(&mut h, "зроби файл", &[], None, 6).unwrap();
         drop(a);
         assert!(dir.join("r.txt").exists());
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Progress(p) if p.contains("перевірку пройдено"))));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Progress(p) if p.contains("verification passed"))));
         assert!(h.iter().any(|m| m.auto), "продовження позначені як службові");
         std::fs::remove_dir_all(&dir).ok();
     }

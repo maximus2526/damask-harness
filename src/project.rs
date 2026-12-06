@@ -265,11 +265,19 @@ pub fn parse_skill(text: &str, fallback: &str) -> (String, String) {
     (name, desc.chars().take(140).collect())
 }
 
-/// Шаблон AGENTS.md для нового проєкту.
-pub const AGENTS_TEMPLATE: &str = "# Інструкції для агента\n\n\
+/// AGENTS.md template in the current interface language.
+pub fn agents_template() -> &'static str {
+    l!(
+        "# Agent instructions\n\n\
+## Project\n- What it is: \n- Stack: \n\n\
+## Commands\n- Build: \n- Tests: \n- Run: \n\n\
+## Rules\n- Briefly: code style, prohibitions, what to pay attention to.\n",
+        "# Інструкції для агента\n\n\
 ## Проєкт\n- Що це: \n- Стек: \n\n\
 ## Команди\n- Збірка: \n- Тести: \n- Запуск: \n\n\
-## Правила\n- Коротко: стиль коду, заборони, на що звертати увагу.\n";
+## Правила\n- Коротко: стиль коду, заборони, на що звертати увагу.\n"
+    )
+}
 
 #[cfg(test)]
 mod tests {

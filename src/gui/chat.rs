@@ -26,12 +26,14 @@ fn tool_icon(name: &str) -> &'static str {
     }
 }
 
-const SUGGEST: [(&str, &str); 4] = [
-    ("⚗", "Запусти тести і виправ ті, що падають"),
-    ("🔍", "Зроби код-ревʼю останнього коміту і виправ знайдене"),
-    ("📄", "Вивчи проєкт і напиши README з командами запуску"),
-    ("🗺", "Опиши архітектуру проєкту і створи AGENTS.md"),
-];
+fn suggest() -> [(&'static str, &'static str); 4] {
+    [
+        ("⚗", l!("Run the tests and fix the failing ones", "Запусти тести і виправ ті, що падають")),
+        ("🔍", l!("Review the last commit and fix what you find", "Зроби код-ревʼю останнього коміту і виправ знайдене")),
+        ("📄", l!("Study the project and write a README with run commands", "Вивчи проєкт і напиши README з командами запуску")),
+        ("🗺", l!("Describe the project architecture and create AGENTS.md", "Опиши архітектуру проєкту і створи AGENTS.md")),
+    ]
+}
 
 pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let visible: usize = app.active().history.iter().filter(|m| m.role != "system").count();
@@ -75,13 +77,13 @@ fn empty_state(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>
             });
             ui.add_space(10.0);
         }
-        mascot(ui, 88.0, app.mood(), "Привіт! Я Damask — ковадло, на якому кується твій код");
+        mascot(ui, 88.0, app.mood(), l!("Hi, I'm Damask — the anvil your code is forged on", "Привіт! Я Damask — ковадло, на якому кується твій код"));
         ui.add_space(14.0);
-        ui.label(RichText::new("Чим займемось?").size(26.0).color(TX).family(bold_family()));
+        ui.label(RichText::new(l!("What shall we work on?", "Чим займемось?")).size(26.0).color(TX).family(bold_family()));
         ui.add_space(4.0);
         let folder = app.project.cwd.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| app.project.cwd.display().to_string());
         let r = ui.add(egui::Label::new(dim(format!("📁 {folder}"))).sense(egui::Sense::click()));
-        if r.on_hover_text(format!("{}\nклік — вибрати іншу папку проєкту", app.project.cwd.display())).clicked() {
+        if r.on_hover_text(lf!("{}\nclick to choose another project folder", "{}\nклік — вибрати іншу папку проєкту", app.project.cwd.display())).clicked() {
             actions.push(Action::PickFolder);
         }
         ui.add_space(20.0);
@@ -93,20 +95,20 @@ fn empty_state(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>
                     if app.scanning || matches!(app.conn, Conn::Checking) {
                         ui.horizontal(|ui| {
                             spinner(ui);
-                            ui.label(dim("Шукаю локальний ШІ (Damask Engine, PolyStrata, Ollama, LM Studio…)"));
+                            ui.label(dim(l!("Looking for a local AI (Damask Engine, PolyStrata, Ollama, LM Studio…)", "Шукаю локальний ШІ (Damask Engine, PolyStrata, Ollama, LM Studio…)")));
                         });
                     } else {
-                        ui.label(bold("ШІ не підключено", 14.0));
-                        ui.label(faint("Запусти локальну модель або знайди сервер, що вже працює."));
+                        ui.label(bold(l!("No AI connected", "ШІ не підключено"), 14.0));
+                        ui.label(faint(l!("Start a local model or find a server that is already running.", "Запусти локальну модель або знайди сервер, що вже працює.")));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if primary(ui, "🔍 Знайти й підключити").clicked() {
+                            if primary(ui, l!("🔍 Find and connect", "🔍 Знайти й підключити")).clicked() {
                                 app.discover(true);
                             }
-                            if chip(ui, "⬇ Завантажити модель", false).on_hover_text("Damask Engine і Qwen4 для 12 ГБ VRAM").clicked() {
+                            if chip(ui, l!("⬇ Download model", "⬇ Завантажити модель"), false).on_hover_text(l!("Damask Engine and Qwen4 for 12 GB VRAM", "Damask Engine і Qwen4 для 12 ГБ VRAM")).clicked() {
                                 super::model_manager::open(app);
                             }
-                            if chip(ui, "▶ Запустити модель…", false).clicked() {
+                            if chip(ui, l!("▶ Start model…", "▶ Запустити модель…"), false).clicked() {
                                 app.cfg.show_right = true;
                                 app.ui.tab = super::Tab::System;
                             }
@@ -116,7 +118,7 @@ fn empty_state(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>
             });
             ui.add_space(14.0);
         }
-        for (ic, text) in SUGGEST.iter() {
+        for (ic, text) in suggest().iter() {
             let r = ui.add(
                 egui::Button::new(RichText::new(format!("{ic}   {text}")).color(DIM).size(13.0))
                     .fill(Color32::TRANSPARENT)
@@ -131,7 +133,7 @@ fn empty_state(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>
         }
         if app.project.agents.is_none() {
             ui.add_space(10.0);
-            ui.label(faint("Порада: AGENTS.md у папці проєкту дає агенту команди збірки й правила."));
+            ui.label(faint(l!("Tip: AGENTS.md in the project folder gives the agent build commands and rules.", "Порада: AGENTS.md у папці проєкту дає агенту команди збірки й правила.")));
         }
     });
 }
@@ -143,7 +145,7 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let start = h.len().saturating_sub(app.ui.show_n);
     if start > 0 {
         ui.vertical_centered(|ui| {
-            if chip(ui, format!("↑ показати раніші ({start})"), false).clicked() {
+            if chip(ui, lf!("↑ show earlier ({start})", "↑ показати раніші ({start})"), false).clicked() {
                 actions.push(Action::ShowMore);
             }
         });
@@ -166,7 +168,7 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 }
             }
             "user" if is_plan_execution(&m.content.as_text()) => {
-                divider(ui, "▶  Виконання за планом", BLUE, visible_user_text(&m.content.as_text()));
+                divider(ui, l!("▶  Running the plan", "▶  Виконання за планом"), BLUE, visible_user_text(&m.content.as_text()));
             }
             "user" => user_bubble(ui, m, i, busy, (s.id, &cps), actions),
             "assistant" => {
@@ -221,15 +223,15 @@ fn divider(ui: &mut egui::Ui, label: &str, color: egui::Color32, tip: &str) {
 /// Коротка мітка етапу автономної роботи замість службового англійського промпту.
 pub fn stage_label(t: &str) -> &'static str {
     if t.starts_with("All plan items are done") {
-        "Перевірка результату"
+        l!("Checking the result", "Перевірка результату")
     } else if t.contains("min remain") {
-        "Покращення до кінця часу"
+        l!("Improving until time runs out", "Покращення до кінця часу")
     } else if t.starts_with("Continue") {
-        "Продовження плану"
+        l!("Continuing the plan", "Продовження плану")
     } else if t.contains("context") || t.contains("Summary") {
-        "Контекст стиснуто"
+        l!("Context compacted", "Контекст стиснуто")
     } else {
-        "Автономний крок"
+        l!("Autonomous step", "Автономний крок")
     }
 }
 
@@ -238,7 +240,7 @@ pub fn strip_done(t: &str) -> String {
     let trimmed = t.trim_end();
     match trimmed.rsplit_once('\n') {
         Some((head, last)) if last.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("done") => head.trim_end().to_string(),
-        None if trimmed.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("done") => "✓ Готово".to_string(),
+        None if trimmed.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("done") => l!("✓ Done", "✓ Готово").to_string(),
         _ => t.to_string(),
     }
 }
@@ -255,9 +257,9 @@ pub fn visible_user_text(t: &str) -> &str {
 fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, &[(usize, u64)]), actions: &mut Vec<Action>) {
     let raw = m.content.as_text();
     let mode = if raw.contains("\n\n[Planning mode]") {
-        Some("📋 планування")
+        Some(l!("📋 planning", "📋 планування"))
     } else if raw.contains("\n\n[Autonomous mode]") {
-        Some("⟳ автономне виконання")
+        Some(l!("⟳ autonomous run", "⟳ автономне виконання"))
     } else {
         None
     };
@@ -279,7 +281,7 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, 
                     }
                 });
                 if imgs > 0 {
-                    ui.label(faint(format!("🖼 {imgs} зображ.")));
+                    ui.label(faint(lf!("🖼 images: {imgs}", "🖼 {imgs} зображ.")));
                 }
             })
             .response;
@@ -293,17 +295,17 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, 
         let ui = &mut ui;
         ui.spacing_mut().item_spacing.x = 2.0;
         if hovered {
-            if mini_icon(ui, "⧉", "Копіювати").clicked() {
+            if mini_icon(ui, "⧉", l!("Copy", "Копіювати")).clicked() {
                 actions.push(Action::Copy(text.clone()));
             }
             if !busy {
-                if mini_icon(ui, "✎", "Редагувати: повернути текст у поле вводу і прибрати все після нього").clicked() {
+                if mini_icon(ui, "✎", l!("Edit: put the text back into the input and remove everything after it", "Редагувати: повернути текст у поле вводу і прибрати все після нього")).clicked() {
                     actions.push(Action::EditFrom(i));
                 }
                 // файл-маніфест є лише там, де агент щось змінював
                 let (sid, list) = cps;
                 let changed = list.iter().filter(|(j, _)| *j >= i).any(|(_, cp)| crate::checkpoint::turn_dir(sid, *cp).join("manifest.json").exists());
-                if changed && mini_icon(ui, "↶", "Відкотити: повернути файли й розмову до стану перед цим повідомленням").clicked() {
+                if changed && mini_icon(ui, "↶", l!("Rewind: restore files and the conversation to the state before this message", "Відкотити: повернути файли й розмову до стану перед цим повідомленням")).clicked() {
                     actions.push(Action::Rewind(i));
                 }
             }
@@ -353,7 +355,7 @@ fn queued(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 // поверх, ліворуч від бульбашки — не зсуває рядок
                 let br = egui::Rect::from_min_size(egui::pos2(r.rect.left() - 28.0, r.rect.top() + 4.0), Vec2::splat(24.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
-                if mini_icon(&mut child, "✕", "Прибрати з черги").clicked() {
+                if mini_icon(&mut child, "✕", l!("Remove from queue", "Прибрати з черги")).clicked() {
                     actions.push(Action::Unqueue(*k));
                 }
             }
@@ -362,7 +364,7 @@ fn queued(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let n = mine.len();
-        let label = if n == 1 { "⏳ у черзі — піде, щойно агент завершить".to_string() } else { format!("⏳ у черзі {n} — підуть разом одним повідомленням") };
+        let label = if n == 1 { l!("⏳ queued — will be sent when the agent finishes", "⏳ у черзі — піде, щойно агент завершить").to_string() } else { lf!("⏳ {n} queued — will be sent together as one message", "⏳ у черзі {n} — підуть разом одним повідомленням") };
         ui.label(RichText::new(label).size(11.5).color(FAINT));
     });
     ui.add_space(8.0);
@@ -381,10 +383,10 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
         let ui = &mut ui;
         ui.spacing_mut().item_spacing.x = 2.0;
         if hovered || last {
-            if mini_icon(ui, "⧉", "Копіювати відповідь").clicked() {
+            if mini_icon(ui, "⧉", l!("Copy answer", "Копіювати відповідь")).clicked() {
                 actions.push(Action::Copy(text.to_string()));
             }
-            if last && mini_icon(ui, "↻", "Згенерувати відповідь заново").clicked() {
+            if last && mini_icon(ui, "↻", l!("Regenerate answer", "Згенерувати відповідь заново")).clicked() {
                 actions.push(Action::Retry);
             }
         }
@@ -394,13 +396,13 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
             ui.add_space(8.0);
             let mut parts = Vec::new();
             if tg > 0.0 {
-                parts.push(format!("decode {tg:.1} т/с"));
+                parts.push(lf!("decode {tg:.1} tok/s", "decode {tg:.1} т/с"));
             }
             if pp > 0.0 {
-                parts.push(format!("prefill {pp:.0} т/с"));
+                parts.push(lf!("prefill {pp:.0} tok/s", "prefill {pp:.0} т/с"));
             }
             ui.label(RichText::new(parts.join(" · ")).size(11.0).color(FAINT))
-                .on_hover_text("decode — швидкість генерації відповіді\nprefill — швидкість читання промпту (контексту)");
+                .on_hover_text(l!("decode — answer generation speed\nprefill — prompt (context) reading speed", "decode — швидкість генерації відповіді\nprefill — швидкість читання промпту (контексту)"));
         }
     }
     ui.add_space(6.0);
@@ -408,7 +410,7 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
 
 fn thinking(ui: &mut egui::Ui, text: &str, ms: u64, salt: impl std::hash::Hash) {
     ui.horizontal(|ui| {
-        let label = if ms > 0 { format!("✦ Думало · {:.1}с", ms as f32 / 1000.0) } else { "✦ Думало".into() };
+        let label = if ms > 0 { lf!("✦ Thought · {:.1}s", "✦ Думало · {:.1}с", ms as f32 / 1000.0) } else { l!("✦ Thought", "✦ Думало").into() };
         egui::CollapsingHeader::new(RichText::new(label).color(FAINT).size(12.0)).id_salt(salt).default_open(false).show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(text).italics().size(12.0).color(DIM)).wrap());
         });
@@ -424,7 +426,7 @@ fn tool_group(ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: 
     if failed == 0 && names.iter().all(|n| *n == "todo") {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new("📋 план оновлено").size(12.0).color(FAINT)).on_hover_text("Деталі — на панелі «План»");
+            ui.label(RichText::new(l!("📋 plan updated", "📋 план оновлено")).size(12.0).color(FAINT)).on_hover_text(l!("Details are in the Plan panel", "Деталі — на панелі «План»"));
         });
         ui.add_space(6.0);
         return;
@@ -445,7 +447,7 @@ fn tool_group(ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: 
         head.push_str(&format!("  ·  {failed} ✗"));
     }
     if total_ms >= 100 {
-        head.push_str(&format!("  ·  {:.1}с", total_ms as f32 / 1000.0));
+        head.push_str(&lf!("  ·  {:.1}s", "  ·  {:.1}с", total_ms as f32 / 1000.0));
     }
     let single = n == 1;
     egui::CollapsingHeader::new(RichText::new(head).size(12.5).color(if failed > 0 { YELLOW } else { FAINT })).id_salt(("tools", salt)).default_open(false).show(ui, |ui| {
@@ -460,7 +462,7 @@ fn tool_group(ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: 
             let bad = is_error_output(&out);
             let status = match res {
                 None => "…".to_string(),
-                Some(r) => format!("{} {:.1}с", if bad { "✗" } else { "✓" }, r.ms as f32 / 1000.0),
+                Some(r) => lf!("{} {:.1}s", "{} {:.1}с", if bad { "✗" } else { "✓" }, r.ms as f32 / 1000.0),
             };
             let line = format!("{} {}  {}   {status}", tool_icon(&c.function.name), c.function.name, short(&crate::tools::summarize_args(&c.function.name, &c.function.arguments), 70));
             egui::CollapsingHeader::new(RichText::new(line).monospace().size(12.0).color(if bad { RED } else { DIM })).id_salt(("tool", &c.id)).default_open(false).show(ui, |ui| {
@@ -479,7 +481,7 @@ fn tool_output(ui: &mut egui::Ui, c: &crate::openai::ToolCallMsg, out: &str) {
     let shown: String = out.chars().take(4000).collect();
     egui::Frame::none().fill(CODE_BG).rounding(8.0).inner_margin(Margin::same(8.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(if shown.is_empty() { "(порожньо)".into() } else { shown }).monospace().size(11.5).color(DIM)).wrap());
+        ui.add(egui::Label::new(RichText::new(if shown.is_empty() { l!("(empty)", "(порожньо)").into() } else { shown }).monospace().size(11.5).color(DIM)).wrap());
     });
 }
 
@@ -491,7 +493,7 @@ fn live(app: &DamaskApp, ui: &mut egui::Ui) {
     if !run.live_reason.is_empty() {
         ui.horizontal(|ui| {
             egui::Frame::none().inner_margin(Margin { left: 10.0, right: 0.0, top: 2.0, bottom: 2.0 }).show(ui, |ui| {
-                ui.label(RichText::new("✦ думає…").color(FAINT).size(12.0));
+                ui.label(RichText::new(l!("✦ thinking…", "✦ думає…")).color(FAINT).size(12.0));
                 let tail: String = {
                     let c: Vec<char> = run.live_reason.chars().collect();
                     c[c.len().saturating_sub(600)..].iter().collect()
@@ -510,7 +512,7 @@ fn live(app: &DamaskApp, ui: &mut egui::Ui) {
                     ui.label(RichText::new(format!("{} {}", tool_icon(name), name)).monospace().size(12.0).color(BLUE));
                     ui.label(dim(short(&crate::tools::summarize_args(name, args), 60)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(faint(format!("{:.0}с", t0.elapsed().as_secs_f32())));
+                        ui.label(faint(lf!("{:.0}s", "{:.0}с", t0.elapsed().as_secs_f32())));
                     });
                 });
             });
@@ -544,17 +546,17 @@ fn error_card(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.horizontal_top(|ui| {
         egui::Frame::none().fill(Color32::from_rgb(0x1c, 0x14, 0x19)).stroke(Stroke::new(1.0, Color32::from_rgb(0x4a, 0x2a, 0x33))).rounding(14.0).inner_margin(Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
             ui.set_max_width(ui.available_width() - 8.0);
-            ui.label(RichText::new("Помилка").color(RED).strong());
+            ui.label(RichText::new(l!("Error", "Помилка")).color(RED).strong());
             ui.add(egui::Label::new(RichText::new(err).size(13.0).color(TX)).wrap());
             let conn = err.contains("з'єднання") || err.contains("HTTP") || err.contains("onnect");
             if conn {
-                ui.label(faint("Схоже, сервер моделі не відповідає. Знайди інший або запусти модель."));
+                ui.label(faint(l!("Looks like the model server is not responding. Find another one or start a model.", "Схоже, сервер моделі не відповідає. Знайди інший або запусти модель.")));
             }
             ui.horizontal(|ui| {
-                if chip(ui, "↻ Повторити", false).clicked() {
+                if chip(ui, l!("↻ Retry", "↻ Повторити"), false).clicked() {
                     actions.push(Action::Retry);
                 }
-                if chip(ui, "🔌 Підключення", false).clicked() {
+                if chip(ui, l!("🔌 Connection", "🔌 Підключення"), false).clicked() {
                     actions.push(Action::OpenConnect);
                 }
             });
@@ -567,9 +569,9 @@ mod visible_tests {
     #[test]
     fn strips_done_marker() {
         assert_eq!(super::strip_done("Тести пройшли.\nDONE"), "Тести пройшли.");
-        assert_eq!(super::strip_done("**DONE**"), "✓ Готово");
+        assert_eq!(super::strip_done("**DONE**"), "✓ Done");
         assert_eq!(super::strip_done("done with it"), "done with it");
-        assert_eq!(super::stage_label("All plan items are done. Verify"), "Перевірка результату");
+        assert_eq!(super::stage_label("All plan items are done. Verify"), "Checking the result");
         assert!(super::is_plan_execution("задача\n\n[Autonomous mode] Execute the existing todo plan now"));
         assert!(!super::is_plan_execution("задача\n\n[Autonomous mode] Work"));
     }

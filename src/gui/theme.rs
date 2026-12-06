@@ -425,14 +425,14 @@ impl Mood {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Mood::Idle => "готовий",
-            Mood::Happy => "готово",
-            Mood::Thinking => "думає",
-            Mood::Reading => "читає",
-            Mood::Writing => "пише",
-            Mood::Running => "виконує",
-            Mood::Asking => "чекає дозволу",
-            Mood::Error => "помилка",
+            Mood::Idle => l!("ready", "готовий"),
+            Mood::Happy => l!("done", "готово"),
+            Mood::Thinking => l!("thinking", "думає"),
+            Mood::Reading => l!("reading", "читає"),
+            Mood::Writing => l!("writing", "пише"),
+            Mood::Running => l!("running", "виконує"),
+            Mood::Asking => l!("waiting for permission", "чекає дозволу"),
+            Mood::Error => l!("error", "помилка"),
         }
     }
 }

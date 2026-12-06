@@ -80,9 +80,9 @@ impl McpConnection {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(crate::tools::CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("не вдалося запустити '{}': {e}", server.command))?;
-        let stdin = child.stdin.take().ok_or("немає stdin")?;
-        let stdout = child.stdout.take().ok_or("немає stdout")?;
+        let mut child = cmd.spawn().map_err(|e| lf!("failed to start '{}': {e}", "не вдалося запустити '{}': {e}", server.command))?;
+        let stdin = child.stdin.take().ok_or(l!("no stdin", "немає stdin"))?;
+        let stdout = child.stdout.take().ok_or(l!("no stdout", "немає stdout"))?;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("mcp-reader".into())
@@ -120,7 +120,7 @@ impl McpConnection {
             }),
         )?;
         if !init.is_object() {
-            return Err("initialize повернув дивний формат".into());
+            return Err(l!("initialize returned an unexpected format", "initialize повернув дивний формат").into());
         }
         conn.notify("notifications/initialized", json!({}))?;
         Ok(conn)

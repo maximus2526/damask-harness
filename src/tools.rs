@@ -810,9 +810,9 @@ pub fn summarize_args(name: &str, args: &str) -> String {
     let s = match canonical_name(name) {
         "bash" => pick("cmd").or_else(|| pick("command")),
         "read" | "write" | "edit" | "ls" => pick("path"),
-        "grep" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| format!(" у {x}")).unwrap_or_default())),
+        "grep" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| lf!(" in {x}", " у {x}")).unwrap_or_default())),
         "fetch" => pick("url"),
-        "todo" => v.get("todos").and_then(|t| t.as_array()).map(|a| format!("{} пунктів", a.len())),
+        "todo" => v.get("todos").and_then(|t| t.as_array()).map(|a| lf!("{} items", "{} пунктів", a.len())),
         _ => None,
     };
     s.unwrap_or_else(|| args.chars().take(120).collect())

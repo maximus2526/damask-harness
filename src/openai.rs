@@ -521,12 +521,12 @@ pub fn stream_chat(
             Err(ureq::Error::Status(code, r)) => {
                 let mut text = String::new();
                 let _ = r.into_reader().take(2000).read_to_string(&mut text);
-                return Err(format!("HTTP {code} від {}: {}", t.api.base_url, text.trim()));
+                return Err(lf!("HTTP {code} from {}: {}", "HTTP {code} від {}: {}", t.api.base_url, text.trim()));
             }
             Err(e) => {
                 attempt += 1;
                 if attempt > 2 || cancel.load(Ordering::Relaxed) {
-                    return Err(format!("Немає з'єднання з {}: {e}", t.api.base_url));
+                    return Err(lf!("No connection to {}: {e}", "Немає з'єднання з {}: {e}", t.api.base_url));
                 }
                 std::thread::sleep(Duration::from_millis(800 * attempt));
             }
@@ -544,7 +544,7 @@ pub fn stream_chat(
             break;
         }
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| format!("Обрив стріму: {e}"))?;
+        let n = reader.read_line(&mut line).map_err(|e| lf!("Stream interrupted: {e}", "Обрив стріму: {e}"))?;
         if n == 0 {
             break;
         }
@@ -600,7 +600,7 @@ pub fn list_models(api: &ApiSettings) -> Result<Vec<String>, String> {
         .call()
         .map_err(|e| format!("{e}"))?
         .into_json()
-        .map_err(|e| format!("некоректна відповідь: {e}"))?;
+        .map_err(|e| lf!("invalid response: {e}", "некоректна відповідь: {e}"))?;
     Ok(v.get("data")
         .and_then(|d| d.as_array())
         .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())

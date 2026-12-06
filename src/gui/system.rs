@@ -31,7 +31,7 @@ fn metric(ui: &mut egui::Ui, label: &str, value: String, pct: f32, hist: Option<
     });
     if let Some(h) = hist.filter(|h| h.len() > 1) {
         r.response.on_hover_ui(|ui| {
-            ui.label(faint("останні ~2 хв"));
+            ui.label(faint(l!("last ~2 min", "останні ~2 хв")));
             sparkline(ui, &h, 220.0, 40.0, load_color(pct));
         });
     }
@@ -40,25 +40,25 @@ fn metric(ui: &mut egui::Ui, label: &str, value: String, pct: f32, hist: Option<
 
 fn monitor(app: &mut DamaskApp, ui: &mut egui::Ui) {
     let s = app.monitor.snap.lock().map(|s| s.clone()).unwrap_or_default();
-    ui.label(faint("МОНІТОРИНГ ПК"));
+    ui.label(faint(l!("PC MONITORING", "МОНІТОРИНГ ПК")));
     let hist = |k: usize| -> Vec<f32> { s.hist.iter().map(|h| [h.0, h.1, h.2][k]).collect() };
     if let Some(g) = &s.gpu {
-        ui.label(dim(format!("{} · {}°C · {:.0} Вт", g.name, g.temp, g.power_w)));
+        ui.label(dim(lf!("{} · {}°C · {:.0} W", "{} · {}°C · {:.0} Вт", g.name, g.temp, g.power_w)));
         metric(ui, "GPU", format!("{}%", g.util), g.util as f32, Some(hist(1)));
         metric(ui, "VRAM", format!("{:.1} / {:.1} GB", gib(g.vram_used), gib(g.vram_total)), g.vram_pct(), Some(hist(2)));
     } else {
-        ui.label(faint("NVIDIA GPU не знайдено (nvml.dll) — показую лише CPU/RAM."));
+        ui.label(faint(l!("No NVIDIA GPU found (nvml.dll) — showing CPU/RAM only.", "NVIDIA GPU не знайдено (nvml.dll) — показую лише CPU/RAM.")));
     }
     metric(ui, "CPU", format!("{:.0}%", s.cpu), s.cpu, Some(hist(0)));
     metric(ui, "RAM", format!("{:.1} / {:.0} GB", gib(s.ram_used), gib(s.ram_total)), s.ram_pct(), None);
     if let Some((free, total)) = s.disk {
         let used = 100.0 - free as f32 * 100.0 / total.max(1) as f32;
         let drive: String = app.project.cwd.display().to_string().chars().take(2).collect();
-        metric(ui, &format!("Диск {drive}"), format!("вільно {:.0} GB", gib(free)), used, None);
+        metric(ui, &lf!("Disk {drive}", "Диск {drive}"), lf!("{:.0} GB free", "вільно {:.0} GB", gib(free)), used, None);
     }
     if !s.gpu_procs.is_empty() {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new(format!("Процеси на GPU ({})", s.gpu_procs.len())).size(12.0).color(DIM)).id_salt("gpu_procs").show(ui, |ui| {
+        egui::CollapsingHeader::new(RichText::new(lf!("GPU processes ({})", "Процеси на GPU ({})", s.gpu_procs.len())).size(12.0).color(DIM)).id_salt("gpu_procs").show(ui, |ui| {
             for (name, used) in &s.gpu_procs {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(short(name, 30)).size(12.0).color(TX));
@@ -69,19 +69,19 @@ fn monitor(app: &mut DamaskApp, ui: &mut egui::Ui) {
                     });
                 });
             }
-            ui.label(faint("WDDM не віддає VRAM по процесах — показано, хто тримає GPU."));
+            ui.label(faint(l!("WDDM does not report VRAM per process — this shows who holds the GPU.", "WDDM не віддає VRAM по процесах — показано, хто тримає GPU.")));
         });
     }
 }
 
 fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        ui.label(faint("ЛОКАЛЬНІ МОДЕЛІ"));
+        ui.label(faint(l!("LOCAL MODELS", "ЛОКАЛЬНІ МОДЕЛІ")));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if chip(ui, "⬇ Моделі", false).on_hover_text("Встановити Damask Engine і завантажити Qwen4").clicked() {
+            if chip(ui, l!("⬇ Models", "⬇ Моделі"), false).on_hover_text(l!("Install Damask Engine and download Qwen4", "Встановити Damask Engine і завантажити Qwen4")).clicked() {
                 super::model_manager::open(app);
             }
-            if icon(ui, "⟳", "Оновити статус").clicked() {
+            if icon(ui, "⟳", l!("Refresh status", "Оновити статус")).clicked() {
                 app.refresh_backends(true);
             }
         });
@@ -107,7 +107,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 ui.label(bold(&b.name, 13.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if in_use {
-                        ui.label(RichText::new("у сесіях").size(10.5).color(GREEN));
+                        ui.label(RichText::new(l!("in sessions", "у сесіях")).size(10.5).color(GREEN));
                     } else if !b.url.is_empty() {
                         ui.label(faint(b.url.trim_start_matches("http://127.0.0.1")));
                     }
@@ -138,32 +138,32 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 match b.kind {
                     BackendKind::App => {
-                        if chip(ui, "▶ Відкрити", false).clicked() {
+                        if chip(ui, l!("▶ Open", "▶ Відкрити"), false).clicked() {
                             let bb = b.clone();
-                            app.bg(move || crate::backends::start(&bb, None, false).map(|_| format!("{}: запускаю", bb.name)));
+                            app.bg(move || crate::backends::start(&bb, None, false).map(|_| lf!("{}: starting", "{}: запускаю", bb.name)));
                         }
                     }
                     _ => {
                         if !st.online || b.kind == BackendKind::OpenAi {
-                            let label = if st.online { "↻ Перезапуск" } else { "▶ Старт" };
+                            let label = if st.online { l!("↻ Restart", "↻ Перезапуск") } else { l!("▶ Start", "▶ Старт") };
                             if chip(ui, RichText::new(label).color(GREEN), false).on_hover_text(crate::backends::start_command(&b, preset_key.as_deref(), false)).clicked() {
                                 if gpu_pct > GPU_BUSY_PCT && !st.online {
                                     app.ui.confirm_start = Some((i, preset_key.clone()));
                                 } else {
                                     let bb = b.clone();
                                     let pk = preset_key.clone();
-                                    app.bg(move || crate::backends::start(&bb, pk.as_deref(), false).map(|_| format!("{}: старт у новому вікні консолі", bb.name)));
+                                    app.bg(move || crate::backends::start(&bb, pk.as_deref(), false).map(|_| lf!("{}: started in a new console window", "{}: старт у новому вікні консолі", bb.name)));
                                 }
                             }
                         }
                         if st.online && (b.kind == BackendKind::Ollama || !b.stop.is_empty()) {
-                            let label = if b.kind == BackendKind::Ollama { "⏏ Вивантажити все" } else { "■ Стоп" };
+                            let label = if b.kind == BackendKind::Ollama { l!("⏏ Unload all", "⏏ Вивантажити все") } else { l!("■ Stop", "■ Стоп") };
                             if chip(ui, RichText::new(label).color(RED), false).clicked() {
                                 let bb = b.clone();
                                 app.bg(move || crate::backends::stop(&bb));
                             }
                         }
-                        if st.online && !in_use && chip(ui, "⇄ Підключити", false).on_hover_text("Зробити цей сервер API харнесу (адреса, модель, вікно контексту)").clicked() {
+                        if st.online && !in_use && chip(ui, l!("⇄ Connect", "⇄ Підключити"), false).on_hover_text(l!("Make this server the harness API (address, model, context window)", "Зробити цей сервер API харнесу (адреса, модель, вікно контексту)")).clicked() {
                             use_backend(app, i, &st, preset_ctx);
                         }
                     }
@@ -179,7 +179,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
-                    if chip(ui, "⬆ Завантажити", false).clicked() {
+                    if chip(ui, l!("⬆ Load", "⬆ Завантажити"), false).clicked() {
                         let bb = b.clone();
                         app.bg(move || crate::backends::ollama_load(&bb, &cur));
                     }
@@ -188,7 +188,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
         });
         ui.add_space(6.0);
     }
-    ui.label(faint("Damask Engine і PolyStrata ділять порт 8080 — працює один із них. Команди та пресети редагуються в налаштуваннях."));
+    ui.label(faint(l!("Damask Engine and PolyStrata share port 8080 — only one of them runs at a time. Commands and presets are edited in Settings.", "Damask Engine і PolyStrata ділять порт 8080 — працює один із них. Команди та пресети редагуються в налаштуваннях.")));
 }
 
 /// Підключити харнес до бекенда: адреса API, модель, вікно контексту з пресета.
@@ -205,5 +205,5 @@ pub fn use_backend(app: &mut DamaskApp, i: usize, st: &crate::backends::BackendS
     }
     app.save_cfg();
     app.fetch_models();
-    app.toast(format!("Підключено: {name}{}", model.map(|m| format!(" · {}", short(&m, 30))).unwrap_or_default()));
+    app.toast(lf!("Connected: {name}{}", "Підключено: {name}{}", model.map(|m| format!(" · {}", short(&m, 30))).unwrap_or_default()));
 }

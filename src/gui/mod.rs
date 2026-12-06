@@ -228,6 +228,7 @@ impl DamaskApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&cc.egui_ctx);
         let cfg = Config::load();
+        crate::i18n::set(crate::i18n::Lang::from_code(&cfg.ui.lang));
         let cwd = cfg.active_session().map(|s| s.cwd_path()).unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
         let monitor = sysmon::spawn(move |_detailed| ctx.request_repaint());
@@ -391,7 +392,7 @@ impl DamaskApp {
                 Job::Turn { text, images } => {
                     self.queue.push((sid, text, images));
                 }
-                _ => self.toast("Агент зараз працює — дочекайся завершення або зупини (Esc)"),
+                _ => self.toast(l!("The agent is busy — wait for it to finish or stop it (Esc)", "Агент зараз працює — дочекайся завершення або зупини (Esc)")),
             }
             return;
         }
@@ -424,7 +425,7 @@ impl DamaskApp {
             started: Instant::now(),
             session_id: sid,
             complex,
-            status: "старт…".into(),
+            status: l!("starting…", "старт…").into(),
             stop_at: None,
             live_text: String::new(),
             live_reason: String::new(),
@@ -439,7 +440,7 @@ impl DamaskApp {
         if let Some(r) = &mut self.run {
             r.cancel.store(true, Ordering::Relaxed);
             r.stop_at.get_or_insert_with(Instant::now);
-            r.status = "зупиняю…".into();
+            r.status = l!("stopping…", "зупиняю…").into();
         }
         if let Some((_, _, tx)) = self.ask.take() {
             let _ = tx.send(Approval::No);
@@ -487,7 +488,7 @@ impl DamaskApp {
                     let out = m.content.as_text();
                     let bad = chat::is_error_output(&out);
                     let ms = m.ms;
-                    self.event(if bad { EvKind::Error } else { EvKind::Tool }, format!("{name} · {:.1}с {}", ms as f32 / 1000.0, if bad { "✗" } else { "✓" }));
+                    self.event(if bad { EvKind::Error } else { EvKind::Tool }, lf!("{name} · {:.1}s {}", "{name} · {:.1}с {}", ms as f32 / 1000.0, if bad { "✗" } else { "✓" }));
                 }
                 if let Some(s) = self.session_by_id(sid) {
                     s.history.push(m);
@@ -510,11 +511,11 @@ impl DamaskApp {
                     self.cfg.show_right = true;
                     self.ui.tab = Tab::Plan;
                 }
-                self.event(EvKind::Plan, format!("план: {done}/{total}"));
+                self.event(EvKind::Plan, lf!("plan: {done}/{total}", "план: {done}/{total}"));
             }
             AgentEvent::Compacted { before, after, summarized } => {
-                let how = if summarized { "саммарі" } else { "маскування старих виводів" };
-                self.event(EvKind::Info, format!("контекст стиснено ({how}): {} → {}", theme::fmt_tokens(before), theme::fmt_tokens(after)));
+                let how = if summarized { l!("summary", "саммарі") } else { l!("masking old outputs", "маскування старих виводів") };
+                self.event(EvKind::Info, lf!("context compacted ({how}): {} → {}", "контекст стиснено ({how}): {} → {}", theme::fmt_tokens(before), theme::fmt_tokens(after)));
             }
             AgentEvent::Progress(p) => {
                 run.status = p.clone();
@@ -552,23 +553,23 @@ impl DamaskApp {
         }
         let cancelled = run.cancelled || run.stop_at.is_some();
         if cancelled {
-            self.event(EvKind::Info, "зупинено користувачем");
+            self.event(EvKind::Info, l!("stopped by user", "зупинено користувачем"));
         } else if self.last_error.is_none() {
             self.done_at = Some(Instant::now());
             let plan_ready = self.plan_task.contains_key(&sid) && self.session_by_id(sid).map(|s| s.todos.iter().any(|t| t.status != agent::TodoStatus::Done)).unwrap_or(false);
             if run.complex {
                 self.plan_task.remove(&sid);
-                self.toast(format!("✓ Автономну роботу завершено · {}", theme::fmt_dur(secs)));
+                self.toast(lf!("✓ Autonomous run finished · {}", "✓ Автономну роботу завершено · {}", theme::fmt_dur(secs)));
             } else if plan_ready {
-                self.toast("План готовий — перевір і натисни «Виконати за планом»");
+                self.toast(l!("Plan is ready — review it and press Run plan", "План готовий — перевір і натисни «Виконати за планом»"));
             } else {
-                self.toast(format!("✓ Готово · {}", theme::fmt_dur(secs)));
+                self.toast(lf!("✓ Done · {}", "✓ Готово · {}", theme::fmt_dur(secs)));
             }
         }
         if !self.queue.is_empty() && (cancelled || self.last_error.is_some()) {
             let n = self.queue.len();
             self.queue.clear();
-            self.event(EvKind::Info, format!("черга ({n}) скасована: задачу зупинено або сталася помилка"));
+            self.event(EvKind::Info, lf!("queue ({n}) cancelled: the task was stopped or failed", "черга ({n}) скасована: задачу зупинено або сталася помилка"));
         }
         // наступне з черги — у ту сесію, з якої його надіслали (якщо вона ще існує)
         // усі запити цієї сесії з черги — одним повідомленням: модель читає їх разом
@@ -646,7 +647,7 @@ impl DamaskApp {
             return;
         }
         let id = self.active().id;
-        let task = self.plan_task.get(&id).cloned().unwrap_or_else(|| "Виконай план до кінця.".into());
+        let task = self.plan_task.get(&id).cloned().unwrap_or_else(|| l!("Carry out the plan to the end.", "Виконай план до кінця.").into());
         let (minutes, rounds) = self.complex_limits();
         self.active_mut().updated = config::unix_now();
         self.start(Job::Complex { task, images: Vec::new(), minutes, rounds }, ctx);
@@ -656,7 +657,7 @@ impl DamaskApp {
     pub fn touch_active(&mut self, text: &str) {
         let s = self.active_mut();
         s.updated = config::unix_now();
-        let untitled = s.name == NEW_SESSION || s.name == "Робоче" || s.name.starts_with("Сесія ");
+        let untitled = is_untitled(&s.name);
         if untitled && !s.history.iter().any(|m| m.role == "user") {
             let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text).trim();
             s.name = panels::short(line, 42);
@@ -672,12 +673,12 @@ impl DamaskApp {
             "/retry" => self.retry(ctx),
             "/undo" => match self.active().history.iter().rposition(|m| m.role == "user" && !m.auto) {
                 Some(i) if !self.running_here() => self.ui.confirm_rewind = Some(i),
-                _ => self.toast("Нема чого відкочувати"),
+                _ => self.toast(l!("Nothing to rewind", "Нема чого відкочувати")),
             },
             "/model" if !arg.is_empty() => {
                 self.active_mut().model = arg.to_string();
                 self.save_cfg();
-                self.toast(format!("Модель: {arg}"));
+                self.toast(lf!("Model: {arg}", "Модель: {arg}"));
             }
             "/think" => match ThinkingLevel::parse(arg) {
                 Some(l) => {
@@ -685,20 +686,20 @@ impl DamaskApp {
                     self.save_cfg();
                     self.toast(l.label());
                 }
-                None => self.toast("Використання: /think none|low|medium|high"),
+                None => self.toast(l!("Usage: /think none|low|medium|high", "Використання: /think none|low|medium|high")),
             },
             "/cwd" => self.pick_folder(),
             "/export" => self.export(),
             "/complex" => {
                 if arg.is_empty() {
                     self.ui.autonomous = true;
-                    self.toast("Автономний режим увімкнено — опиши задачу");
+                    self.toast(l!("Autonomous mode on — describe the task", "Автономний режим увімкнено — опиши задачу"));
                 } else {
                     self.touch_active(arg);
                     self.start_autonomous(arg.to_string(), Vec::new(), ctx);
                 }
             }
-            "/help" | "/" => self.toast("Команди: /clear /compact /retry /undo /model /think /cwd /export /complex + власні з .damask/commands"),
+            "/help" | "/" => self.toast(l!("Commands: /clear /compact /retry /undo /model /think /cwd /export /complex + your own from .damask/commands", "Команди: /clear /compact /retry /undo /model /think /cwd /export /complex + власні з .damask/commands")),
             _ => {
                 let key = name.trim_start_matches('/').to_lowercase();
                 match self.project.commands.iter().find(|c| c.name == key).cloned() {
@@ -707,7 +708,7 @@ impl DamaskApp {
                         let body = project::expand_command(&c.body, arg);
                         self.send_text(format!("{}{}{body}", cmd.trim(), project::COMMAND_MARK), Vec::new(), ctx);
                     }
-                    None => self.toast(format!("Невідома команда {name}. Свої команди — у .damask/commands/<назва>.md")),
+                    None => self.toast(lf!("Unknown command {name}. Custom commands live in .damask/commands/<name>.md", "Невідома команда {name}. Свої команди — у .damask/commands/<назва>.md")),
                 }
             }
         }
@@ -788,15 +789,15 @@ impl DamaskApp {
     /// Відкотити файли й розмову до повідомлення i (текст запиту повертається в поле вводу).
     pub fn rewind(&mut self, i: usize) {
         if self.running_here() {
-            self.toast("Спершу зупини агента");
+            self.toast(l!("Stop the agent first", "Спершу зупини агента"));
             return;
         }
         let sid = self.active().id;
         let restored = checkpoint::restore_many(sid, self.checkpoints_from(i));
         self.edit_from(i);
         let n = restored.len();
-        self.event(EvKind::Info, format!("Відкат: повернуто файлів — {n}"));
-        self.toast(if n == 0 { "Розмову відкочено (файли не змінювались)".to_string() } else { format!("↶ Відкочено файлів: {n}") });
+        self.event(EvKind::Info, lf!("Rewind: files restored — {n}", "Відкат: повернуто файлів — {n}"));
+        self.toast(if n == 0 { l!("Conversation rewound (no files changed)", "Розмову відкочено (файли не змінювались)").to_string() } else { lf!("↶ Files rewound: {n}", "↶ Відкочено файлів: {n}") });
     }
 
     /// Прибрати точки ходів, яких уже нема в історії.
@@ -819,7 +820,7 @@ impl DamaskApp {
         self.usage.remove(&id);
         self.last_error = None;
         self.save_active();
-        self.toast("Історію сесії очищено");
+        self.toast(l!("Session history cleared", "Історію сесії очищено"));
     }
 
     pub fn new_session(&mut self) {
@@ -830,7 +831,7 @@ impl DamaskApp {
             return;
         }
         let model = self.active().model.clone();
-        let i = self.cfg.add_session(NEW_SESSION, &model);
+        let i = self.cfg.add_session(new_session_name(), &model);
         self.switch_session(i);
     }
 
@@ -845,7 +846,7 @@ impl DamaskApp {
 
     pub fn delete_session(&mut self, i: usize) {
         if self.run.as_ref().map(|r| self.cfg.sessions.get(i).map(|s| s.id) == Some(r.session_id)).unwrap_or(false) {
-            self.toast("Спершу зупини агента в цій сесії");
+            self.toast(l!("Stop the agent in this session first", "Спершу зупини агента в цій сесії"));
             return;
         }
         if let Some(id) = self.cfg.remove_session(i) {
@@ -872,26 +873,26 @@ impl DamaskApp {
             self.active_mut().cwd = dir.to_string_lossy().to_string();
             self.save_cfg();
             self.rescan_project();
-            self.toast(format!("Папка проєкту: {}", dir.display()));
+            self.toast(lf!("Project folder: {}", "Папка проєкту: {}", dir.display()));
         }
     }
 
     pub fn attach_files(&mut self) {
-        if let Some(files) = rfd::FileDialog::new().add_filter("Зображення", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_files() {
+        if let Some(files) = rfd::FileDialog::new().add_filter(l!("Images", "Зображення"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_files() {
             self.attach.extend(files.into_iter().map(|f| f.to_string_lossy().to_string()));
         }
     }
 
     pub fn export(&mut self) {
         let s = self.active();
-        let mut md = format!("# {}\n\nмодель: {} · папка: {}\n\n", s.name, s.model, s.cwd_path().display());
+        let mut md = lf!("# {}\n\nmodel: {} · folder: {}\n\n", "# {}\n\nмодель: {} · папка: {}\n\n", s.name, s.model, s.cwd_path().display());
         for m in &s.history {
             match m.role.as_str() {
-                "user" if !m.auto => md.push_str(&format!("## 👤 Користувач\n\n{}\n\n", m.content.as_text())),
+                "user" if !m.auto => md.push_str(&lf!("## 👤 User\n\n{}\n\n", "## 👤 Користувач\n\n{}\n\n", m.content.as_text())),
                 "assistant" => {
                     let t = m.content.as_text();
                     if !t.is_empty() {
-                        md.push_str(&format!("## 🤖 Агент\n\n{t}\n\n"));
+                        md.push_str(&lf!("## 🤖 Agent\n\n{t}\n\n", "## 🤖 Агент\n\n{t}\n\n"));
                     }
                     for c in m.tool_calls.iter().flatten() {
                         md.push_str(&format!("> 🔧 `{}` {}\n", c.function.name, crate::tools::summarize_args(&c.function.name, &c.function.arguments)));
@@ -903,8 +904,8 @@ impl DamaskApp {
         let name = s.name.clone();
         if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}.md")).add_filter("Markdown", &["md"]).save_file() {
             match std::fs::write(&path, md) {
-                Ok(_) => self.toast(format!("Експортовано: {}", path.display())),
-                Err(e) => self.toast(format!("Помилка експорту: {e}")),
+                Ok(_) => self.toast(lf!("Exported: {}", "Експортовано: {}", path.display())),
+                Err(e) => self.toast(lf!("Export failed: {e}", "Помилка експорту: {e}")),
             }
         }
     }
@@ -956,7 +957,7 @@ impl DamaskApp {
         self.models = f.models.clone();
         self.conn = Conn::Online;
         self.save_cfg();
-        self.toast(format!("Підключено: {}{}", f.name, m.map(|m| format!(" · {}", panels::short(&m, 32))).unwrap_or_default()));
+        self.toast(lf!("Connected: {}{}", "Підключено: {}{}", f.name, m.map(|m| format!(" · {}", panels::short(&m, 32))).unwrap_or_default()));
     }
 
     /// Назва для статусу підключення: ім'я бекенда за адресою або хост:порт.
@@ -1020,7 +1021,7 @@ impl DamaskApp {
                         }
                     }
                     if let Some(t) = &mut self.ui.conn_test {
-                        *t = format!("✓ з'єднання є · моделей: {}", self.models.len());
+                        *t = lf!("✓ connected · models: {}", "✓ з'єднання є · моделей: {}", self.models.len());
                     }
                 }
                 Ok(Err(e)) => {
@@ -1085,7 +1086,7 @@ impl DamaskApp {
             Action::Rewind(i) => self.ui.confirm_rewind = Some(i),
             Action::Copy(t) => {
                 ctx.copy_text(t);
-                self.toast("Скопійовано");
+                self.toast(l!("Copied", "Скопійовано"));
             }
             Action::OpenSettings => self.ui.settings = true,
             Action::OpenConnect => {
@@ -1108,7 +1109,7 @@ impl DamaskApp {
         let s = self.active_mut();
         s.todos.push(Todo { text: text.clone(), status: agent::TodoStatus::Pending });
         self.save_active();
-        self.event(EvKind::Plan, format!("додано в план: {text}"));
+        self.event(EvKind::Plan, lf!("added to plan: {text}", "додано в план: {text}"));
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -1156,7 +1157,7 @@ impl DamaskApp {
         }
         if enter_ctrl && !self.is_running() {
             self.ui.autonomous = !self.ui.autonomous;
-            self.toast(if self.ui.autonomous { "Автономно: увімкнено — спершу план, потім виконання" } else { "Автономно: вимкнено" });
+            self.toast(if self.ui.autonomous { l!("Autonomous: on — plan first, then execution", "Автономно: увімкнено — спершу план, потім виконання") } else { l!("Autonomous: off", "Автономно: вимкнено") });
         }
     }
 
@@ -1180,7 +1181,7 @@ fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex
         ctx.request_repaint();
     };
     if cfg.mcp_servers.iter().any(|m| m.enabled) {
-        send(AgentEvent::Status("MCP: підключення…".into()));
+        send(AgentEvent::Status(l!("MCP: connecting…", "MCP: підключення…").into()));
     }
     let has_mcp = match pool.lock() {
         Ok(mut p) => {
@@ -1229,7 +1230,15 @@ fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex
     send(AgentEvent::Finished { cancelled: cancel.load(Ordering::Relaxed) });
 }
 
-pub const NEW_SESSION: &str = "Нова сесія";
+/// Name of a fresh session in the current language.
+pub fn new_session_name() -> &'static str {
+    l!("New session", "Нова сесія")
+}
+
+/// A session still carrying a default name (any language): the first request renames it.
+pub fn is_untitled(name: &str) -> bool {
+    matches!(name, "New session" | "Нова сесія" | "Робоче") || name.starts_with("Сесія ") || name.starts_with("Session ")
+}
 
 impl eframe::App for DamaskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

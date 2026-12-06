@@ -179,11 +179,11 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, salt: u64) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(faint(if lang.is_empty() { "код" } else { lang }));
+                ui.label(faint(if lang.is_empty() { l!("code", "код") } else { lang }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let id = ui.id().with(("copy", salt));
                     let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).map(|t| ui.input(|i| i.time) - t < 1.5).unwrap_or(false);
-                    if icon(ui, if copied { "✓ скопійовано" } else { "⧉ копіювати" }, "Копіювати код").clicked() {
+                    if icon(ui, if copied { l!("✓ copied", "✓ скопійовано") } else { l!("⧉ copy", "⧉ копіювати") }, l!("Copy code", "Копіювати код")).clicked() {
                         ui.ctx().copy_text(code.to_string());
                         let now = ui.input(|i| i.time);
                         ui.ctx().data_mut(|d| d.insert_temp(id, now));

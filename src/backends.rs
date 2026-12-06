@@ -29,11 +29,11 @@ pub fn probe(b: &Backend) -> BackendStatus {
     let mut st = BackendStatus::default();
     match b.kind {
         BackendKind::App => {
-            st.detail = "застосунок".into();
+            st.detail = l!("app", "застосунок").into();
         }
         BackendKind::Ollama => {
             let Some(tags) = get_json(&format!("{base}/api/tags"), 900) else {
-                st.detail = "не запущено".into();
+                st.detail = l!("not running", "не запущено").into();
                 return st;
             };
             st.online = true;
@@ -44,7 +44,7 @@ pub fn probe(b: &Backend) -> BackendStatus {
                     .map(|a| a.iter().filter_map(|m| Some((m["name"].as_str()?.to_string(), m["size_vram"].as_u64().unwrap_or(0)))).collect())
                     .unwrap_or_default();
             }
-            st.detail = if st.loaded.is_empty() { format!("{} моделей · нічого не завантажено", st.models.len()) } else { "модель у пам'яті".into() };
+            st.detail = if st.loaded.is_empty() { lf!("{} models · nothing loaded", "{} моделей · нічого не завантажено", st.models.len()) } else { l!("model in memory", "модель у пам'яті").into() };
         }
         BackendKind::OpenAi => {
             let health = agent(900).get(&format!("{base}/health")).call();
@@ -52,13 +52,13 @@ pub fn probe(b: &Backend) -> BackendStatus {
                 Ok(_) => true,
                 // llama.cpp під час завантаження відповідає 503 — сервер живий
                 Err(ureq::Error::Status(503, _)) => {
-                    st.detail = "завантажує модель…".into();
+                    st.detail = l!("loading model…", "завантажує модель…").into();
                     true
                 }
                 Err(_) => false,
             };
             if !ok {
-                st.detail = "не запущено".into();
+                st.detail = l!("not running", "не запущено").into();
                 return st;
             }
             st.online = true;
@@ -85,7 +85,7 @@ pub fn probe(b: &Backend) -> BackendStatus {
             if st.detail.is_empty() {
                 st.detail = match st.loaded.first() {
                     Some((m, _)) => short_model(m),
-                    None => format!("онлайн · {} моделей", st.models.len()),
+                    None => lf!("online · {} models", "онлайн · {} моделей", st.models.len()),
                 };
             }
         }
@@ -114,7 +114,7 @@ pub fn probe_all(list: &[Backend]) -> Vec<BackendStatus> {
             let owner = &list[owners[0]].name;
             for &j in &group {
                 if j != owners[0] {
-                    st[j] = BackendStatus { detail: format!("не запущено · порт зайняв {owner}"), ..Default::default() };
+                    st[j] = BackendStatus { detail: lf!("not running · port taken by {owner}", "не запущено · порт зайняв {owner}"), ..Default::default() };
                 }
             }
         }
@@ -209,12 +209,12 @@ pub fn start_command(b: &Backend, preset: Option<&str>, force: bool) -> String {
 /// Запустити сервер/застосунок. Консольні — у новому видимому вікні (живі логи).
 pub fn start(b: &Backend, preset: Option<&str>, force: bool) -> Result<(), String> {
     if b.start.trim().is_empty() {
-        return Err("команда старту не задана".into());
+        return Err(l!("start command is not set", "команда старту не задана").into());
     }
     let cmd = start_command(b, preset, force);
     let title = b.name.replace('"', "");
     let line = if b.console { format!("/c start \"{title}\" cmd /k \"{cmd}\"") } else { format!("/c start \"\" {cmd}") };
-    spawn_cmd(&line, true).map_err(|e| format!("не вдалося запустити {}: {e}", b.name))
+    spawn_cmd(&line, true).map_err(|e| lf!("failed to start {}: {e}", "не вдалося запустити {}: {e}", b.name))
 }
 
 /// Зупинити: stop-скрипт (тихо) або, для Ollama, вивантажити всі моделі.
@@ -223,10 +223,10 @@ pub fn stop(b: &Backend) -> Result<String, String> {
         return ollama_unload_all(b);
     }
     if b.stop.trim().is_empty() {
-        return Err("команда зупинки не задана".into());
+        return Err(l!("stop command is not set", "команда зупинки не задана").into());
     }
     spawn_cmd(&format!("/c \"{}\"", b.stop.trim()), false)?;
-    Ok(format!("{}: зупиняю…", b.name))
+    Ok(lf!("{}: stopping…", "{}: зупиняю…", b.name))
 }
 
 fn spawn_cmd(line: &str, _visible: bool) -> Result<(), String> {
@@ -250,21 +250,21 @@ pub fn ollama_load(b: &Backend, model: &str) -> Result<String, String> {
         .post(&format!("{}/api/generate", b.url.trim_end_matches('/')))
         .send_json(json!({"model": model, "keep_alive": "30m"}))
         .map_err(|e| format!("Ollama load: {e}"))?;
-    Ok(format!("Ollama: {model} завантажено"))
+    Ok(lf!("Ollama: {model} loaded", "Ollama: {model} завантажено"))
 }
 
 /// Ollama: вивантажити всі моделі (звільнити VRAM).
 pub fn ollama_unload_all(b: &Backend) -> Result<String, String> {
     let base = b.url.trim_end_matches('/');
-    let ps = get_json(&format!("{base}/api/ps"), 3000).ok_or("Ollama не відповідає")?;
+    let ps = get_json(&format!("{base}/api/ps"), 3000).ok_or(l!("Ollama is not responding", "Ollama не відповідає"))?;
     let names: Vec<String> = ps["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(String::from)).collect();
     if names.is_empty() {
-        return Ok("Ollama: нічого не завантажено".into());
+        return Ok(l!("Ollama: nothing loaded", "Ollama: нічого не завантажено").into());
     }
     for n in &names {
         let _ = agent(30_000).post(&format!("{base}/api/generate")).send_json(json!({"model": n, "keep_alive": 0}));
     }
-    Ok(format!("Ollama: вивантажено {}", names.join(", ")))
+    Ok(lf!("Ollama: unloaded {}", "Ollama: вивантажено {}", names.join(", ")))
 }
 
 #[cfg(test)]

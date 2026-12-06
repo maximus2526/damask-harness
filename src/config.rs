@@ -29,10 +29,10 @@ impl ThinkingLevel {
     }
     pub fn label(&self) -> &'static str {
         match self {
-            ThinkingLevel::None => "без мислення",
-            ThinkingLevel::Low => "мислення: низьке",
-            ThinkingLevel::Medium => "мислення: середнє",
-            ThinkingLevel::High => "мислення: високе",
+            ThinkingLevel::None => l!("no thinking", "без мислення"),
+            ThinkingLevel::Low => l!("thinking: low", "мислення: низьке"),
+            ThinkingLevel::Medium => l!("thinking: medium", "мислення: середнє"),
+            ThinkingLevel::High => l!("thinking: high", "мислення: високе"),
         }
     }
     pub fn parse(s: &str) -> Option<ThinkingLevel> {
@@ -165,13 +165,13 @@ pub fn default_backends() -> Vec<Backend> {
             stop: format!("\"{damask}\\stop-damask.cmd\""),
             console: true,
             presets: vec![
-                p("iq4-32k", "Qwen4-35B IQ4 · 32k (швидко)", 32768),
+                p("iq4-32k", l!("Qwen4-35B IQ4 · 32k (fast)", "Qwen4-35B IQ4 · 32k (швидко)"), 32768),
                 p("iq4-64k", "Qwen4-35B IQ4 · 64k", 65536),
                 p("iq4-128k", "Qwen4-35B IQ4 · 128k (BasinKV)", 131072),
-                p("iq4-df2", "Qwen4-35B IQ4 · 32k + DFlash2 (код)", 32768),
+                p("iq4-df2", l!("Qwen4-35B IQ4 · 32k + DFlash2 (code)", "Qwen4-35B IQ4 · 32k + DFlash2 (код)"), 32768),
                 p("q4-32k", "Qwen4-35B Q4_K_XL · 32k", 32768),
                 p("abl-32k", "Qwen4-35B abliterated · 32k", 32768),
-                p("iq4-32k --vision cpu", "IQ4 · 32k + картинки (CPU, 0 VRAM)", 32768),
+                p("iq4-32k --vision cpu", l!("IQ4 · 32k + images (CPU, 0 VRAM)", "IQ4 · 32k + картинки (CPU, 0 VRAM)"), 32768),
             ],
         },
         Backend {
@@ -182,7 +182,7 @@ pub fn default_backends() -> Vec<Backend> {
             stop: "\"D:\\PolyStrata\\win\\stop-polystrata.cmd\"".into(),
             console: true,
             presets: vec![
-                p("lfm32", "LFM2.5-24B · 32k (найшвидше)", 32768),
+                p("lfm32", l!("LFM2.5-24B · 32k (fastest)", "LFM2.5-24B · 32k (найшвидше)"), 32768),
                 p("lfm64", "LFM2.5-24B · 64k", 65536),
                 p("lfm128", "LFM2.5-24B · 128k", 131072),
                 p("qwen32", "Qwen3.6-35B · 32k", 32768),
@@ -263,11 +263,13 @@ pub struct UiPrefs {
     pub auto_panel: bool,
     /// Показувати хід міркувань моделі в чаті (згорнуто).
     pub show_thinking: bool,
+    /// Interface language: "en" (default) or "uk".
+    pub lang: String,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        UiPrefs { scale: 1.0, auto_connect: true, status_monitor: true, auto_panel: true, show_thinking: true }
+        UiPrefs { scale: 1.0, auto_connect: true, status_monitor: true, auto_panel: true, show_thinking: true, lang: "en".into() }
     }
 }
 
@@ -333,7 +335,7 @@ impl Default for Config {
             web_tool: false,
             mcp_servers: Vec::new(),
             backends: default_backends(),
-            sessions: vec![Session::new(1, "Нова сесія", "local-model")],
+            sessions: vec![Session::new(1, crate::l!("New session", "Нова сесія"), "local-model")],
             active: 0,
             show_right: false,
             ui: UiPrefs::default(),
@@ -440,7 +442,7 @@ pub fn strip_bom(t: &str) -> &str {
 }
 
 fn default_session_name() -> String {
-    "Сесія".into()
+    l!("Session", "Сесія").into()
 }
 
 /// Зберегти копію пошкодженого файлу поруч (config.json → config.json.bak-<час>), щоб не втратити дані.
@@ -571,9 +573,10 @@ impl Config {
                 Err(e) => {
                     // не перезаписуємо мовчки: копія поруч і попередження в UI
                     let bak = backup_corrupt(&path);
-                    warn(format!(
+                    warn(lf!(
+                        "config.json is corrupted ({e}). Backup saved: {}. Default settings loaded.",
                         "config.json пошкоджено ({e}). Копію збережено: {}. Завантажено стандартні налаштування.",
-                        bak.map(|b| b.display().to_string()).unwrap_or_else(|| "не вдалося".into())
+                        bak.map(|b| b.display().to_string()).unwrap_or_else(|| l!("failed", "не вдалося").into())
                     ));
                     let mut c = Config::default();
                     // повернути сесії з файлів, щоб історія не зникла зі списку
@@ -582,6 +585,8 @@ impl Config {
                 }
             },
         };
+        // мова — до попереджень нижче, щоб вони були мовою інтерфейсу
+        crate::i18n::set(crate::i18n::Lang::from_code(&cfg.ui.lang));
         let mut migrated = false;
         for s in &mut cfg.sessions {
             if s.history.is_empty() {
@@ -594,7 +599,7 @@ impl Config {
                         }
                         Err(e) => {
                             let bak = backup_corrupt(&sp);
-                            warn(format!("Сесію «{}» не вдалося прочитати ({e}); копія: {}", s.name, bak.map(|b| b.display().to_string()).unwrap_or_default()));
+                            warn(lf!("Could not read session “{}” ({e}); backup: {}", "Сесію «{}» не вдалося прочитати ({e}); копія: {}", s.name, bak.map(|b| b.display().to_string()).unwrap_or_default()));
                         }
                     }
                 }
@@ -624,7 +629,7 @@ impl Config {
             return;
         }
         let model = self.sessions.first().map(|s| s.model.clone()).unwrap_or_default();
-        self.sessions = ids.iter().map(|&id| Session::new(id, &format!("Відновлена сесія {id}"), &model)).collect();
+        self.sessions = ids.iter().map(|&id| Session::new(id, &lf!("Restored session {id}", "Відновлена сесія {id}"), &model)).collect();
         self.last_id = *ids.last().unwrap_or(&1);
         self.active = 0;
     }

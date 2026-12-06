@@ -51,7 +51,7 @@ pub fn candidates(cfg: &Config) -> Vec<Candidate> {
     }
     let cur = norm(&cfg.api.base_url);
     if !out.iter().any(|c| c.base == cur) {
-        out.insert(0, Candidate { name: "поточний".into(), base: cur });
+        out.insert(0, Candidate { name: l!("current", "поточний").into(), base: cur });
     }
     out
 }

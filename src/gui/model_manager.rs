@@ -103,11 +103,11 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
                 if let Some((m, _)) = app.mm.manifest.clone() {
                     let target = PathBuf::from(app.mm.engine_target.trim());
                     register_engine(app, &m.engine, &target);
-                    app.toast("✓ Damask Engine встановлено");
+                    app.toast(l!("✓ Damask Engine installed", "✓ Damask Engine встановлено"));
                     reload(app);
                 }
             } else {
-                app.toast("✓ Модель завантажено — запусти її на панелі «Система»");
+                app.toast(l!("✓ Model downloaded — start it in the System panel", "✓ Модель завантажено — запусти її на панелі «Система»"));
                 app.refresh_backends(true);
             }
             app.mm.scanned = None;
@@ -117,10 +117,10 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(300));
     }
     let Some((m, src)) = app.mm.manifest.clone() else {
-        if super::dialogs::modal_pub(ctx, "models", "Моделі", 600.0, |ui| {
+        if super::dialogs::modal_pub(ctx, "models", l!("Models", "Моделі"), 600.0, |ui| {
             ui.horizontal(|ui| {
                 spinner(ui);
-                ui.label(dim("Читаю список моделей, які підтримує Damask Engine…"));
+                ui.label(dim(l!("Loading the list of models supported by Damask Engine…", "Читаю список моделей, які підтримує Damask Engine…")));
             });
         }) {
             app.ui.models = false;
@@ -138,7 +138,7 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
         app.mm.engine_target = format!("{home}\\Damask-Engine");
     }
     let engine_ok = root.as_deref().map(|r| models::engine_installed(&m.engine, r)).unwrap_or(false);
-    let close = super::dialogs::modal_pub(ctx, "models", "Моделі", 600.0, |ui| {
+    let close = super::dialogs::modal_pub(ctx, "models", l!("Models", "Моделі"), 600.0, |ui| {
         // Area не дає висоти наперед — задаємо її явно, інакше прокрутка схлопується до рядка
         let h = (ctx.screen_rect().height() - 150.0).clamp(220.0, 680.0);
         let mut sa = egui::ScrollArea::vertical().id_salt("models_scroll").min_scrolled_height(h).max_height(h).auto_shrink([false, true]);
@@ -160,37 +160,37 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
             engine_card(app, ui, &m, root.as_deref(), engine_ok);
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.label(bold("Qwen4 для Damask Engine", 13.5));
+                ui.label(bold(l!("Qwen4 for Damask Engine", "Qwen4 для Damask Engine"), 13.5));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ghost(ui, RichText::new("⟳").color(DIM), "Перечитати список моделей").clicked() {
+                    if ghost(ui, RichText::new("⟳").color(DIM), l!("Reload model list", "Перечитати список моделей")).clicked() {
                         reload(app);
                     }
                 });
             });
-            ui.label(faint("Лише варіанти, які рушій уміє запускати. Сірі — уже на диску."));
+            ui.label(faint(l!("Only variants the engine can run. Greyed out — already on disk.", "Лише варіанти, які рушій уміє запускати. Сірі — уже на диску.")));
             ui.add_space(6.0);
             for e in m.models.iter().filter(|e| !e.is_addon()) {
                 model_row(app, ui, e, &dl_root);
             }
             ui.add_space(10.0);
-            ui.label(bold("Додатки", 13.0));
+            ui.label(bold(l!("Add-ons", "Додатки"), 13.0));
             ui.add_space(4.0);
             for e in m.models.iter().filter(|e| e.is_addon()) {
                 model_row(app, ui, e, &dl_root);
             }
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                let free = models::free_space(&dl_root).map(|f| format!(" · вільно {}", models::fmt_size(f))).unwrap_or_default();
-                ui.label(faint(format!("Тека моделей: {}{free}", dl_root.display())));
-                if ghost(ui, RichText::new("📁").color(DIM), "Відкрити теку").clicked() {
+                let free = models::free_space(&dl_root).map(|f| lf!(" · {} free", " · вільно {}", models::fmt_size(f))).unwrap_or_default();
+                ui.label(faint(lf!("Models folder: {}{free}", "Тека моделей: {}{free}", dl_root.display())));
+                if ghost(ui, RichText::new("📁").color(DIM), l!("Open folder", "Відкрити теку")).clicked() {
                     let _ = std::fs::create_dir_all(&dl_root);
                     super::open_path(&dl_root);
                 }
             });
             let src_text = match &src {
-                Source::Engine(p) => format!("Список: {}", p.display()),
-                Source::GitHub => "Список: models.json з GitHub (рушій ще не встановлено)".to_string(),
-                Source::Builtin => "Список: вбудований (GitHub недоступний)".to_string(),
+                Source::Engine(p) => lf!("List: {}", "Список: {}", p.display()),
+                Source::GitHub => l!("List: models.json from GitHub (engine not installed yet)", "Список: models.json з GitHub (рушій ще не встановлено)").to_string(),
+                Source::Builtin => l!("List: built-in (GitHub unavailable)", "Список: вбудований (GitHub недоступний)").to_string(),
             };
             ui.label(faint(src_text));
         });
@@ -213,8 +213,8 @@ fn engine_card(app: &mut DamaskApp, ui: &mut egui::Ui, m: &Manifest, root: Optio
             ui.horizontal(|ui| {
                 mascot(ui, 30.0, if job.is_some() { Mood::Running } else if installed { Mood::Idle } else { Mood::Asking }, "");
                 ui.vertical(|ui| {
-                    ui.label(bold(&m.engine.name, 14.0));
-                    ui.label(faint("Рушій Qwen4-35B для 12 ГБ VRAM: 134–159 т/с, API на 127.0.0.1:8080"));
+                    ui.label(bold(m.engine.display_name(), 14.0));
+                    ui.label(faint(l!("Qwen4-35B engine for 12 GB VRAM: 134–159 tok/s, API at 127.0.0.1:8080", "Рушій Qwen4-35B для 12 ГБ VRAM: 134–159 т/с, API на 127.0.0.1:8080")));
                 });
             });
             ui.add_space(6.0);
@@ -223,29 +223,29 @@ fn engine_card(app: &mut DamaskApp, ui: &mut egui::Ui, m: &Manifest, root: Optio
                 progress_line(ui, &p, &j);
                 if let Some(e) = &p.error {
                     ui.label(RichText::new(e).size(12.0).color(RED));
-                    if chip(ui, "↻ Спробувати ще раз", false).clicked() {
+                    if chip(ui, l!("↻ Try again", "↻ Спробувати ще раз"), false).clicked() {
                         app.mm.jobs.remove("engine");
                     }
                 }
             } else if installed {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("✓ Встановлено").size(12.5).color(GREEN));
+                    ui.label(RichText::new(l!("✓ Installed", "✓ Встановлено")).size(12.5).color(GREEN));
                     if let Some(r) = root {
                         ui.label(faint(r.display().to_string()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if chip(ui, "📁 Тека", false).clicked() {
+                            if chip(ui, l!("📁 Folder", "📁 Тека"), false).clicked() {
                                 super::open_path(r);
                             }
                         });
                     }
                 });
             } else {
-                ui.label(dim("Спершу встановимо рушій: код з GitHub і готовий strata-poly.exe з релізу."));
+                ui.label(dim(l!("First, install the engine: code from GitHub and a prebuilt strata-poly.exe from the release.", "Спершу встановимо рушій: код з GitHub і готовий strata-poly.exe з релізу.")));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let w = ui.available_width() - 40.0;
-                    ui.add(egui::TextEdit::singleline(&mut app.mm.engine_target).desired_width(w).hint_text("Тека для рушія"));
-                    if ghost(ui, RichText::new("📁").color(DIM), "Вибрати теку").clicked() {
+                    ui.add(egui::TextEdit::singleline(&mut app.mm.engine_target).desired_width(w).hint_text(l!("Engine folder", "Тека для рушія")));
+                    if ghost(ui, RichText::new("📁").color(DIM), l!("Choose folder", "Вибрати теку")).clicked() {
                         if let Some(d) = rfd::FileDialog::new().pick_folder() {
                             app.mm.engine_target = d.join("Damask-Engine").display().to_string();
                         }
@@ -253,12 +253,12 @@ fn engine_card(app: &mut DamaskApp, ui: &mut egui::Ui, m: &Manifest, root: Optio
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if primary(ui, "⬇ Встановити Damask Engine").clicked() {
+                    if primary(ui, l!("⬇ Install Damask Engine", "⬇ Встановити Damask Engine")).clicked() {
                         let target = PathBuf::from(app.mm.engine_target.trim());
                         app.mm.jobs.insert("engine".into(), models::start_engine_install(&m.engine, &target));
                     }
                 });
-                ui.label(faint("Потрібні Git for Windows і Python 3.11 (сервер рушія — terminal\\serve)."));
+                ui.label(faint(l!("Requires Git for Windows and Python 3.11 (engine server — terminal\\serve).", "Потрібні Git for Windows і Python 3.11 (сервер рушія — terminal\\serve).")));
             }
         });
 }
@@ -269,19 +269,19 @@ fn progress_line(ui: &mut egui::Ui, p: &models::Progress, j: &Job) {
     ui.horizontal(|ui| {
         let mut t = p.stage.clone();
         if p.total > 0 {
-            t = format!("{} з {}", models::fmt_size(p.done), models::fmt_size(p.total));
+            t = lf!("{} of {}", "{} з {}", models::fmt_size(p.done), models::fmt_size(p.total));
             if p.speed > 0.0 {
-                t.push_str(&format!(" · {:.1} МБ/с", p.speed / 1_048_576.0));
+                t.push_str(&lf!(" · {:.1} MB/s", " · {:.1} МБ/с", p.speed / 1_048_576.0));
                 let left = (p.total.saturating_sub(p.done)) as f64 / p.speed;
                 if left.is_finite() && left > 1.0 {
-                    t.push_str(&format!(" · ще {}", fmt_dur(left as u64)));
+                    t.push_str(&lf!(" · {} left", " · ще {}", fmt_dur(left as u64)));
                 }
             }
         }
         ui.label(RichText::new(t).size(11.5).color(DIM));
         if !p.finished {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ghost(ui, RichText::new("✕ Скасувати").color(DIM), "Зупинити (вже завантажене збережеться — можна докачати)").clicked() {
+                if ghost(ui, RichText::new(l!("✕ Cancel", "✕ Скасувати")).color(DIM), l!("Stop (what is already downloaded is kept — you can resume)", "Зупинити (вже завантажене збережеться — можна докачати)")).clicked() {
                     j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             });
@@ -304,9 +304,9 @@ fn model_row(app: &mut DamaskApp, ui: &mut egui::Ui, e: &ModelEntry, dl_root: &s
         ui.set_width(ui.available_width());
         let tx = if installed { FAINT } else { TX };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&e.name).size(13.0).color(tx).family(bold_family()));
+            ui.label(RichText::new(e.display_name()).size(13.0).color(tx).family(bold_family()));
             if e.recommended {
-                badge(ui, "рекомендовано", if installed { FAINT } else { ACC });
+                badge(ui, l!("recommended", "рекомендовано"), if installed { FAINT } else { ACC });
             }
             if e.uncensored {
                 badge(ui, "uncensored", if installed { FAINT } else { RED });
@@ -315,8 +315,8 @@ fn model_row(app: &mut DamaskApp, ui: &mut egui::Ui, e: &ModelEntry, dl_root: &s
                 ui.label(faint(models::fmt_size(e.total())));
             });
         });
-        if !e.note.is_empty() {
-            ui.label(RichText::new(&e.note).size(12.0).color(if installed { FAINT } else { DIM }));
+        if !e.display_note().is_empty() {
+            ui.label(RichText::new(e.display_note()).size(12.0).color(if installed { FAINT } else { DIM }));
         }
         ui.add_space(4.0);
         if let Some(j) = &job {
@@ -324,11 +324,11 @@ fn model_row(app: &mut DamaskApp, ui: &mut egui::Ui, e: &ModelEntry, dl_root: &s
             progress_line(ui, &p, j);
             if let Some(err) = &p.error {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(err).size(12.0).color(if err == "скасовано" { DIM } else { RED }));
-                    if chip(ui, "⬇ Докачати", false).clicked() {
+                    ui.label(RichText::new(err).size(12.0).color(if err == "скасовано" || err == "cancelled" || err == "canceled" { DIM } else { RED }));
+                    if chip(ui, l!("⬇ Resume", "⬇ Докачати"), false).clicked() {
                         app.mm.jobs.insert(e.id.clone(), models::start_download(e, dl_root));
                     }
-                    if ghost(ui, RichText::new("Закрити").color(DIM), "").clicked() {
+                    if ghost(ui, RichText::new(l!("Close", "Закрити")).color(DIM), "").clicked() {
                         app.mm.jobs.remove(&e.id);
                         app.mm.scanned = None;
                     }
@@ -338,30 +338,30 @@ fn model_row(app: &mut DamaskApp, ui: &mut egui::Ui, e: &ModelEntry, dl_root: &s
         }
         ui.horizontal(|ui| match &disk {
             Disk::Installed(dir) => {
-                ui.label(RichText::new("✓ Завантажено").size(12.0).color(FAINT)).on_hover_text(dir.display().to_string());
+                ui.label(RichText::new(l!("✓ Downloaded", "✓ Завантажено")).size(12.0).color(FAINT)).on_hover_text(dir.display().to_string());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if app.mm.confirm_delete.as_deref() == Some(e.id.as_str()) {
-                        if paint_btn(ui, RichText::new("Видалити").size(12.5).color(TX), TX, Some(Color32::from_rgb(0x5a, 0x24, 0x30)), Color32::from_rgb(0x70, 0x2c, 0x3a), Stroke::NONE, 8.0, 0.0).clicked() {
+                        if paint_btn(ui, RichText::new(l!("Delete", "Видалити")).size(12.5).color(TX), TX, Some(Color32::from_rgb(0x5a, 0x24, 0x30)), Color32::from_rgb(0x70, 0x2c, 0x3a), Stroke::NONE, 8.0, 0.0).clicked() {
                             match models::delete(e, dir) {
-                                Ok(freed) => app.toast(format!("🗑 Видалено · звільнено {}", models::fmt_size(freed))),
-                                Err(err) => app.toast(format!("Не вдалося видалити: {err}")),
+                                Ok(freed) => app.toast(lf!("🗑 Deleted · {} freed", "🗑 Видалено · звільнено {}", models::fmt_size(freed))),
+                                Err(err) => app.toast(lf!("Could not delete: {err}", "Не вдалося видалити: {err}")),
                             }
                             app.mm.confirm_delete = None;
                             app.mm.scanned = None;
                         }
-                        if ghost(ui, RichText::new("Скасувати").color(DIM), "").clicked() {
+                        if ghost(ui, RichText::new(l!("Cancel", "Скасувати")).color(DIM), "").clicked() {
                             app.mm.confirm_delete = None;
                         }
-                        ui.label(RichText::new(format!("Назавжди видалити {} з диска?", models::fmt_size(e.total()))).size(12.0).color(RED));
-                    } else if ghost(ui, RichText::new("🗑 Видалити").color(DIM), &format!("Видалити файли моделі з {}", dir.display())).clicked() {
+                        ui.label(RichText::new(lf!("Permanently delete {} from disk?", "Назавжди видалити {} з диска?", models::fmt_size(e.total()))).size(12.0).color(RED));
+                    } else if ghost(ui, RichText::new(l!("🗑 Delete", "🗑 Видалити")).color(DIM), &lf!("Delete model files from {}", "Видалити файли моделі з {}", dir.display())).clicked() {
                         app.mm.confirm_delete = Some(e.id.clone());
                     }
                 });
             }
             Disk::Partial(dir, have) => {
-                ui.label(faint(format!("недокачано: {} з {}", models::fmt_size(*have), models::fmt_size(e.total()))));
+                ui.label(faint(lf!("partially downloaded: {} of {}", "недокачано: {} з {}", models::fmt_size(*have), models::fmt_size(e.total()))));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary(ui, "⬇ Докачати").clicked() {
+                    if primary(ui, l!("⬇ Resume", "⬇ Докачати")).clicked() {
                         let root = dir.ancestors().nth(e.dir.split(['\\', '/']).count()).map(|p| p.to_path_buf()).unwrap_or_else(|| dl_root.to_path_buf());
                         app.mm.jobs.insert(e.id.clone(), models::start_download(e, &root));
                     }
@@ -369,13 +369,13 @@ fn model_row(app: &mut DamaskApp, ui: &mut egui::Ui, e: &ModelEntry, dl_root: &s
             }
             Disk::Missing => {
                 if !e.presets.is_empty() {
-                    ui.label(faint(format!("пресети: {}", e.presets.join(", "))));
+                    ui.label(faint(lf!("presets: {}", "пресети: {}", e.presets.join(", "))));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let enough = models::free_space(dl_root).map(|f| f > e.total()).unwrap_or(true);
-                    let r = ui.add_enabled_ui(enough, |ui| primary(ui, "⬇ Завантажити")).inner;
+                    let r = ui.add_enabled_ui(enough, |ui| primary(ui, l!("⬇ Download", "⬇ Завантажити"))).inner;
                     if !enough {
-                        r.on_disabled_hover_text("Недостатньо місця на диску");
+                        r.on_disabled_hover_text(l!("Not enough disk space", "Недостатньо місця на диску"));
                     } else if r.clicked() {
                         app.mm.jobs.insert(e.id.clone(), models::start_download(e, dl_root));
                     }

@@ -27,6 +27,8 @@ pub struct Manifest {
 #[derive(Deserialize, Clone, Debug)]
 pub struct EngineInfo {
     pub name: String,
+    #[serde(default)]
+    pub name_uk: String,
     pub repo: String,
     #[serde(default)]
     pub exe_url: String,
@@ -43,7 +45,11 @@ pub struct ModelEntry {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub name_uk: String,
+    #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub note_uk: String,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -70,12 +76,39 @@ impl ModelEntry {
     pub fn is_addon(&self) -> bool {
         self.kind == "addon"
     }
+    /// Name in the current UI language (`name_uk` when Ukrainian and present).
+    pub fn display_name(&self) -> &str {
+        if crate::i18n::is_uk() && !self.name_uk.is_empty() {
+            &self.name_uk
+        } else {
+            &self.name
+        }
+    }
+    /// Note in the current UI language (`note_uk` when Ukrainian and present).
+    pub fn display_note(&self) -> &str {
+        if crate::i18n::is_uk() && !self.note_uk.is_empty() {
+            &self.note_uk
+        } else {
+            &self.note
+        }
+    }
+}
+
+impl EngineInfo {
+    /// Name in the current UI language (`name_uk` when Ukrainian and present).
+    pub fn display_name(&self) -> &str {
+        if crate::i18n::is_uk() && !self.name_uk.is_empty() {
+            &self.name_uk
+        } else {
+            &self.name
+        }
+    }
 }
 
 pub fn parse(text: &str) -> Result<Manifest, String> {
     let m: Manifest = serde_json::from_str(crate::config::strip_bom(text)).map_err(|e| e.to_string())?;
     if m.models.is_empty() {
-        return Err("у маніфесті нема моделей".into());
+        return Err(l!("the manifest has no models", "у маніфесті нема моделей").into());
     }
     Ok(m)
 }
@@ -246,7 +279,7 @@ fn fetch(url: &str, dest: &Path, size: u64, job: &Job, base: u64) -> Result<(), 
         return Ok(());
     }
     if let Some(dir) = dest.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("не вдалося створити {}: {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| lf!("could not create {}: {e}", "не вдалося створити {}: {e}", dir.display()))?;
     }
     let part = part_path(dest);
     let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -257,7 +290,7 @@ fn fetch(url: &str, dest: &Path, size: u64, job: &Job, base: u64) -> Result<(), 
     if have > 0 {
         req = req.set("Range", &format!("bytes={have}-"));
     }
-    let resp = req.call().map_err(|e| format!("завантаження {}: {e}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))?;
+    let resp = req.call().map_err(|e| lf!("download {}: {e}", "завантаження {}: {e}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))?;
     // сервер ігнорує Range — починаємо з нуля
     if resp.status() != 206 {
         have = 0;
@@ -270,13 +303,13 @@ fn fetch(url: &str, dest: &Path, size: u64, job: &Job, base: u64) -> Result<(), 
     loop {
         if job.cancel.load(Ordering::Relaxed) {
             let _ = out.flush();
-            return Err("скасовано".into());
+            return Err(l!("cancelled", "скасовано").into());
         }
-        let n = reader.read(&mut buf).map_err(|e| format!("обрив з'єднання: {e} — натисни ще раз, щоб докачати"))?;
+        let n = reader.read(&mut buf).map_err(|e| lf!("connection lost: {e} — click again to resume", "обрив з'єднання: {e} — натисни ще раз, щоб докачати"))?;
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n]).map_err(|e| format!("запис на диск: {e}"))?;
+        out.write_all(&buf[..n]).map_err(|e| lf!("disk write: {e}", "запис на диск: {e}"))?;
         got += n as u64;
         let dt = t0.elapsed().as_secs_f64();
         if dt >= 0.5 {
@@ -290,7 +323,7 @@ fn fetch(url: &str, dest: &Path, size: u64, job: &Job, base: u64) -> Result<(), 
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
     if size > 0 && got != size {
-        return Err(format!("файл неповний ({got} з {size} байт) — натисни ще раз, щоб докачати"));
+        return Err(lf!("file is incomplete ({got} of {size} bytes) — click again to resume", "файл неповний ({got} з {size} байт) — натисни ще раз, щоб докачати"));
     }
     fs::rename(&part, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(())
@@ -298,13 +331,13 @@ fn fetch(url: &str, dest: &Path, size: u64, job: &Job, base: u64) -> Result<(), 
 
 /// Запустити завантаження моделі у фоні.
 pub fn start_download(e: &ModelEntry, root: &Path) -> Job {
-    let job = Job::new(e.total(), "завантаження");
+    let job = Job::new(e.total(), l!("downloading", "завантаження"));
     let (e, dir, j) = (e.clone(), root.join(&e.dir), job.clone());
     std::thread::spawn(move || {
         let mut base = 0;
         let mut res = Ok(());
         for f in &e.files {
-            j.set(|p| p.stage = format!("завантаження {}", f.name));
+            j.set(|p| p.stage = lf!("downloading {}", "завантаження {}", f.name));
             if let Err(err) = fetch(&f.url, &dir.join(&f.name), f.size, &j, base) {
                 res = Err(err);
                 break;
@@ -314,7 +347,7 @@ pub fn start_download(e: &ModelEntry, root: &Path) -> Job {
         j.set(|p| {
             p.finished = true;
             p.error = res.err();
-            p.stage = if p.error.is_none() { "готово".into() } else { "зупинено".into() };
+            p.stage = if p.error.is_none() { l!("done", "готово").into() } else { l!("stopped", "зупинено").into() };
         });
     });
     job
@@ -322,14 +355,14 @@ pub fn start_download(e: &ModelEntry, root: &Path) -> Job {
 
 /// Встановити рушій: git clone (або zip-архів, якщо git нема) + exe з релізу.
 pub fn start_engine_install(info: &EngineInfo, target: &Path) -> Job {
-    let job = Job::new(0, "клоную репозиторій…");
+    let job = Job::new(0, l!("cloning repository…", "клоную репозиторій…"));
     let (info, target, j) = (info.clone(), target.to_path_buf(), job.clone());
     std::thread::spawn(move || {
         let res = install_engine(&info, &target, &j);
         j.set(|p| {
             p.finished = true;
             p.error = res.err();
-            p.stage = if p.error.is_none() { "встановлено".into() } else { "помилка".into() };
+            p.stage = if p.error.is_none() { l!("installed", "встановлено").into() } else { l!("error", "помилка").into() };
         });
     });
     job
@@ -339,7 +372,7 @@ fn install_engine(info: &EngineInfo, target: &Path, job: &Job) -> Result<(), Str
     let has_repo = target.join(".git").is_dir() || target.join(&info.start).is_file();
     if !has_repo {
         if target.exists() && fs::read_dir(target).map(|mut d| d.next().is_some()).unwrap_or(false) {
-            return Err(format!("тека {} не порожня — вибери іншу", target.display()));
+            return Err(lf!("folder {} is not empty — choose another one", "тека {} не порожня — вибери іншу", target.display()));
         }
         let mut cmd = std::process::Command::new("git");
         cmd.args(["clone", "--depth", "1", &info.repo]).arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
@@ -348,7 +381,7 @@ fn install_engine(info: &EngineInfo, target: &Path, job: &Job) -> Result<(), Str
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(crate::tools::CREATE_NO_WINDOW);
         }
-        let out = cmd.output().map_err(|e| format!("git не знайдено ({e}). Встанови Git for Windows і спробуй ще раз."))?;
+        let out = cmd.output().map_err(|e| lf!("git not found ({e}). Install Git for Windows and try again.", "git не знайдено ({e}). Встанови Git for Windows і спробуй ще раз."))?;
         if !out.status.success() {
             return Err(format!("git clone: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
@@ -356,7 +389,7 @@ fn install_engine(info: &EngineInfo, target: &Path, job: &Job) -> Result<(), Str
     if !info.exe_url.is_empty() && !info.exe_path.is_empty() {
         let exe = target.join(info.exe_path.replace('/', "\\"));
         if !exe.is_file() {
-            job.set(|p| p.stage = "завантажую strata-poly.exe…".into());
+            job.set(|p| p.stage = l!("downloading strata-poly.exe…", "завантажую strata-poly.exe…").into());
             let size = http().head(&info.exe_url).call().ok().and_then(|r| r.header("Content-Length").and_then(|v| v.parse().ok())).unwrap_or(0);
             job.set(|p| p.total = size);
             fetch(&info.exe_url, &exe, size, job, 0)?;
@@ -395,9 +428,9 @@ pub fn free_space(path: &Path) -> Option<u64> {
 pub fn fmt_size(b: u64) -> String {
     let g = b as f64 / 1_073_741_824.0;
     if g >= 1.0 {
-        format!("{g:.1} ГБ")
+        lf!("{g:.1} GB", "{g:.1} ГБ")
     } else {
-        format!("{:.0} МБ", b as f64 / 1_048_576.0)
+        lf!("{:.0} MB", "{:.0} МБ", b as f64 / 1_048_576.0)
     }
 }
 
