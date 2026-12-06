@@ -107,10 +107,25 @@ impl EngineInfo {
 
 pub fn parse(text: &str) -> Result<Manifest, String> {
     let m: Manifest = serde_json::from_str(crate::config::strip_bom(text)).map_err(|e| e.to_string())?;
+    let mut m = m;
+    // шляхи з маніфесту (він з мережі чи з теки рушія) мають лишатися всередині теки моделей / рушія
+    for p in [&m.engine.exe_path, &m.engine.start, &m.engine.stop] {
+        if !p.is_empty() && !inner_path(p) {
+            return Err(lf!("unsafe engine path in the manifest: {p}", "небезпечний шлях рушія в маніфесті: {p}"));
+        }
+    }
+    m.models.retain(|e| inner_path(&e.dir) && e.files.iter().all(|f| inner_path(&f.name)));
     if m.models.is_empty() {
         return Err(l!("the manifest has no models", "у маніфесті нема моделей").into());
     }
     Ok(m)
+}
+
+/// Відносний шлях без «..», кореня й диска (`qwen4-abliterated\UD-IQ4_XS`, `bin/strata-poly.exe`).
+fn inner_path(p: &str) -> bool {
+    use std::path::Component;
+    let comps: Vec<Component> = Path::new(p).components().collect();
+    !comps.is_empty() && !p.contains(':') && comps.iter().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// Звідки взято маніфест (для підпису в UI).
@@ -226,7 +241,9 @@ pub fn delete(e: &ModelEntry, dir: &Path) -> Result<u64, String> {
         }
     }
     let _ = fs::remove_dir(dir);
-    let nested = e.dir.contains(['\\', '/']);
+    // лише коли модель лежить у своїй теці `<корінь>\<a>\<b>`; знайдена в сусідній теці (`<корінь>\<x>`)
+    // має батьком саму теку моделей — її не чіпаємо
+    let nested = e.dir.contains(['\\', '/']) && dir.ends_with(Path::new(&e.dir));
     if let Some(parent) = dir.parent().filter(|_| nested) {
         // «qwen4-abliterated\UD-IQ4_XS» — прибрати й порожню батьківську теку (але не саму теку моделей)
         if fs::read_dir(parent).map(|mut d| d.next().is_none()).unwrap_or(false) {
@@ -252,11 +269,13 @@ pub struct Progress {
 pub struct Job {
     pub progress: Arc<Mutex<Progress>>,
     pub cancel: Arc<AtomicBool>,
+    /// Тека моделей, у яку качає задача (для «Докачати» після помилки); для рушія — тека встановлення.
+    pub root: PathBuf,
 }
 
 impl Job {
-    fn new(total: u64, stage: &str) -> Job {
-        Job { progress: Arc::new(Mutex::new(Progress { total, stage: stage.into(), ..Default::default() })), cancel: Arc::new(AtomicBool::new(false)) }
+    fn new(total: u64, stage: &str, root: &Path) -> Job {
+        Job { progress: Arc::new(Mutex::new(Progress { total, stage: stage.into(), ..Default::default() })), cancel: Arc::new(AtomicBool::new(false)), root: root.to_path_buf() }
     }
     pub fn snap(&self) -> Progress {
         self.progress.lock().map(|p| p.clone()).unwrap_or_default()
@@ -286,11 +305,27 @@ fn fetch(url: &str, dest: &Path, size: u64, job: &Job, base: u64) -> Result<(), 
     if size > 0 && have > size {
         have = 0;
     }
+    // .part уже повний (скасовано після останнього шматка, rename не вдався, процес убито до rename):
+    // запит «Range: bytes=<size>-» отримав би 416 і докачка ніколи б не завершилась
+    if size > 0 && have == size {
+        finish_part(&part, dest)?;
+        job.set(|p| p.done = base + size);
+        return Ok(());
+    }
     let mut req = http().get(url);
     if have > 0 {
         req = req.set("Range", &format!("bytes={have}-"));
     }
-    let resp = req.call().map_err(|e| lf!("download {}: {e}", "завантаження {}: {e}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))?;
+    let resp = match req.call() {
+        Ok(r) => r,
+        // розмір невідомий (size = 0), а в .part уже весь файл: сервер каже «bytes */<have>»
+        Err(ureq::Error::Status(416, r)) if size == 0 && have > 0 && range_total(r.header("Content-Range")) == Some(have) => {
+            finish_part(&part, dest)?;
+            job.set(|p| p.done = base + have);
+            return Ok(());
+        }
+        Err(e) => return Err(lf!("download {}: {e}", "завантаження {}: {e}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())),
+    };
     // сервер ігнорує Range — починаємо з нуля
     if resp.status() != 206 {
         have = 0;
@@ -322,16 +357,32 @@ fn fetch(url: &str, dest: &Path, size: u64, job: &Job, base: u64) -> Result<(), 
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
+    if size > 0 && got > size {
+        // сервер віддав більше, ніж каже маніфест: докачка тут не допоможе (наступна спроба почне з нуля)
+        return Err(lf!(
+            "file is larger than the model list says ({got} > {size} bytes) — the list may be outdated: reload it",
+            "файл більший, ніж у списку моделей ({got} > {size} байт) — список, мабуть, застарів: перечитай його"
+        ));
+    }
     if size > 0 && got != size {
         return Err(lf!("file is incomplete ({got} of {size} bytes) — click again to resume", "файл неповний ({got} з {size} байт) — натисни ще раз, щоб докачати"));
     }
-    fs::rename(&part, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(())
+    finish_part(&part, dest)
+}
+
+/// Перейменувати повний `.part` у сам файл.
+fn finish_part(part: &Path, dest: &Path) -> Result<(), String> {
+    fs::rename(part, dest).map_err(|e| format!("{}: {e}", dest.display()))
+}
+
+/// Повний розмір з `Content-Range` («bytes 0-9/100» або «bytes */100»).
+fn range_total(h: Option<&str>) -> Option<u64> {
+    h?.rsplit('/').next()?.trim().parse().ok()
 }
 
 /// Запустити завантаження моделі у фоні.
 pub fn start_download(e: &ModelEntry, root: &Path) -> Job {
-    let job = Job::new(e.total(), l!("downloading", "завантаження"));
+    let job = Job::new(e.total(), l!("downloading", "завантаження"), root);
     let (e, dir, j) = (e.clone(), root.join(&e.dir), job.clone());
     std::thread::spawn(move || {
         let mut base = 0;
@@ -355,7 +406,7 @@ pub fn start_download(e: &ModelEntry, root: &Path) -> Job {
 
 /// Встановити рушій: git clone (або zip-архів, якщо git нема) + exe з релізу.
 pub fn start_engine_install(info: &EngineInfo, target: &Path) -> Job {
-    let job = Job::new(0, l!("cloning repository…", "клоную репозиторій…"));
+    let job = Job::new(0, l!("cloning repository…", "клоную репозиторій…"), target);
     let (info, target, j) = (info.clone(), target.to_path_buf(), job.clone());
     std::thread::spawn(move || {
         let res = install_engine(&info, &target, &j);
@@ -478,6 +529,74 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn complete_part_is_finished_without_request() {
+        let root = std::env::temp_dir().join(format!("dmk-part-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("f.bin");
+        fs::write(part_path(&dest), b"0123456789").unwrap();
+        let job = Job::new(10, "t", &root);
+        // недосяжна адреса: будь-який запит дав би помилку
+        fetch("http://127.0.0.1:9/f.bin", &dest, 10, &job, 5).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"0123456789");
+        assert!(!part_path(&dest).exists());
+        assert_eq!(job.snap().done, 15);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_content_range_total() {
+        assert_eq!(range_total(Some("bytes */100")), Some(100));
+        assert_eq!(range_total(Some("bytes 0-9/100")), Some(100));
+        assert_eq!(range_total(Some("bytes 0-9/*")), None);
+        assert_eq!(range_total(None), None);
+    }
+
+    #[test]
+    fn manifest_paths_must_stay_inside() {
+        let doc = |exe: &str, dirs: &[(&str, &str)]| {
+            let models: Vec<String> = dirs.iter().enumerate().map(|(i, (d, n))| format!(r#"{{"id":"m{i}","name":"m","dir":{},"files":[{{"name":{},"size":1,"url":"https://x"}}]}}"#, serde_json::json!(d), serde_json::json!(n))).collect();
+            format!(r#"{{"engine":{{"name":"E","repo":"r","exe_path":{},"start":"win\\start.cmd"}},"models":[{}]}}"#, serde_json::json!(exe), models.join(","))
+        };
+        let m = parse(&doc("bin/x.exe", &[("qwen4-abliterated\\UD-IQ4_XS", "a.gguf"), ("..\\..\\Windows", "a.gguf"), ("C:\\Users", "a.gguf"), ("ok", "..\\evil.dll"), ("ok", "\\abs.gguf"), ("", "a.gguf"), ("ok", "C:x")])).unwrap();
+        assert_eq!(m.models.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["m0"]);
+        assert!(parse(&doc("C:\\Windows\\x.exe", &[("ok", "a.gguf")])).is_err());
+        assert!(parse(&doc("..\\x.exe", &[("ok", "a.gguf")])).is_err());
+        assert!(parse(&doc("", &[("ok", "a.gguf")])).is_ok());
+    }
+
+    #[test]
+    fn delete_from_sibling_folder_keeps_models_root() {
+        let root = std::env::temp_dir().join(format!("dmk-del-sib-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let other = root.join("manual");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("w.gguf"), b"123").unwrap();
+        let e = ModelEntry { dir: "qwen4-abliterated\\UD-IQ4_XS".into(), files: vec![FileEntry { name: "w.gguf".into(), size: 3, ..Default::default() }], ..Default::default() };
+        let roots = vec![root.clone()];
+        assert_eq!(disk_state(&e, &roots), Disk::Installed(other.clone()));
+        assert_eq!(delete(&e, &other).unwrap(), 3);
+        assert!(!other.exists());
+        assert!(root.is_dir(), "the models folder itself must survive");
+        // у своїй вкладеній теці — порожня батьківська тека прибирається
+        let own = root.join("qwen4-abliterated").join("UD-IQ4_XS");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("w.gguf"), b"123").unwrap();
+        assert_eq!(delete(&e, &own).unwrap(), 3);
+        assert!(!root.join("qwen4-abliterated").exists());
+        assert!(root.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_job_remembers_its_root() {
+        let root = std::env::temp_dir().join(format!("dmk-jobroot-{}", std::process::id()));
+        let e = ModelEntry { id: "x".into(), dir: "x".into(), ..Default::default() };
+        let j = start_download(&e, &root);
+        assert_eq!(j.root, root);
+    }
+
     /// Мережевий тест (запуск: cargo test -- --ignored real_download): редирект HF і докачка з Range.
     #[test]
     #[ignore]
@@ -490,7 +609,7 @@ mod tests {
         let dest = root.join("config.json");
         fs::create_dir_all(&root).unwrap();
         // половина файлу вже «скачана» — решта має докачатись через Range
-        let job = Job::new(f.size, "t");
+        let job = Job::new(f.size, "t", &root);
         fetch(&f.url, &dest, f.size, &job, 0).unwrap();
         let full = fs::read(&dest).unwrap();
         fs::remove_file(&dest).unwrap();
