@@ -1289,7 +1289,7 @@ fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex
     let mut history = s.history.clone();
     // системний промпт оновлюється, але саммарі попередньої компактації зберігається
     let sys = agent::system_prompt(&cfg, &project, has_mcp);
-    const MARK: &str = "\n\n## Summary of earlier work\n";
+    const MARK: &str = agent::SUMMARY_MARK;
     match history.first_mut() {
         Some(m) if m.role == "system" => {
             let old = m.content.as_text();
