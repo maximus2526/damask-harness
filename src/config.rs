@@ -1,13 +1,16 @@
+//! Конфіг (config.json — малий) + сесії в окремих файлах (sessions/<id>.json).
+use crate::agent::Todo;
 use crate::openai::Message;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-/// рівень мислення: передається як reasoning_effort у v1 API
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+/// Рівень мислення: передається як reasoning_effort у v1 API.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ThinkingLevel {
     None,
     Low,
+    #[default]
     Medium,
     High,
 }
@@ -22,24 +25,32 @@ impl ThinkingLevel {
         }
     }
     pub fn all() -> [ThinkingLevel; 4] {
-        [
-            ThinkingLevel::None,
-            ThinkingLevel::Low,
-            ThinkingLevel::Medium,
-            ThinkingLevel::High,
-        ]
+        [ThinkingLevel::None, ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High]
     }
     pub fn label(&self) -> &'static str {
         match self {
-            ThinkingLevel::None => "Немислення (швидше)",
-            ThinkingLevel::Low => "Низьке",
-            ThinkingLevel::Medium => "Середнє",
-            ThinkingLevel::High => "Високе (глибше)",
+            ThinkingLevel::None => "без мислення",
+            ThinkingLevel::Low => "мислення: низьке",
+            ThinkingLevel::Medium => "мислення: середнє",
+            ThinkingLevel::High => "мислення: високе",
         }
+    }
+    pub fn parse(s: &str) -> Option<ThinkingLevel> {
+        ThinkingLevel::all().into_iter().find(|l| l.as_str() == s.trim().to_lowercase())
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+/// Режим доступу агента до небезпечних дій.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Permission {
+    /// Усе виконується без питань (автономна робота).
+    #[default]
+    Auto,
+    /// bash/write/edit/fetch/MCP — з підтвердженням.
+    Ask,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct McpServer {
     pub name: String,
     pub command: String,
@@ -53,31 +64,211 @@ fn default_true() -> bool {
     true
 }
 
-/// API-підключення (окремо від сесій — задається в налаштуваннях)
+/// API-підключення.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ApiSettings {
     pub base_url: String,
+    #[serde(default)]
     pub api_key: String,
+    /// Вікно контексту моделі (токени) — для індикатора і компактації.
+    #[serde(default = "d_ctx")]
+    pub ctx_tokens: u32,
+    /// Ліміт токенів виводу одного запиту.
+    #[serde(default = "d_out")]
+    pub max_out_tokens: u32,
+    #[serde(default = "d_temp")]
+    pub temperature: f32,
+}
+fn d_ctx() -> u32 {
+    32768
+}
+fn d_out() -> u32 {
+    4096
+}
+fn d_temp() -> f32 {
+    0.2
 }
 
 impl Default for ApiSettings {
     fn default() -> Self {
         ApiSettings {
-            base_url: "http://127.0.0.1:1234/v1".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
             api_key: String::new(),
+            ctx_tokens: d_ctx(),
+            max_out_tokens: d_out(),
+            temperature: d_temp(),
         }
     }
 }
 
-/// Сесія: своя модель, рівень мислення та історія
+/// Тип локального сервера моделей.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackendKind {
+    /// Ollama: /api/ps, /api/tags, load/unload через keep_alive.
+    Ollama,
+    /// llama-swap / llama.cpp / Damask / PolyStrata: /health + /v1/models.
+    OpenAi,
+    /// Лише десктоп-застосунок (кнопка запуску).
+    App,
+}
+
+/// Пресет запуску (аргументи для start-скрипта).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub ctx: u32,
+}
+
+/// Локальний сервер моделей у панелі «Система».
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Backend {
+    pub name: String,
+    pub kind: BackendKind,
+    /// Корінь сервера без /v1, напр. http://127.0.0.1:8080.
+    #[serde(default)]
+    pub url: String,
+    /// Команда старту; `{preset}` замінюється ключем пресета.
+    #[serde(default)]
+    pub start: String,
+    #[serde(default)]
+    pub stop: String,
+    /// Старт у видимій консолі (живі логи сервера).
+    #[serde(default)]
+    pub console: bool,
+    #[serde(default)]
+    pub presets: Vec<Preset>,
+}
+
+impl Backend {
+    pub fn api_base(&self) -> String {
+        format!("{}/v1", self.url.trim_end_matches('/'))
+    }
+}
+
+fn p(key: &str, label: &str, ctx: u32) -> Preset {
+    Preset { key: key.into(), label: label.into(), ctx }
+}
+
+/// Стартові бекенди (підлаштовані під скрипти на робочому столі; шляхи редагуються в налаштуваннях).
+pub fn default_backends() -> Vec<Backend> {
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\user".into());
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| format!("{home}\\AppData\\Local"));
+    let damask = format!("{home}\\OneDrive\\Desktop\\LLMs\\Damask-lean\\win");
+    vec![
+        Backend {
+            name: "Damask".into(),
+            kind: BackendKind::OpenAi,
+            url: "http://127.0.0.1:8080".into(),
+            start: format!("\"{damask}\\start-damask.cmd\" {{preset}}"),
+            stop: format!("\"{damask}\\stop-damask.cmd\""),
+            console: true,
+            presets: vec![
+                p("iq4-32k", "Qwen4-35B IQ4 · 32k (швидко)", 32768),
+                p("iq4-64k", "Qwen4-35B IQ4 · 64k", 65536),
+                p("iq4-128k", "Qwen4-35B IQ4 · 128k (BasinKV)", 131072),
+                p("iq4-df2", "Qwen4-35B IQ4 · 32k + DFlash2 (код)", 32768),
+                p("q4-32k", "Qwen4-35B Q4_K_XL · 32k", 32768),
+                p("abl-32k", "Qwen4-35B abliterated · 32k", 32768),
+                p("iq4-32k --vision cpu", "IQ4 · 32k + картинки (CPU, 0 VRAM)", 32768),
+            ],
+        },
+        Backend {
+            name: "PolyStrata".into(),
+            kind: BackendKind::OpenAi,
+            url: "http://127.0.0.1:8080".into(),
+            start: "\"D:\\PolyStrata\\win\\start-polystrata.cmd\" {preset}".into(),
+            stop: "\"D:\\PolyStrata\\win\\stop-polystrata.cmd\"".into(),
+            console: true,
+            presets: vec![
+                p("lfm32", "LFM2.5-24B · 32k (найшвидше)", 32768),
+                p("lfm64", "LFM2.5-24B · 64k", 65536),
+                p("lfm128", "LFM2.5-24B · 128k", 131072),
+                p("qwen32", "Qwen3.6-35B · 32k", 32768),
+                p("qwen64", "Qwen3.6-35B · 64k", 65536),
+                p("qwen128", "Qwen3.6-35B · 128k", 131072),
+                p("lfm256", "LFM2.5-24B · 256k", 262144),
+                p("qwen256", "Qwen3.6-35B · 256k", 262144),
+            ],
+        },
+        Backend {
+            name: "Bonsai (llama-swap)".into(),
+            kind: BackendKind::OpenAi,
+            url: "http://127.0.0.1:9292".into(),
+            start: "\"E:\\Tools\\llama-swap\\start-bonsai-ui.cmd\"".into(),
+            stop: "\"E:\\Tools\\llama-swap\\stop-bonsai.cmd\"".into(),
+            console: true,
+            presets: vec![],
+        },
+        Backend {
+            name: "Ollama".into(),
+            kind: BackendKind::Ollama,
+            url: "http://127.0.0.1:11434".into(),
+            start: format!("\"{local}\\Programs\\Ollama\\ollama app.exe\""),
+            stop: String::new(),
+            console: false,
+            presets: vec![],
+        },
+        Backend {
+            name: "Strata Desktop".into(),
+            kind: BackendKind::App,
+            url: String::new(),
+            start: "\"D:\\Strata\\strata-desktop.exe\"".into(),
+            stop: String::new(),
+            console: false,
+            presets: vec![],
+        },
+    ]
+}
+
+/// Сесія. Історія і план зберігаються в окремому файлі (не в config.json).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Session {
     pub id: u32,
+    #[serde(default = "default_session_name")]
     pub name: String,
-    pub model: String,
-    pub thinking: ThinkingLevel,
     #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub thinking: ThinkingLevel,
+    /// Папка проєкту (порожньо — домашня тека).
+    #[serde(default)]
+    pub cwd: String,
+    /// Читається і з v2-конфігу (міграція), але в config.json не пишеться.
+    #[serde(default, skip_serializing)]
     pub history: Vec<Message>,
+    #[serde(default, skip_serializing)]
+    pub todos: Vec<Todo>,
+    /// Час останньої активності (unix-секунди) — для груп «Сьогодні / Вчора / …».
+    #[serde(default)]
+    pub updated: u64,
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Налаштування інтерфейсу.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct UiPrefs {
+    /// Масштаб інтерфейсу (1.0 = 100%).
+    pub scale: f32,
+    /// Шукати й підключати локальний ШІ при старті, якщо поточна адреса не відповідає.
+    pub auto_connect: bool,
+    /// Показувати CPU/RAM/VRAM у рядку стану.
+    pub status_monitor: bool,
+    /// Автоматично відкривати панель «План», коли агент складає план.
+    pub auto_panel: bool,
+    /// Показувати хід міркувань моделі в чаті (згорнуто).
+    pub show_thinking: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        UiPrefs { scale: 1.0, auto_connect: true, status_monitor: true, auto_panel: true, show_thinking: true }
+    }
 }
 
 impl Session {
@@ -87,31 +278,66 @@ impl Session {
             name: name.into(),
             model: model.into(),
             thinking: ThinkingLevel::Medium,
+            cwd: String::new(),
             history: Vec::new(),
+            todos: Vec::new(),
+            updated: unix_now(),
         }
     }
+    pub fn cwd_path(&self) -> PathBuf {
+        if self.cwd.trim().is_empty() {
+            std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            PathBuf::from(&self.cwd)
+        }
+    }
+    /// Оцінка токенів історії (символи/3 + картинки).
+    pub fn approx_tokens(&self) -> u32 {
+        crate::agent::estimate_tokens(&self.history)
+    }
+}
+
+/// Файл сесії.
+#[derive(Serialize, Deserialize, Default)]
+struct SessionFile {
+    #[serde(default)]
+    history: Vec<Message>,
+    #[serde(default)]
+    todos: Vec<Todo>,
 }
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Config {
     pub api: ApiSettings,
     pub max_steps: u32,
-    #[serde(default)]
+    pub permission: Permission,
+    /// Тул `fetch` (веб) — вимкнено за замовчуванням: дорогий для контексту.
+    pub web_tool: bool,
     pub mcp_servers: Vec<McpServer>,
-    #[serde(default)]
+    pub backends: Vec<Backend>,
     pub sessions: Vec<Session>,
-    #[serde(default)]
     pub active: usize,
+    pub show_right: bool,
+    pub ui: UiPrefs,
+    /// Найбільший виданий id сесії.
+    #[serde(default)]
+    pub last_id: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             api: ApiSettings::default(),
-            max_steps: 20,
+            max_steps: 40,
+            permission: Permission::Auto,
+            web_tool: false,
             mcp_servers: Vec::new(),
-            sessions: vec![Session::new(1, "Робоче", "local-model")],
+            backends: default_backends(),
+            sessions: vec![Session::new(1, "Нова сесія", "local-model")],
             active: 0,
+            show_right: false,
+            ui: UiPrefs::default(),
+            last_id: 1,
         }
     }
 }
@@ -125,28 +351,90 @@ impl Config {
         self.sessions.get_mut(i)
     }
     pub fn add_session(&mut self, name: &str, model: &str) -> usize {
-        let id = self.sessions.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-        self.sessions.push(Session::new(id, name, model));
+        // id ніколи не перевикористовуються (інакше нова сесія успадкує чужі usage/план)
+        let id = self.sessions.iter().map(|s| s.id).max().unwrap_or(0).max(self.last_id) + 1;
+        self.last_id = id;
+        let mut s = Session::new(id, name, model);
+        // нова сесія успадковує папку і мислення поточної
+        if let Some(cur) = self.active_session() {
+            s.cwd = cur.cwd.clone();
+            s.thinking = cur.thinking;
+        }
+        self.sessions.push(s);
         self.sessions.len() - 1
     }
-    pub fn remove_session(&mut self, idx: usize) {
+    /// Видалити сесію (остання не видаляється). Повертає id видаленої.
+    pub fn remove_session(&mut self, idx: usize) -> Option<u32> {
         if self.sessions.len() > 1 && idx < self.sessions.len() {
-            self.sessions.remove(idx);
-            if self.active >= self.sessions.len() {
-                self.active = self.sessions.len() - 1;
+            let id = self.sessions.remove(idx).id;
+            // активна сесія лишається тією самою, навіть якщо видалили ту, що вище в списку
+            if idx < self.active {
+                self.active -= 1;
             }
+            self.active = self.active.min(self.sessions.len() - 1);
+            self.last_id = self.last_id.max(id);
+            return Some(id);
         }
+        None
     }
 }
 
-fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
+/// Тека даних: `%MK_HARNESS_HOME%` або `%APPDATA%\MK-Harness`.
+pub fn data_dir() -> PathBuf {
+    if let Some(h) = std::env::var_os("MK_HARNESS_HOME") {
+        return PathBuf::from(h);
+    }
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("MK-Harness").join("config.json")
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MK-Harness")
 }
 
-/// Сирий JSON: підтримує і формат v1 (base_url/model у корені), і v2 (api/sessions).
+fn default_session_name() -> String {
+    "Сесія".into()
+}
+
+/// Зберегти копію пошкодженого файлу поруч (config.json → config.json.bak-<час>), щоб не втратити дані.
+fn backup_corrupt(path: &std::path::Path) -> Option<PathBuf> {
+    let name = format!("{}.bak-{}", path.file_name()?.to_string_lossy(), unix_now());
+    let bak = path.with_file_name(name);
+    fs::copy(path, &bak).ok().map(|_| bak)
+}
+
+static LOAD_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Попередження, що виникли під час завантаження (показуються в UI один раз).
+pub fn take_load_warnings() -> Vec<String> {
+    LOAD_WARNINGS.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default()
+}
+
+fn warn(msg: String) {
+    if let Ok(mut w) = LOAD_WARNINGS.lock() {
+        w.push(msg);
+    }
+}
+
+fn session_path(id: u32) -> PathBuf {
+    data_dir().join("sessions").join(format!("{id}.json"))
+}
+
+/// Атомарний запис: tmp + rename (не лишає битий файл при падінні).
+fn write_atomic(path: &PathBuf, data: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        // fsync: після збою живлення не лишиться порожній файл
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Сирий JSON: підтримує v1 (base_url/model у корені), v2 (api/sessions з історією) і v3.
 #[derive(Deserialize)]
 struct Raw {
     #[serde(default)]
@@ -162,11 +450,23 @@ struct Raw {
     #[serde(default)]
     max_steps: Option<u32>,
     #[serde(default)]
+    permission: Option<Permission>,
+    #[serde(default)]
+    web_tool: bool,
+    #[serde(default)]
     mcp_servers: Vec<McpServer>,
+    #[serde(default)]
+    backends: Option<Vec<Backend>>,
     #[serde(default)]
     sessions: Vec<Session>,
     #[serde(default)]
     active: usize,
+    #[serde(default)]
+    show_right: Option<bool>,
+    #[serde(default)]
+    ui: Option<UiPrefs>,
+    #[serde(default)]
+    last_id: u32,
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -182,40 +482,125 @@ impl<'de> Deserialize<'de> for Config {
         if let Some(k) = raw.api_key {
             cfg.api.api_key = k;
         }
-        cfg.max_steps = raw.max_steps.unwrap_or(20);
+        // старий дефолт 20 кроків замалий для автономної роботи
+        cfg.max_steps = raw.max_steps.map(|m| if raw.ui.is_none() { m.max(40) } else { m }).unwrap_or(40);
+        cfg.permission = raw.permission.unwrap_or_default();
+        cfg.web_tool = raw.web_tool;
         cfg.mcp_servers = raw.mcp_servers;
+        if let Some(b) = raw.backends {
+            cfg.backends = b;
+        }
         if raw.sessions.is_empty() {
-            // міграція v1 → v2: старі model/thinking — у першу (дефолтну) сесію
-            let model = raw.model.unwrap_or_else(|| "local-model".into());
             let s = &mut cfg.sessions[0];
-            s.model = model;
+            s.model = raw.model.unwrap_or_else(|| "local-model".into());
             if let Some(t) = raw.thinking {
                 s.thinking = t;
             }
         } else {
             cfg.sessions = raw.sessions;
         }
+        // v2 зберігав системний промпт в історії — прибираємо (він будується щоходу)
+        for s in &mut cfg.sessions {
+            s.history.retain(|m| m.role != "system");
+        }
         cfg.active = raw.active.min(cfg.sessions.len().saturating_sub(1));
+        cfg.show_right = raw.show_right.unwrap_or(false);
+        cfg.ui = raw.ui.unwrap_or_default();
+        cfg.last_id = raw.last_id.max(cfg.sessions.iter().map(|s| s.id).max().unwrap_or(0));
+        cfg.ui.scale = cfg.ui.scale.clamp(0.8, 1.6);
         Ok(cfg)
     }
 }
 
 impl Config {
     pub fn load() -> Config {
-        let path = config_path();
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
-            .unwrap_or_default()
+        let path = data_dir().join("config.json");
+        let mut cfg = match fs::read_to_string(&path) {
+            Err(_) => Config::default(),
+            Ok(text) => match serde_json::from_str::<Config>(&text) {
+                Ok(c) => c,
+                Err(e) => {
+                    // не перезаписуємо мовчки: копія поруч і попередження в UI
+                    let bak = backup_corrupt(&path);
+                    warn(format!(
+                        "config.json пошкоджено ({e}). Копію збережено: {}. Завантажено стандартні налаштування.",
+                        bak.map(|b| b.display().to_string()).unwrap_or_else(|| "не вдалося".into())
+                    ));
+                    let mut c = Config::default();
+                    // повернути сесії з файлів, щоб історія не зникла зі списку
+                    c.recover_sessions_from_files();
+                    c
+                }
+            },
+        };
+        let mut migrated = false;
+        for s in &mut cfg.sessions {
+            if s.history.is_empty() {
+                let sp = session_path(s.id);
+                if let Ok(t) = fs::read_to_string(&sp) {
+                    match serde_json::from_str::<SessionFile>(&t) {
+                        Ok(f) => {
+                            s.history = f.history;
+                            s.todos = f.todos;
+                        }
+                        Err(e) => {
+                            let bak = backup_corrupt(&sp);
+                            warn(format!("Сесію «{}» не вдалося прочитати ({e}); копія: {}", s.name, bak.map(|b| b.display().to_string()).unwrap_or_default()));
+                        }
+                    }
+                }
+            } else {
+                migrated = true;
+            }
+        }
+        if migrated {
+            for s in &cfg.sessions {
+                let _ = save_session(s);
+            }
+            let _ = cfg.save();
+        }
+        cfg
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+    /// Відновити список сесій з файлів sessions/*.json (якщо config.json втрачено).
+    fn recover_sessions_from_files(&mut self) {
+        let Ok(rd) = fs::read_dir(data_dir().join("sessions")) else { return };
+        let mut ids: Vec<u32> = rd.flatten().filter_map(|e| e.path().file_stem()?.to_str()?.parse().ok()).collect();
+        ids.sort_unstable();
+        if ids.is_empty() {
+            return;
         }
-        fs::write(&path, serde_json::to_string_pretty(self).unwrap())
+        let model = self.sessions.first().map(|s| s.model.clone()).unwrap_or_default();
+        self.sessions = ids.iter().map(|&id| Session::new(id, &format!("Відновлена сесія {id}"), &model)).collect();
+        self.last_id = *ids.last().unwrap_or(&1);
+        self.active = 0;
     }
+
+    /// Зберегти лише налаштування (без історій — це дешево).
+    pub fn save(&self) -> std::io::Result<()> {
+        write_atomic(&data_dir().join("config.json"), &serde_json::to_string_pretty(self).unwrap())
+    }
+}
+
+/// Зберегти історію і план сесії (картинки замінюються міткою — файл лишається малим).
+pub fn save_session(s: &Session) -> std::io::Result<()> {
+    let history: Vec<Message> = s
+        .history
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if m.content.image_count() > 0 {
+                m.content = m.content.without_images();
+            }
+            m
+        })
+        .collect();
+    let f = SessionFile { history, todos: s.todos.clone() };
+    write_atomic(&session_path(s.id), &serde_json::to_string(&f).unwrap())
+}
+
+pub fn delete_session_file(id: u32) {
+    let _ = fs::remove_file(session_path(id));
 }
 
 #[cfg(test)]
@@ -223,11 +608,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_have_one_session() {
+    fn delete_keeps_active_session_and_ids_are_not_reused() {
+        let mut c = Config::default();
+        let a = c.sessions[0].id;
+        let b = c.add_session("B", "m");
+        let _cidx = c.add_session("C", "m");
+        c.active = b;
+        let b_id = c.sessions[b].id;
+        assert_eq!(c.remove_session(0), Some(a));
+        assert_eq!(c.sessions[c.active].id, b_id, "активна сесія не змінилась");
+        let last = c.sessions.last().unwrap().id;
+        c.remove_session(c.sessions.len() - 1);
+        let n = c.add_session("D", "m");
+        assert!(c.sessions[n].id > last, "id видаленої сесії не перевикористано");
+        // через серіалізацію лічильник зберігається
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.last_id >= c.sessions[n].id);
+    }
+
+    #[test]
+    fn defaults_are_sane() {
         let c = Config::default();
         assert_eq!(c.sessions.len(), 1);
         assert!(c.api.base_url.ends_with("/v1"));
-        assert_eq!(c.active_session().unwrap().name, "Робоче");
+        assert_eq!(c.permission, Permission::Auto);
+        assert!(!c.web_tool);
+        assert!(c.backends.iter().any(|b| b.kind == BackendKind::Ollama));
+        assert_eq!(c.backends[0].api_base(), "http://127.0.0.1:8080/v1");
     }
 
     #[test]
@@ -239,38 +646,39 @@ mod tests {
         }"#;
         let c: Config = serde_json::from_str(legacy).unwrap();
         assert_eq!(c.api.base_url, "http://old:1234/v1");
-        assert_eq!(c.api.api_key, "k");
-        assert_eq!(c.max_steps, 7);
-        assert_eq!(c.sessions.len(), 1);
+        assert_eq!(c.api.ctx_tokens, 32768);
+        assert_eq!(c.max_steps, 40);
         assert_eq!(c.sessions[0].model, "qwen-local");
         assert_eq!(c.sessions[0].thinking, ThinkingLevel::High);
         assert_eq!(c.mcp_servers.len(), 1);
     }
 
     #[test]
-    fn session_add_remove_and_active() {
+    fn v2_history_in_config_is_read_but_not_written_back() {
+        let v2 = r#"{"api":{"base_url":"http://x/v1","api_key":""},"max_steps":20,
+            "sessions":[{"id":3,"name":"S","model":"m","thinking":"None",
+            "history":[{"role":"system","content":"старий промпт"},{"role":"user","content":"hi"}]}]}"#;
+        let c: Config = serde_json::from_str(v2).unwrap();
+        assert_eq!(c.sessions[0].history.len(), 1, "системний промпт прибрано");
+        let out = serde_json::to_string(&c).unwrap();
+        assert!(!out.contains("history"), "історія не пишеться в config.json");
+    }
+
+    #[test]
+    fn session_add_inherits_cwd_and_remove_keeps_one() {
         let mut c = Config::default();
+        c.sessions[0].cwd = "D:\\proj".into();
         let i = c.add_session("Дослідження", "llama3");
-        assert_eq!(c.sessions[i].model, "llama3");
+        assert_eq!(c.sessions[i].cwd, "D:\\proj");
         c.active = i;
-        c.remove_session(0);
-        assert_eq!(c.sessions.len(), 1);
-        assert!(c.active_session().is_some());
-        // остання сесія не видаляється
-        c.remove_session(0);
+        assert!(c.remove_session(0).is_some());
+        assert!(c.remove_session(0).is_none());
         assert_eq!(c.sessions.len(), 1);
     }
 
     #[test]
-    fn v2_roundtrip_keeps_sessions_and_history() {
-        let mut c = Config::default();
-        c.add_session("S2", "m2");
-        c.sessions[0].history.push(Message::user("hi"));
-        let s = serde_json::to_string(&c).unwrap();
-        let back: Config = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.sessions.len(), 2);
-        assert_eq!(back.sessions[1].model, "m2");
-        assert_eq!(back.sessions[0].history.len(), 1);
-        assert_eq!(back.sessions[0].history[0].content.as_text(), "hi");
+    fn thinking_parse() {
+        assert_eq!(ThinkingLevel::parse("HIGH"), Some(ThinkingLevel::High));
+        assert_eq!(ThinkingLevel::parse("x"), None);
     }
 }

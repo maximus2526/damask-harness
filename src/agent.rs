@@ -1,508 +1,862 @@
-use crate::config::Config;
-use crate::mcp::McpConnection;
-use crate::openai::{self, Message, ToolCall};
-use serde_json::Value;
+//! Агентський цикл: модель ⇄ тули, план (todo), компактація, автономний режим.
+use crate::config::{Config, Permission};
+use crate::mcp::McpPool;
+use crate::openai::{self, ChatResult, Message, StreamEvent, ToolCall, ToolCallMsg, ToolDef};
+use crate::project::ProjectInfo;
+use crate::tools::{self, ToolCtx};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Події для GUI-відображення під час виконання.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    #[serde(alias = "in-progress", alias = "active", alias = "doing")]
+    InProgress,
+    #[serde(alias = "completed", alias = "complete", alias = "finished")]
+    Done,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Todo {
+    #[serde(alias = "content", alias = "title", alias = "task")]
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+pub fn todos_done(t: &[Todo]) -> usize {
+    t.iter().filter(|x| x.status == TodoStatus::Done).count()
+}
+
+/// Відповідь користувача на запит доступу.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Approval {
+    Yes,
+    /// Дозволити все до кінця цього запуску.
+    Always,
+    No,
+}
+
+/// Події для GUI.
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     Status(String),
-    ToolStart(String, String),
-    ToolDone(String, String),
-    Assistant(String),
-    /// Контекст стиснено: було повідомлень — стало менше.
-    Compacted(usize),
-    /// Прогрес комплексної роботи (раунд без фіналу).
-    Progress(String),
-    Done,
-    ComplexDone,
-    /// Фінальна історія сесії — GUI зберігає її в конфіг.
-    HistorySync(Vec<Message>),
-    /// Часткова відповідь у реальному часі (стрімінг).
     Delta(String),
+    ReasoningDelta(String),
+    /// Повідомлення додано в історію.
+    Msg(Message),
+    ToolStart { id: String, name: String, args: String },
+    Usage { prompt: u32, completion: u32, tps: f32 },
+    Todos(Vec<Todo>),
+    Compacted { before: u32, after: u32, summarized: bool },
+    Progress(String),
+    Ask { tool: String, detail: String, reply: mpsc::Sender<Approval> },
     Error(String),
+    /// Фінальна історія (з урахуванням компактації) — GUI замінює свою.
+    HistorySync { history: Vec<Message>, todos: Vec<Todo> },
+    Finished { cancelled: bool },
 }
 
-type ChatFn<'a> = &'a dyn for<'x> Fn(
-    &openai::ChatTarget<'x>,
-    &[Message],
-    Option<Vec<openai::ToolDef>>,
-) -> Result<(String, Vec<ToolCall>), String>;
+/// Чат-функція: (повідомлення, тули, колбек стріму) → результат. Тести підставляють скрипт.
+pub type ChatFn<'a> = &'a dyn Fn(&[Message], Option<&[ToolDef]>, &mut dyn FnMut(StreamEvent)) -> Result<ChatResult, String>;
 
-struct McpTool {
-    conn_idx: usize,
-    original_name: String,
+/// Чим завершився хід.
+#[derive(Debug, PartialEq)]
+pub enum TurnEnd {
+    Answered(String),
+    StepLimit,
+    Cancelled,
 }
 
-/// Виконати один tool-виклик: вбудований або MCP.
-fn execute_call(call: &ToolCall, mcp: &mut [Option<McpConnection>], mcp_map: &[(String, McpTool)]) -> String {
-    // спочатку вбудовані
-    if matches!(call.name.as_str(), "bash" | "read" | "write" | "edit" | "ls" | "grep") {
-        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
-        return crate::tools::run(&call.name, &args);
+/// Оцінка токенів: символи/3 (кирилиця й код) + ~800 на зображення.
+pub fn estimate_tokens(history: &[Message]) -> u32 {
+    let chars: usize = history
+        .iter()
+        .map(|m| {
+            m.content.text_len()
+                + m.tool_calls.as_ref().map(|c| c.iter().map(|t| t.function.arguments.len() + 20).sum()).unwrap_or(0)
+                + 8
+        })
+        .sum();
+    let images: usize = history.iter().map(|m| m.content.image_count()).sum();
+    (chars / 3 + images * 800) as u32
+}
+
+/// Системний промпт: англійською (менше токенів), стабільний між ходами (KV-кеш сервера).
+pub fn system_prompt(cfg: &Config, project: &ProjectInfo, has_mcp: bool) -> String {
+    let mut s = format!(
+        "You are MK, an autonomous coding agent on the user's Windows PC.\n\
+Working directory: {cwd}\n\
+Rules:\n\
+- Work through tools; never invent file contents, APIs or command output. Unsure? Check with grep/read first.\n\
+- bash runs cmd.exe (not POSIX): use dir, type, findstr, or call git/cargo/npm/python directly. Use relative paths.\n\
+- Read before editing. Prefer edit for changes; write for new files. Keep each write under ~150 lines — split big files into several edits.\n\
+- For tasks with 3+ steps keep a plan via the todo tool and update statuses as you go.\n\
+- Verify changes with real builds/tests when possible. Fix failures before reporting.\n\
+- Your reply limit is ~{out} tokens. Be concise; no filler.\n\
+- When done, answer with a short summary and no tool calls. Reply in the user's language.\n",
+        cwd = project.cwd.display(),
+        out = cfg.api.max_out_tokens,
+    );
+    if has_mcp {
+        s.push_str("- Extra MCP tools are named server__tool.\n");
     }
-    // потім MCP: "prefix__name"
-    if let Some((_, m)) = mcp_map.iter().find(|(prefixed, _)| *prefixed == call.name) {
-        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(Some(conn)) = mcp.get_mut(m.conn_idx) {
-            return match conn.call_tool(&m.original_name, args) {
-                Ok(text) => text,
-                Err(e) => format!("MCP-помилка: {e}"),
-            };
-        }
-        return "MCP-з'єднання втрачено".into();
+    if let Some((path, text, _)) = &project.agents {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        s.push_str(&format!("\n## Project instructions ({name})\n{text}\n"));
     }
-    format!("тул '{}' не знайдено", call.name)
-}
-
-/// Підготувати списки тулів: вбудовані + MCP (spawn + tools/list).
-fn prepare_tools(
-    cfg: &Config,
-    on_event: &mut dyn FnMut(AgentEvent),
-) -> (
-    Vec<openai::ToolDef>,
-    Vec<Option<McpConnection>>,
-    Vec<(String, McpTool)>,
-) {
-    let builtins: Vec<(&str, &str, Value)> = crate::tools::builtin_defs();
-    let mut defs = openai::tool_defs(&builtins);
-    let mut conns: Vec<Option<McpConnection>> = Vec::new();
-    let mut map: Vec<(String, McpTool)> = Vec::new();
-    for (i, server) in cfg.mcp_servers.iter().enumerate() {
-        if !server.enabled {
-            // лишаємо None-слот, щоб індекси conns збігалися з mcp_servers
-            conns.push(None);
-            continue;
+    if !project.skills.is_empty() {
+        s.push_str("\n## Skills (read the SKILL.md before using one)\n");
+        for sk in &project.skills {
+            s.push_str(&format!("- {}: {} ({})\n", sk.name, sk.description, sk.path.display()));
         }
-        on_event(AgentEvent::Status(format!("MCP: запускаю '{}'…", server.name)));
-        match McpConnection::spawn(server) {
-            Ok(mut conn) => {
-                let prefix = format!("{}__", server.name);
-                match conn.list_tools(&prefix) {
-                    Ok(tools) => {
-                        for (prefixed, original, schema) in tools {
-                            let name: &'static str = Box::leak(prefixed.clone().into_boxed_str());
-                            let desc: &'static str = Box::leak(
-                                format!("MCP-тул сервера '{}'", server.name).into_boxed_str(),
-                            );
-                            defs.push(openai::ToolDef {
-                                kind: "function".into(),
-                                function: openai::ToolFnDef { name, description: desc, parameters: schema },
-                            });
-                            map.push((
-                                prefixed,
-                                McpTool { conn_idx: i, original_name: original },
-                            ));
-                        }
-                    }
-                    Err(e) => on_event(AgentEvent::Status(format!("MCP '{}': {e}", server.name))),
-                }
-                conns.push(Some(conn));
-            }
-            Err(e) => {
-                on_event(AgentEvent::Status(e));
-                conns.push(None);
-            }
-        }
-    }
-    (defs, conns, map)
-}
-
-/// Повний агентський цикл. `history` мутується (додається user/assistant/tool).
-/// `chat_fn` — для тестів можна підставити скриптовану модель.
-pub fn run_turn(
-    t: &openai::ChatTarget,
-    cfg: &Config,
-    history: &mut Vec<Message>,
-    user_input: &str,
-    images: &[String],
-    chat_fn: ChatFn,
-    on_event: &mut dyn FnMut(AgentEvent),
-) -> Result<(), String> {
-    let user_msg = if images.is_empty() {
-        Message::user(user_input)
-    } else {
-        let urls: Vec<String> = images.iter().filter_map(|p| openai::image_data_url(p)).collect();
-        Message::user_media(user_input, &urls)
-    };
-    history.push(user_msg);
-    let (defs, mut conns, map) = prepare_tools(cfg, on_event);
-    let defs = if defs.is_empty() { None } else { Some(defs) };
-
-    for step in 0..cfg.max_steps.max(1) {
-        on_event(AgentEvent::Status(format!("Крок {step}: генерую…")));
-        let (content, calls) = chat_fn(t, history, defs.clone())?;
-
-        if calls.is_empty() {
-            if !content.trim().is_empty() {
-                on_event(AgentEvent::Assistant(content.clone()));
-                history.push(Message::assistant(&content, None));
-            }
-            on_event(AgentEvent::Done);
-            return Ok(());
-        }
-
-        // зберегти assistant-повідомлення з tool_calls
-        let tool_calls: Vec<openai::ToolCallMsg> = calls
-            .iter()
-            .map(|c| openai::ToolCallMsg {
-                id: c.id.clone(),
-                kind: "function".into(),
-                function: openai::FunctionCall { name: c.name.clone(), arguments: c.arguments.clone() },
-            })
-            .collect();
-        history.push(Message {
-            role: "assistant".into(),
-            content: content.into(),
-            tool_calls: Some(tool_calls),
-            tool_call_id: None,
-        });
-
-        for call in &calls {
-            on_event(AgentEvent::ToolStart(call.name.clone(), call.arguments.clone()));
-            let out = execute_call(call, &mut conns, &map);
-            on_event(AgentEvent::ToolDone(call.name.clone(), out.clone()));
-            history.push(Message::tool(&call.id, &out));
-            // маркер зображення → одразу додаємо його в модель як image_url частину
-            if let Some(rest) = out.strip_prefix("[MEDIA:") {
-                if let Some(path) = rest.split(']').next() {
-                    if let Some(url) = openai::image_data_url(path) {
-                        history.push(Message::user_media(
-                            &format!("[зображення додано: {path}]"),
-                            &[url],
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    on_event(AgentEvent::Error(format!("Ліміт кроків {} вичерпано", cfg.max_steps)));
-    Ok(())
-}
-
-/// Стандартний запуск з мережевим чатом.
-pub fn run_turn_net(
-    t: &openai::ChatTarget,
-    cfg: &Config,
-    history: &mut Vec<Message>,
-    user_input: &str,
-    images: &[String],
-    on_event: &mut dyn FnMut(AgentEvent),
-) -> Result<(), String> {
-    let mut chat = |t: &openai::ChatTarget, m: &[Message], tools: Option<Vec<openai::ToolDef>>| {
-        openai::stream_chat(t, m, tools, None)
-    };
-    run_turn(t, cfg, history, user_input, images, &chat, on_event)
-}
-
-/// Системний промпт + стислі MCP-інструкції (енергія токенів).
-pub fn build_system(cfg: &Config) -> String {
-    let mut s = crate::tools::system_prompt();
-    if !cfg.mcp_servers.is_empty() {
-        s.push_str("\nДодаткові MCP-тули мають префікс `ім'ясервера__`. Використовуй їх, коли доречно.\n");
     }
     s
 }
 
-/// Пам'ять контексту: стискати, коли текст перевищує цей поріг (символів).
-pub const CHAR_THRESHOLD: usize = 6000;
-/// Скільки останніх повідомлень тримати після стиснення.
-pub const KEEP_TAIL: usize = 4;
-
-/// Стиснення контексту: старе → один абстракт-підсумок від моделі.
-/// Залишає system + підсумок + хвіст.
-pub fn compact_history(
-    t: &openai::ChatTarget,
-    history: &mut Vec<Message>,
-    chat_fn: ChatFn,
-    on_event: &mut dyn FnMut(AgentEvent),
-) -> Result<usize, String> {
-    if history.len() <= KEEP_TAIL + 1 {
-        return Ok(0);
-    }
-    let split = history.len() - KEEP_TAIL;
-    let mut transcript = String::new();
-    for m in &history[..split] {
-        transcript.push_str(&format!("[{}] {}\n", m.role, m.content.as_text()));
-    }
-    let prompt = vec![
-        Message::system(
-            "Стисни історію в один щільний абзац (українською). \
-             Збережи: ціль, ухвалені рішення, створені/змінені файли, результаті, наступні кроки.",
-        ),
-        Message::user(&transcript),
-    ];
-    let (summary, _) = chat_fn(t, &prompt, None)?;
-    let system = history[0].clone();
-    let mut new = vec![
-        system,
-        Message::assistant(&format!("[Стисла історія] {}", summary.trim()), None),
-    ];
-    new.extend_from_slice(&history[split..]);
-    let removed = split;
-    *history = new;
-    on_event(AgentEvent::Compacted(removed));
-    Ok(removed)
+fn todo_def() -> ToolDef {
+    ToolDef::new(
+        "todo",
+        "Replace the task plan. Send the full list every time.",
+        json!({"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{
+            "text":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done"]}},
+            "required":["text","status"]}}},"required":["todos"]}),
+    )
 }
 
-/// «Комплексна робота»: виконати задачу до ідеалу.
-/// - кожен раунд: run_turn з задачею/продовженням;
-/// - автокомпресія контексту за CHAR_THRESHOLD;
-/// - рефлексія після раунду: чи DONE; інакше — новий раунд;
-/// - `deadline`: Some(t) — працювати не довше t (потім зупинка із ComplexDone);
-/// - запобіжник: не більше 10 раундів.
-pub fn run_complex(
-    t: &openai::ChatTarget,
-    cfg: &Config,
-    history: &mut Vec<Message>,
-    task: &str,
-    images: &[String],
-    deadline: Option<Duration>,
-    chat_fn: ChatFn,
-    on_event: &mut dyn FnMut(AgentEvent),
-) -> Result<(), String> {
-    let start = Instant::now();
-    const MAX_ROUNDS: u32 = 10;
-    for round in 0..MAX_ROUNDS {
-        if let Some(d) = deadline {
-            if start.elapsed() >= d {
-                on_event(AgentEvent::Progress(format!(
-                    "Часовий бюджет {d:?} вичерпано — зупинка на раунді {round}."
-                )));
-                break;
+/// Полагодити історію: кожен tool_call має отримати відповідь, «сироти»-tool видаляються.
+/// Потрібно після скасування/обриву — інакше сервер відхилить запит.
+pub fn repair_history(history: &mut Vec<Message>) {
+    let mut fixed: Vec<Message> = Vec::with_capacity(history.len());
+    let mut pending: Vec<String> = Vec::new();
+    for m in history.drain(..) {
+        if m.role == "tool" {
+            let id = m.tool_call_id.clone().unwrap_or_default();
+            if let Some(i) = pending.iter().position(|p| *p == id) {
+                pending.remove(i);
+                fixed.push(m);
+            }
+            continue;
+        }
+        for id in pending.drain(..) {
+            fixed.push(Message::tool(&id, "cancelled"));
+        }
+        if let Some(calls) = &m.tool_calls {
+            pending = calls.iter().map(|c| c.id.clone()).collect();
+        }
+        fixed.push(m);
+    }
+    for id in pending {
+        fixed.push(Message::tool(&id, "cancelled"));
+    }
+    *history = fixed;
+}
+
+/// Агент одного запуску.
+pub struct Agent<'a> {
+    pub cfg: &'a Config,
+    pub cwd: PathBuf,
+    pub chat: ChatFn<'a>,
+    pub cancel: &'a AtomicBool,
+    pub mcp: Option<&'a Mutex<McpPool>>,
+    pub on: &'a mut dyn FnMut(AgentEvent),
+    pub todos: Vec<Todo>,
+    /// Коефіцієнт «реальні токени / оцінка» (калібрується з usage).
+    ratio: f32,
+    always: bool,
+    recent: Vec<String>,
+    /// Режим планування: write/edit заборонені.
+    pub plan_only: bool,
+}
+
+impl<'a> Agent<'a> {
+    pub fn new(cfg: &'a Config, cwd: PathBuf, chat: ChatFn<'a>, cancel: &'a AtomicBool, on: &'a mut dyn FnMut(AgentEvent)) -> Self {
+        Agent { cfg, cwd, chat, cancel, mcp: None, on, todos: Vec::new(), ratio: 1.0, always: false, recent: Vec::new(), plan_only: false }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn emit(&mut self, e: AgentEvent) {
+        (self.on)(e)
+    }
+
+    fn push(&mut self, history: &mut Vec<Message>, m: Message) {
+        history.push(m.clone());
+        self.emit(AgentEvent::Msg(m));
+    }
+
+    fn tool_defs(&self) -> Vec<ToolDef> {
+        let mut d = tools::defs(self.cfg.web_tool);
+        d.push(todo_def());
+        if let Some(pool) = self.mcp {
+            if let Ok(p) = pool.lock() {
+                d.extend(p.defs());
             }
         }
-        // стискання контексту, якщо роздувся
-        let chars: usize = history.iter().map(|m| m.content.as_text().len()).sum();
-        if chars > CHAR_THRESHOLD {
-            on_event(AgentEvent::Status("Комплексна: контекст завеликий — стискаю…".into()));
-            compact_history(t, history, chat_fn, on_event)?;
-        }
-        let user_input = if round == 0 {
-            task.to_string()
-        } else {
-            let left = deadline
-                .map(|d| {
-                    let rem = d.saturating_sub(start.elapsed());
-                    format!(" (залишок бюджету: {}с)", rem.as_secs())
-                })
-                .unwrap_or_default();
-            format!(
-                "Продовж і доведи роботу до ідеалу. Перевір файл/результат, \
-                 виправ помилки, не зупиняйся завгодно. Завдання: {task}{left}"
-            )
-        };
-        on_event(AgentEvent::Progress(format!("Комплексна робота: раунд {}", round + 1)));
-        run_turn(t, cfg, history, &user_input, images, chat_fn, on_event)?;
-
-        // рефлексія: чи завершено?
-        let reflect = vec![
-            Message::system("Контролер якості. Відповідай ТІЛЬКИ одним словом DONE (все готово і перевірено) або коротко, що лишилось."),
-            Message::user(&format!("Завдання: {task}. Останні відповіді асистента: {}", tail_text(history, 3))),
-        ];
-        let (answer, _) = chat_fn(t, &reflect, None)?;
-        if answer.trim().to_uppercase().starts_with("DONE") {
-            break;
-        }
-        on_event(AgentEvent::Progress(format!("Ще не готово: {}", answer.trim())));
+        d
     }
-    on_event(AgentEvent::ComplexDone);
-    Ok(())
+
+    /// Оцінка заповнення контексту (токени).
+    pub fn used_tokens(&self, history: &[Message]) -> u32 {
+        (estimate_tokens(history) as f32 * self.ratio) as u32
+    }
+
+    /// Один хід: повідомлення користувача → цикл модель/тули до відповіді.
+    pub fn run_turn(&mut self, history: &mut Vec<Message>, input: &str, images: &[String], auto: bool) -> Result<TurnEnd, String> {
+        repair_history(history);
+        let user = if images.is_empty() {
+            if auto { Message::auto_user(input) } else { Message::user(input) }
+        } else {
+            let urls: Vec<String> = images.iter().filter_map(|p| openai::image_data_url(p)).collect();
+            Message::user_media(input, &urls)
+        };
+        self.push(history, user);
+        let defs = self.tool_defs();
+        let max = self.cfg.max_steps.max(1);
+        for step in 0..max {
+            if self.cancelled() {
+                return Ok(TurnEnd::Cancelled);
+            }
+            self.maybe_compact(history)?;
+            self.emit(AgentEvent::Status(format!("крок {}/{max}", step + 1)));
+            let est = estimate_tokens(history);
+            let chat = self.chat;
+            let on = &mut *self.on;
+            let res = chat(history, Some(&defs), &mut |e| match e {
+                StreamEvent::Text(t) => on(AgentEvent::Delta(t)),
+                StreamEvent::Reasoning(r) => on(AgentEvent::ReasoningDelta(r)),
+            })?;
+            if let Some(u) = res.usage {
+                if u.prompt_tokens > 0 && est > 0 {
+                    self.ratio = (u.prompt_tokens as f32 / est as f32).clamp(0.3, 3.0);
+                }
+                self.emit(AgentEvent::Usage { prompt: u.prompt_tokens, completion: u.completion_tokens, tps: res.tps });
+            }
+            let calls: Vec<ToolCall> = res.calls.clone();
+            let mut msg = Message::assistant(&res.content, None);
+            msg.reasoning = Some(res.reasoning.clone()).filter(|r| !r.is_empty());
+            msg.ms = res.gen_ms;
+            if res.cancelled || calls.is_empty() {
+                if !res.content.is_empty() || msg.reasoning.is_some() {
+                    self.push(history, msg);
+                }
+                return Ok(if res.cancelled { TurnEnd::Cancelled } else { TurnEnd::Answered(res.content) });
+            }
+            msg.tool_calls = Some(
+                calls
+                    .iter()
+                    .map(|c| ToolCallMsg {
+                        id: c.id.clone(),
+                        kind: "function".into(),
+                        function: openai::FunctionCall { name: c.name.clone(), arguments: c.arguments.clone() },
+                    })
+                    .collect(),
+            );
+            self.push(history, msg);
+            // зображення додаємо ПІСЛЯ всіх tool-результатів пакета: assistant → tool… → user
+            let mut media: Vec<String> = Vec::new();
+            for call in &calls {
+                if self.cancelled() {
+                    self.push(history, Message::tool(&call.id, "cancelled by user"));
+                    continue;
+                }
+                self.emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.arguments.clone() });
+                let t0 = Instant::now();
+                let out = self.exec(call);
+                let mut tm = Message::tool(&call.id, &out);
+                tm.ms = t0.elapsed().as_millis() as u64;
+                tm.name = Some(call.name.clone());
+                self.push(history, tm);
+                // зображення з read → окремим user-повідомленням (tool-role зазвичай лише текст)
+                if let Some(rest) = out.strip_prefix("[MEDIA:") {
+                    if let Some(url) = rest.split(']').next().and_then(openai::image_data_url) {
+                        media.push(url);
+                    }
+                }
+            }
+            if !media.is_empty() {
+                let mut m = Message::user_media("[image from read]", &media);
+                m.auto = true;
+                self.push(history, m);
+            }
+        }
+        self.emit(AgentEvent::Error(format!("Ліміт кроків ({max}) вичерпано — збільш його в налаштуваннях або продовж задачу.")));
+        Ok(TurnEnd::StepLimit)
+    }
+
+    /// Виконати тул-виклик (з анти-циклом, валідацією JSON і доступами).
+    fn exec(&mut self, call: &ToolCall) -> String {
+        let sig = format!("{}|{}", call.name, call.arguments.trim());
+        let repeats = self.recent.iter().rev().take_while(|s| **s == sig).count();
+        self.recent.push(sig);
+        if self.recent.len() > 8 {
+            self.recent.remove(0);
+        }
+        if repeats >= 2 {
+            return "REPEAT: you already made this exact call twice with the same result. Change your approach.".into();
+        }
+        let args: Value = if call.arguments.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(&call.arguments) {
+                Ok(v) => v,
+                Err(e) => return format!("ERROR: invalid JSON arguments ({e}). Resend the call with valid JSON."),
+            }
+        };
+        if call.name == "todo" {
+            return self.update_todos(&args);
+        }
+        if self.plan_only && matches!(call.name.as_str(), "write" | "edit") {
+            return "DENIED: planning mode — do not change files yet. Only inspect and record the plan with the todo tool.".into();
+        }
+        let builtin = tools::is_builtin(&call.name) && (call.name != "fetch" || self.cfg.web_tool);
+        let detail = tools::summarize_args(&call.name, &call.arguments);
+        if builtin {
+            if tools::needs_approval(&call.name) && !self.approve(&call.name, &detail) {
+                return "DENIED: the user rejected this action. Ask or choose another way.".into();
+            }
+            let ctx = ToolCtx { cwd: &self.cwd, cancel: self.cancel };
+            return tools::run(&call.name, &args, &ctx);
+        }
+        if let Some(pool) = self.mcp {
+            let exists = pool.lock().map(|p| p.defs().iter().any(|d| d.function.name == call.name)).unwrap_or(false);
+            if exists {
+                if !self.approve(&call.name, &detail) {
+                    return "DENIED: the user rejected this action.".into();
+                }
+                if let Some(out) = pool.lock().ok().and_then(|mut p| p.call_with(&call.name, args, Some(self.cancel))) {
+                    return out;
+                }
+            }
+        }
+        format!("ERROR: unknown tool '{}'", call.name)
+    }
+
+    fn approve(&mut self, tool: &str, detail: &str) -> bool {
+        if self.cfg.permission == Permission::Auto || self.always {
+            return true;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.emit(AgentEvent::Ask { tool: tool.into(), detail: detail.into(), reply: tx });
+        loop {
+            if self.cancelled() {
+                return false;
+            }
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Approval::Yes) => return true,
+                Ok(Approval::Always) => {
+                    self.always = true;
+                    return true;
+                }
+                Ok(Approval::No) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
+
+    fn update_todos(&mut self, args: &Value) -> String {
+        let list = args.get("todos").cloned().unwrap_or(Value::Null);
+        match serde_json::from_value::<Vec<Todo>>(list) {
+            Ok(t) if !t.is_empty() => {
+                self.todos = t;
+                self.emit(AgentEvent::Todos(self.todos.clone()));
+                let done = todos_done(&self.todos);
+                let next = self.todos.iter().find(|t| t.status != TodoStatus::Done).map(|t| t.text.as_str());
+                match next {
+                    Some(n) => format!("plan saved: {done}/{} done. Next: {n}", self.todos.len()),
+                    None => format!("plan saved: all {done} items done."),
+                }
+            }
+            Ok(_) => "ERROR: todos is empty".into(),
+            Err(e) => format!("ERROR: bad todos ({e}). Format: {{\"todos\":[{{\"text\":\"…\",\"status\":\"pending|in_progress|done\"}}]}}"),
+        }
+    }
+
+    /// Компактація при заповненні контексту:
+    /// 1) маскування старих tool-виводів і картинок (без LLM); 2) саммарі моделлю, якщо мало.
+    pub fn maybe_compact(&mut self, history: &mut Vec<Message>) -> Result<(), String> {
+        let budget = self.cfg.api.ctx_tokens.saturating_sub(self.cfg.api.max_out_tokens).max(2048);
+        let before = self.used_tokens(history);
+        if before < budget * 3 / 4 {
+            return Ok(());
+        }
+        mask_old(history, 8);
+        let mid = self.used_tokens(history);
+        if mid < budget * 3 / 5 {
+            self.emit(AgentEvent::Compacted { before, after: mid, summarized: false });
+            return Ok(());
+        }
+        self.emit(AgentEvent::Status("стискаю контекст…".into()));
+        self.summarize(history, 6)?;
+        let after = self.used_tokens(history);
+        self.emit(AgentEvent::Compacted { before, after, summarized: true });
+        Ok(())
+    }
+
+    /// Примусове стиснення (/compact).
+    pub fn force_compact(&mut self, history: &mut Vec<Message>) -> Result<(), String> {
+        let before = self.used_tokens(history);
+        mask_old(history, 6);
+        self.summarize(history, 4)?;
+        let after = self.used_tokens(history);
+        self.emit(AgentEvent::Compacted { before, after, summarized: true });
+        Ok(())
+    }
+
+    /// Стиснути все до останнього user-повідомлення з `keep` хвоста в саммарі всередині system.
+    fn summarize(&mut self, history: &mut Vec<Message>, keep: usize) -> Result<(), String> {
+        let sys = usize::from(history.first().map(|m| m.role == "system").unwrap_or(false));
+        let limit = history.len().saturating_sub(keep);
+        let Some(split) = (sys + 1..=limit).rev().find(|&i| history[i].role == "user" && !(history[i].auto && history[i - 1].role == "tool")) else {
+            return Ok(());
+        };
+        let mut transcript = String::new();
+        for m in &history[sys..split] {
+            let mut t = m.content.as_text();
+            if t.len() > 600 {
+                t = format!("{}…", &t[..floor(&t, 600)]);
+            }
+            if let Some(calls) = &m.tool_calls {
+                for c in calls {
+                    t.push_str(&format!(" [call {} {}]", c.function.name, tools::summarize_args(&c.function.name, &c.function.arguments)));
+                }
+            }
+            transcript.push_str(&format!("[{}] {}\n", m.role, t));
+        }
+        let cap = (self.cfg.api.ctx_tokens as usize * 2).max(8000);
+        if transcript.len() > cap {
+            let start = transcript.len() - cap;
+            let start = (start..transcript.len()).find(|&i| transcript.is_char_boundary(i)).unwrap_or(0);
+            transcript = transcript[start..].to_string();
+        }
+        let prompt = [
+            Message::system(
+                "Summarize this agent session for continuation in <=250 words: goal, decisions, files changed, \
+                 current state, open problems, next steps. Keep exact file paths and names.",
+            ),
+            Message::user(&transcript),
+        ];
+        let res = (self.chat)(&prompt, None, &mut |_| {})?;
+        if res.cancelled || res.content.trim().is_empty() {
+            return Ok(());
+        }
+        let mut new = Vec::with_capacity(history.len() - split + 1);
+        let base = if sys == 1 { history[0].content.as_text() } else { String::new() };
+        new.push(Message::system(&format!("{base}\n\n## Summary of earlier work\n{}", res.content.trim())));
+        new.extend(history.drain(split..));
+        *history = new;
+        Ok(())
+    }
+
+    /// «Комплексна робота»: план (todo) → виконання → перевірка (DONE) → [покращення до дедлайну].
+    pub fn run_complex(&mut self, history: &mut Vec<Message>, task: &str, images: &[String], deadline: Option<Duration>, max_rounds: u32) -> Result<(), String> {
+        let start = Instant::now();
+        let mut verified = false;
+        for round in 0..max_rounds.max(1) {
+            if self.cancelled() {
+                break;
+            }
+            let left = deadline.map(|d| d.saturating_sub(start.elapsed()));
+            if left == Some(Duration::ZERO) && round > 0 {
+                self.emit(AgentEvent::Progress("час вичерпано — зупинка".into()));
+                break;
+            }
+            let open: Vec<String> = self.todos.iter().filter(|t| t.status != TodoStatus::Done).map(|t| t.text.clone()).collect();
+            let (stage, input) = if round == 0 && !open.is_empty() {
+                (
+                    "виконання",
+                    format!(
+                        "{task}\n\n[Autonomous mode] Execute the existing todo plan now, item by item: mark each in_progress, do it, verify with real commands (build/tests), mark done. Adjust the plan if reality differs. Do not stop until all items are done."
+                    ),
+                )
+            } else if round == 0 {
+                (
+                    "план",
+                    format!(
+                        "{task}\n\n[Autonomous mode] First make a plan with the todo tool, then execute every item, \
+                         verifying with real commands (build/tests). Do not stop until all items are done."
+                    ),
+                )
+            } else if self.todos.is_empty() {
+                ("план", "Continue the task. Create the todo plan first if it is missing.".to_string())
+            } else if !open.is_empty() {
+                ("виконання", format!("Continue. Unfinished items: {}. Work on them now.", open.join("; ")))
+            } else if !verified {
+                (
+                    "перевірка",
+                    "All plan items are done. Verify the result with real commands (build, tests, run) and fix anything broken. \
+                     If everything works, reply with a short summary and DONE on the last line."
+                        .to_string(),
+                )
+            } else {
+                let mins = left.map(|l| l.as_secs() / 60).unwrap_or(0);
+                (
+                    "покращення",
+                    format!(
+                        "~{mins} min remain. Improve the result without breaking it: add tests for edge cases, simplify \
+                         the weakest code, update docs. Re-run tests. Reply DONE when this pass is finished."
+                    ),
+                )
+            };
+            self.emit(AgentEvent::Progress(format!("раунд {} · {stage}", round + 1)));
+            let imgs: &[String] = if round == 0 { images } else { &[] };
+            match self.run_turn(history, &input, imgs, round > 0)? {
+                TurnEnd::Cancelled => break,
+                TurnEnd::Answered(text) => {
+                    let done = text.lines().rev().take(3).any(|l| l.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("done"));
+                    if stage == "перевірка" && done {
+                        verified = true;
+                        self.emit(AgentEvent::Progress("перевірку пройдено ✓".into()));
+                        if deadline.is_none() {
+                            break;
+                        }
+                    }
+                }
+                TurnEnd::StepLimit => {}
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Останні n текстів історії (для рефлексії).
-fn tail_text(history: &[Message], n: usize) -> String {
-    history
-        .iter()
-        .rev()
-        .take(n)
-        .map(|m| m.content.as_text())
-        .collect::<Vec<_>>()
-        .join("\n---\n")
+impl<'a> Agent<'a> {
+    /// Етап 1 комплексної роботи: лише план (без змін у файлах).
+    pub fn run_plan(&mut self, history: &mut Vec<Message>, task: &str, images: &[String]) -> Result<(), String> {
+        self.plan_only = true;
+        self.todos.clear();
+        self.emit(AgentEvent::Todos(Vec::new()));
+        self.emit(AgentEvent::Progress("планування".into()));
+        let input = format!(
+            "{task}\n\n[Planning mode] Do NOT implement anything yet. Inspect the project as needed (ls, read, grep, read-only commands), then record a concrete step-by-step plan with the todo tool (3-12 items, all pending, each verifiable). Finish with a short summary of the approach, risks and open questions."
+        );
+        let r = self.run_turn(history, &input, images, false);
+        self.plan_only = false;
+        r.map(|_| ())
+    }
+}
+
+fn floor(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Маскування: старі tool-виводи → короткий початок, старі картинки → мітка.
+/// Не потребує LLM-виклику. Останні `keep` повідомлень не чіпаються.
+pub fn mask_old(history: &mut [Message], keep: usize) -> usize {
+    let end = history.len().saturating_sub(keep);
+    let mut n = 0;
+    for m in &mut history[..end] {
+        if m.content.image_count() > 0 {
+            m.content = m.content.without_images();
+            n += 1;
+        }
+        if m.role == "tool" {
+            let t = m.content.as_text();
+            if t.len() > 400 {
+                m.content = format!("{}\n…[old output trimmed]", &t[..floor(&t, 300)]).into();
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    fn scripted(r: Vec<ChatResult>) -> impl Fn(&[Message], Option<&[ToolDef]>, &mut dyn FnMut(StreamEvent)) -> Result<ChatResult, String> {
+        let q = RefCell::new(VecDeque::from(r));
+        move |_m, _t, on| {
+            let r = q.borrow_mut().pop_front().ok_or("скрипт закінчився".to_string())?;
+            if !r.content.is_empty() {
+                on(StreamEvent::Text(r.content.clone()));
+            }
+            Ok(r)
+        }
+    }
+
+    fn call(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall { id: id.into(), name: name.into(), arguments: args.into() }
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
 
     #[test]
-    fn loop_runs_tools_then_finishes() {
-        let cfg = Config { max_steps: 5, ..Default::default() };
-        let mut history = vec![Message::system("s")];
+    fn loop_runs_tools_in_cwd_then_finishes() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_loop");
         let chat = scripted(vec![
-            (
-                String::new(),
-                vec![ToolCall {
-                    id: "c1".into(),
-                    name: "write".into(),
-                    arguments: r#"{"path":"mk_test_agent.txt","content":"ok"}"#.into(),
-                }],
-            ),
-            (String::from("готово"), vec![]),
+            ChatResult::tools(vec![call("c1", "write", r#"{"path":"f.txt","content":"ok"}"#)]),
+            ChatResult::text("готово"),
         ]);
-        let api = cfg.api.clone();
-        let target = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Medium };
+        let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        run_turn(&target, &cfg, &mut history, "зроби файл", &[], &chat, &mut |e| events.push(e)).unwrap();
-
-        // історія: system + user + assistant(tool_calls) + tool + assistant
-        assert_eq!(history.len(), 5);
-        assert_eq!(history[3].role, "tool");
-        assert!(history[2].tool_calls.is_some());
-        assert!(std::path::Path::new("mk_test_agent.txt").exists());
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Assistant(t) if t == "готово")));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done)));
-        std::fs::remove_file("mk_test_agent.txt").ok();
+        let mut on = |e: AgentEvent| events.push(e);
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = vec![Message::system("s")];
+        assert_eq!(a.run_turn(&mut h, "зроби файл", &[], false).unwrap(), TurnEnd::Answered("готово".into()));
+        assert_eq!(h.len(), 5);
+        assert_eq!(h[3].role, "tool");
+        assert_eq!(h[3].name.as_deref(), Some("write"));
+        assert!(dir.join("f.txt").exists());
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Delta(t) if t == "готово")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn step_limit_reports_error() {
         let cfg = Config { max_steps: 2, ..Default::default() };
-        let mut history = Vec::new();
-        let script = std::cell::RefCell::new(std::collections::VecDeque::from(vec![
-            (
-                String::new(),
-                vec![ToolCall { id: "a".into(), name: "ls".into(), arguments: "{}".into() }],
-            ),
-            (
-                String::new(),
-                vec![ToolCall { id: "b".into(), name: "ls".into(), arguments: "{}".into() }],
-            ),
-        ]));
-        let chat = move |_t: &openai::ChatTarget, _m: &[Message], _tools| {
-            script.borrow_mut().pop_front().ok_or("скрипт закінчився".to_string())
-        };
-        let api = cfg.api.clone();
-        let target = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Medium };
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("a", "ls", "{}")]),
+            ChatResult::tools(vec![call("b", "ls", r#"{"path":"."}"#)]),
+        ]);
+        let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        run_turn(&target, &cfg, &mut history, "x", &[], &chat, &mut |e| events.push(e)).unwrap();
+        let mut on = |e: AgentEvent| events.push(e);
+        let mut a = Agent::new(&cfg, std::env::temp_dir(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        assert_eq!(a.run_turn(&mut h, "x", &[], false).unwrap(), TurnEnd::StepLimit);
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Error(_))));
     }
 
     #[test]
-    fn unknown_tool_returns_message() {
-        let mut conns: Vec<Option<McpConnection>> = vec![];
-        let map: Vec<(String, McpTool)> = vec![];
-        let call = ToolCall { id: "x".into(), name: "nonexistent".into(), arguments: "{}".into() };
-        let out = execute_call(&call, &mut conns, &map);
-        assert!(out.contains("не знайдено"));
-    }
-
-    #[test]
-    fn read_image_attaches_media_to_history() {
-        let cfg = Config { max_steps: 4, ..Default::default() };
-        let img = std::env::temp_dir().join("mk_harness_agent_pic.png");
-        std::fs::write(&img, b"fakepng").unwrap();
-        let mut history = Vec::new();
-        let script = std::cell::RefCell::new(std::collections::VecDeque::from(vec![
-            (
-                String::new(),
-                vec![ToolCall {
-                    id: "r1".into(),
-                    name: "read".into(),
-                    arguments: serde_json::json!({ "path": img.to_str().unwrap() }).to_string(),
-                }],
-            ),
-            (String::from("бачу картинку"), vec![]),
-        ]));
-        let chat = move |_t: &openai::ChatTarget, _m: &[Message], _tools| {
-            script.borrow_mut().pop_front().ok_or("скрипт закінчився".to_string())
-        };
-        let api = cfg.api.clone();
-        let target = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Medium };
-        run_turn(&target, &cfg, &mut history, "подивись", &[], &chat, &mut |_| {}).unwrap();
-        // user + assistant(tool_calls) + tool + user(media) + assistant
-        assert_eq!(history.len(), 5);
-        let media = &history[3];
-        assert_eq!(media.role, "user");
-        assert_eq!(media.content.image_count(), 1);
-        std::fs::remove_file(&img).ok();
-    }
-
-    fn scripted(responses: Vec<(String, Vec<ToolCall>)>) -> impl Fn(&openai::ChatTarget, &[Message], Option<Vec<openai::ToolDef>>) -> Result<(String, Vec<ToolCall>), String> {
-        let script = std::cell::RefCell::new(std::collections::VecDeque::from(responses));
-        move |_t: &openai::ChatTarget, _m: &[Message], _tools| {
-            script.borrow_mut().pop_front().ok_or("скрипт закінчився".to_string())
-        }
-    }
-
-    #[test]
-    fn run_turn_streams_and_finishes() {
-        // Дельта-шматки емітує wrapper у GUI (він же викликає stream_chat з колбеком);
-        // тут перевіряємо, що run_turn коректно доводить історію до фіналу.
+    fn invalid_json_and_repeats_are_reported_to_model() {
         let cfg = Config::default();
-        let chat = scripted(vec![("фінал".to_string(), vec![])]);
-        let api = cfg.api.clone();
-        let target = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::None };
-        let mut history = vec![Message::system("s")];
-        let mut events = Vec::new();
-        run_turn(&target, &cfg, &mut history, "привіт", &[], &chat, &mut |e| events.push(e)).unwrap();
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done)));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Assistant(t) if t == "фінал")));
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("a", "ls", "{bad")]),
+            ChatResult::tools(vec![call("b", "ls", "{}")]),
+            ChatResult::tools(vec![call("c", "ls", "{}")]),
+            ChatResult::tools(vec![call("d", "ls", "{}")]),
+            ChatResult::text("ok"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, std::env::temp_dir(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "x", &[], false).unwrap();
+        let tools: Vec<String> = h.iter().filter(|m| m.role == "tool").map(|m| m.content.as_text()).collect();
+        assert!(tools[0].contains("invalid JSON"));
+        assert!(tools[3].starts_with("REPEAT"), "{:?}", tools[3]);
     }
 
     #[test]
-    fn compact_history_replaces_old_with_summary() {
-        let mut history = vec![Message::system("s")];
-        for i in 0..8 {
-            history.push(Message::user(&format!(" msg {i} ")));
-            history.push(Message::assistant(&format!(" ans {i} "), None));
-        }
-        let before = history.len();
-        let mut chat = scripted(vec![("ЦІЛЬ: зробити X; файли: a.txt".into(), vec![])]);
+    fn image_from_read_goes_after_all_tool_results() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_img");
+        std::fs::write(dir.join("x.png"), [0x89u8, b'P', b'N', b'G', 0, 0, 0, 0]).unwrap();
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("r", "read", r#"{"path":"x.png"}"#), call("l", "ls", "{}")]),
+            ChatResult::text("ok"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "глянь", &[], false).unwrap();
+        let roles: Vec<&str> = h.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "tool", "user", "assistant"], "{roles:?}");
+        assert!(h[4].auto && h[4].content.image_count() == 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plan_mode_blocks_writes_and_records_plan() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_plan");
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("w", "write", r#"{"path":"x.txt","content":"no"}"#)]),
+            ChatResult::tools(vec![call("t", "todo", r#"{"todos":[{"text":"a","status":"pending"},{"text":"b","status":"pending"}]}"#)]),
+            ChatResult::text("план готовий"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        a.run_plan(&mut h, "задача", &[]).unwrap();
+        assert!(!dir.join("x.txt").exists(), "у режимі плану файли не змінюються");
+        assert!(h.iter().any(|m| m.role == "tool" && m.content.as_text().starts_with("DENIED: planning")));
+        assert_eq!(a.todos.len(), 2);
+        assert!(!a.plan_only, "після плану режим знято");
+        assert!(h.iter().any(|m| m.role == "user" && m.content.as_text().contains("[Planning mode]")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn complex_with_existing_plan_starts_with_execution() {
+        let cfg = Config::default();
+        let chat = scripted(vec![ChatResult::text("ok")]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, std::env::temp_dir(), &chat, &cancel, &mut on);
+        a.todos = vec![Todo { text: "a".into(), status: TodoStatus::Pending }];
+        let mut h = Vec::new();
+        a.run_complex(&mut h, "задача", &[], None, 1).unwrap();
+        let first = h.iter().find(|m| m.role == "user").unwrap().content.as_text();
+        assert!(first.contains("Execute the existing todo plan"), "{first}");
+    }
+
+    #[test]
+    fn todo_tool_updates_plan_and_emits() {
+        let cfg = Config::default();
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("t", "todo", r#"{"todos":[{"content":"a","status":"completed"},{"text":"b","status":"pending"}]}"#)]),
+            ChatResult::text("ok"),
+        ]);
+        let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        let removed = {
-            let api = Config::default().api;
-            let t = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Medium };
-            compact_history(&t, &mut history, &chat, &mut |e| events.push(e)).unwrap()
+        let mut on = |e: AgentEvent| events.push(e);
+        let mut a = Agent::new(&cfg, std::env::temp_dir(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "x", &[], false).unwrap();
+        assert_eq!(a.todos.len(), 2);
+        assert_eq!(todos_done(&a.todos), 1);
+        assert!(h.iter().any(|m| m.content.as_text().contains("Next: b")));
+        drop(a);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Todos(t) if t.len() == 2)));
+    }
+
+    #[test]
+    fn ask_mode_denied_action_is_not_executed() {
+        let cfg = Config { permission: Permission::Ask, ..Default::default() };
+        let dir = tmp("mk_agent_ask");
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("w", "write", r#"{"path":"no.txt","content":"x"}"#)]),
+            ChatResult::text("ok"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |e: AgentEvent| {
+            if let AgentEvent::Ask { reply, .. } = e {
+                reply.send(Approval::No).unwrap();
+            }
         };
-        assert!(removed > 0);
-        assert!(history[1].content.as_text().starts_with("[Стисла історія]"));
-        assert!(history[1].content.as_text().contains("ЦІЛЬ"));
-        assert!(history.len() < before);
-        assert!(matches!(events[0], AgentEvent::Compacted(_)));
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "x", &[], false).unwrap();
+        assert!(!dir.join("no.txt").exists());
+        assert!(h.iter().any(|m| m.content.as_text().starts_with("DENIED")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn run_complex_finishes_on_done_reflection() {
-        let cfg = Config { max_steps: 5, ..Default::default() };
-        let mut history = vec![Message::system("s")];
-        // раунд 1: tool-виклик + фінальна відповідь; рефлексія: DONE
-        let mut chat = scripted(vec![
-            (
-                String::new(),
-                vec![ToolCall { id: "w".into(), name: "write".into(), arguments: r#"{"path":"mk_test_complex.txt","content":"v"}"#.into() }],
-            ),
-            ("зробив".into(), vec![]),
-            ("DONE".into(), vec![]),
-        ]);
-        let api = cfg.api.clone();
-        let t = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Medium };
-        let mut events = Vec::new();
-        run_complex(&t, &cfg, &mut history, "зроби файл", &[], None, &chat, &mut |e| events.push(e)).unwrap();
-        assert!(std::path::Path::new("mk_test_complex.txt").exists());
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ComplexDone)));
-        // рівно один раунд: жодного «Ще не готово»-продовження
-        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Progress(s) if s.contains("готово"))));
-        std::fs::remove_file("mk_test_complex.txt").ok();
+    fn cancel_stops_before_next_step() {
+        let cfg = Config::default();
+        let cancel = AtomicBool::new(false);
+        let chat = |_m: &[Message], _t: Option<&[ToolDef]>, _on: &mut dyn FnMut(StreamEvent)| -> Result<ChatResult, String> {
+            Ok(ChatResult::tools(vec![call("x", "ls", "{}")]))
+        };
+        let mut n = 0;
+        let flag = &cancel;
+        let mut on = |e: AgentEvent| {
+            if matches!(e, AgentEvent::ToolStart { .. }) {
+                n += 1;
+                flag.store(true, Ordering::Relaxed);
+            }
+        };
+        let mut a = Agent::new(&cfg, std::env::temp_dir(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        assert_eq!(a.run_turn(&mut h, "x", &[], false).unwrap(), TurnEnd::Cancelled);
+        drop(a);
+        assert_eq!(n, 1);
     }
 
     #[test]
-    fn run_complex_respects_deadline() {
-        let cfg = Config { max_steps: 5, ..Default::default() };
-        let mut history = vec![Message::system("s")];
-        // раунд 1 виконується, потім бюджет 0-(ms) → зупинка до рефлексії
-        let mut chat = scripted(vec![
-            ("зробив".into(), vec![]),
-            ("DONE".into(), vec![]),
-        ]);
-        let api = cfg.api.clone();
-        let t = openai::ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Medium };
+    fn repair_adds_missing_tool_results_and_drops_orphans() {
+        let mut h = vec![
+            Message::user("u"),
+            Message::tool("orphan", "x"),
+            Message::assistant("", Some(vec![ToolCallMsg { id: "a".into(), kind: "function".into(), function: openai::FunctionCall { name: "ls".into(), arguments: "{}".into() } }])),
+            Message::user("next"),
+        ];
+        repair_history(&mut h);
+        let roles: Vec<&str> = h.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+        assert_eq!(h[2].tool_call_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn masking_trims_old_tool_output_only() {
+        let mut h = vec![Message::tool("a", &"x".repeat(5000)), Message::tool("b", &"y".repeat(5000))];
+        assert_eq!(mask_old(&mut h, 1), 1);
+        assert!(h[0].content.as_text().len() < 400);
+        assert_eq!(h[1].content.as_text().len(), 5000);
+    }
+
+    #[test]
+    fn compaction_summarizes_into_system_and_keeps_alternation() {
+        let mut cfg = Config::default();
+        cfg.api.ctx_tokens = 4096;
+        cfg.api.max_out_tokens = 512;
+        let mut h = vec![Message::system("SYS")];
+        for i in 0..12 {
+            h.push(Message::user(&format!("питання {i} {}", "z".repeat(900))));
+            h.push(Message::assistant(&format!("відповідь {i} {}", "q".repeat(900)), None));
+        }
+        let chat = scripted(vec![ChatResult::text("ЦІЛЬ: X; файли: a.rs")]);
+        let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        // deadline=0 → одразу після першого run_complex-перевірки elapsed>=0 на 2-му раунді
-        run_complex(&t, &cfg, &mut history, "завдання", &[], Some(Duration::ZERO), &chat, &mut |e| events.push(e)).unwrap();
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Progress(_))));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ComplexDone)));
+        let mut on = |e: AgentEvent| events.push(e);
+        let mut a = Agent::new(&cfg, std::env::temp_dir(), &chat, &cancel, &mut on);
+        let before = h.len();
+        a.maybe_compact(&mut h).unwrap();
+        assert!(h.len() < before);
+        assert_eq!(h[0].role, "system");
+        assert!(h[0].content.as_text().starts_with("SYS") && h[0].content.as_text().contains("ЦІЛЬ"));
+        assert_eq!(h[1].role, "user", "після system іде user — шаблони чату не ламаються");
+        drop(a);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { summarized: true, .. })));
+    }
+
+    #[test]
+    fn complex_runs_plan_then_verify_until_done() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_complex");
+        let chat = scripted(vec![
+            // раунд 1: план + виконання
+            ChatResult::tools(vec![call("p", "todo", r#"{"todos":[{"text":"файл","status":"in_progress"}]}"#)]),
+            ChatResult::tools(vec![call("w", "write", r#"{"path":"r.txt","content":"v"}"#)]),
+            ChatResult::tools(vec![call("p2", "todo", r#"{"todos":[{"text":"файл","status":"done"}]}"#)]),
+            ChatResult::text("зробив"),
+            // раунд 2: перевірка
+            ChatResult::text("Усе працює.\nDONE"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let mut on = |e: AgentEvent| events.push(e);
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        a.run_complex(&mut h, "зроби файл", &[], None, 6).unwrap();
+        drop(a);
+        assert!(dir.join("r.txt").exists());
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Progress(p) if p.contains("перевірку пройдено"))));
+        assert!(h.iter().any(|m| m.auto), "продовження позначені як службові");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn system_prompt_is_small_and_has_key_rules() {
+        let cfg = Config::default();
+        let p = system_prompt(&cfg, &ProjectInfo { cwd: PathBuf::from("D:\\p"), ..Default::default() }, false);
+        assert!(p.len() < 1400, "системний промпт має бути стислим: {} символів", p.len());
+        assert!(p.contains("cmd.exe") && p.contains("todo") && p.contains("D:\\p") && p.contains("4096"));
+        let tools_json: usize = tools::defs(false).iter().chain([todo_def()].iter()).map(|d| serde_json::to_string(d).unwrap().len()).sum();
+        // промпт + схеми тулів ≈ < 1.3k токенів на старті
+        assert!((p.len() + tools_json) / 3 < 1300, "{}", (p.len() + tools_json) / 3);
     }
 }

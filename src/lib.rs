@@ -1,6 +1,10 @@
 pub mod agent;
+pub mod backends;
 pub mod config;
-pub mod gui;
+pub mod discover;
 pub mod mcp;
 pub mod openai;
+pub mod project;
+pub mod sysmon;
 pub mod tools;
+pub mod gui;

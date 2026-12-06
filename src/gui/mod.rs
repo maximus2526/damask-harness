@@ -1,0 +1,1149 @@
+//! GUI MK-Harness 1.0: сесії, чат, план, події, система (моніторинг + моделі), проєкт.
+mod chat;
+mod dialogs;
+mod markdown;
+mod panels;
+mod system;
+pub mod theme;
+
+use crate::agent::{self, AgentEvent, Approval, Todo};
+use crate::backends::BackendStatus;
+use crate::config::{self, Config, ThinkingLevel};
+use crate::discover::{self, Found};
+use crate::mcp::{McpPool, McpStatus};
+use crate::openai::{self, Message};
+use crate::project::ProjectInfo;
+use crate::sysmon::{self, Monitor};
+use eframe::egui;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EvKind {
+    Tool,
+    Plan,
+    Error,
+    Info,
+}
+
+pub struct EvItem {
+    pub time: String,
+    pub kind: EvKind,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Plan,
+    Events,
+    System,
+    Project,
+}
+
+pub enum Job {
+    Turn { text: String, images: Vec<String> },
+    Complex { task: String, images: Vec<String>, minutes: Option<f64>, rounds: u32 },
+    /// Етап 1 автономної роботи: лише план.
+    Plan { text: String, images: Vec<String> },
+    Compact,
+}
+
+/// Поточний запуск агента.
+pub struct Run {
+    rx: mpsc::Receiver<AgentEvent>,
+    cancel: Arc<AtomicBool>,
+    pub started: Instant,
+    pub session_id: u32,
+    pub complex: bool,
+    pub status: String,
+    stop_at: Option<Instant>,
+    pub live_text: String,
+    pub live_reason: String,
+    /// (id, тул, аргументи, старт)
+    pub pending: Vec<(String, String, String, Instant)>,
+    finished: bool,
+    cancelled: bool,
+}
+
+/// Стан підключення до моделі.
+#[derive(Clone, PartialEq)]
+pub enum Conn {
+    Checking,
+    Online,
+    Offline(String),
+}
+
+/// Відкладена дія з UI (щоб не конфліктувати з позиченнями під час рендеру).
+pub enum Action {
+    Send(String),
+    SetInput(String),
+    Retry,
+    EditFrom(usize),
+    Copy(String),
+    OpenSettings,
+    OpenConnect,
+    ShowMore,
+    PickFolder,
+    ExecutePlan,
+    Stop,
+}
+
+/// Стан діалогів і дрібниць інтерфейсу.
+pub struct UiState {
+    pub tab: Tab,
+    pub settings: bool,
+    pub complex: bool,
+    pub complex_task: String,
+    /// Перемикач «Автономно» в композері.
+    pub autonomous: bool,
+    /// Автономна робота починається з окремого етапу планування.
+    pub plan_first: bool,
+    pub complex_timed: bool,
+    pub complex_minutes: String,
+    pub complex_rounds: u32,
+    pub palette: bool,
+    pub palette_q: String,
+    pub palette_sel: usize,
+    pub rename: Option<(usize, String)>,
+    pub confirm_delete: Option<usize>,
+    pub new_mcp: (String, String, String),
+    pub plan_input: String,
+    pub show_n: usize,
+    pub focus_input: bool,
+    /// Підтвердження старту бекенда при зайнятому GPU: (індекс, пресет).
+    pub confirm_start: Option<(usize, Option<String>)>,
+    pub backend_preset: Vec<usize>,
+    pub ollama_pick: String,
+    pub conn_test: Option<String>,
+    /// Вікно «Підключення до ШІ».
+    pub connect: bool,
+    pub session_q: String,
+    pub settings_page: usize,
+}
+
+pub struct MkApp {
+    pub cfg: Config,
+    pub input: String,
+    pub attach: Vec<String>,
+    /// Черга повідомлень: (session id, текст, вкладення) — кожне йде у свою сесію.
+    pub queue: Vec<(u32, String, Vec<String>)>,
+    pub run: Option<Run>,
+    pub events: VecDeque<EvItem>,
+    pub ask: Option<(String, String, mpsc::Sender<Approval>)>,
+    /// session id → (токенів у контексті, ток/с)
+    pub usage: HashMap<u32, (u32, f32)>,
+    pub models: Vec<String>,
+    models_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    pub mcp: Arc<Mutex<McpPool>>,
+    pub mcp_status: Vec<McpStatus>,
+    mcp_at: Instant,
+    pub project: ProjectInfo,
+    pub monitor: Arc<Monitor>,
+    pub backends: Vec<BackendStatus>,
+    backends_rx: Option<mpsc::Receiver<Vec<BackendStatus>>>,
+    backends_at: Option<Instant>,
+    action_rx: (mpsc::Sender<String>, mpsc::Receiver<String>),
+    pub last_error: Option<String>,
+    pub toast: Option<(String, Instant)>,
+    pub ui: UiState,
+    title: String,
+    pub conn: Conn,
+    pub found: Vec<Found>,
+    pub scanning: bool,
+    discover_rx: Option<mpsc::Receiver<Vec<Found>>>,
+    auto_connect_pending: bool,
+    auto_tried: bool,
+    /// Тестовий хук MK_SEND: надіслати текст, щойно з'явиться з'єднання.
+    pending_send: Option<String>,
+    /// session id → задача, для якої складено план (для «Виконати за планом»).
+    pub plan_task: HashMap<u32, String>,
+}
+
+fn now_hm() -> String {
+    // локальний час без chrono: секунди доби з урахуванням зсуву часового поясу недоступні в std,
+    // тому показуємо час від старту застосунку, якщо не вдасться — UTC.
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let local = secs as i64 + tz_offset_secs();
+    let d = local.rem_euclid(86_400);
+    format!("{:02}:{:02}", d / 3600, d / 60 % 60)
+}
+
+#[cfg(windows)]
+fn tz_offset_secs() -> i64 {
+    #[repr(C)]
+    struct Tzi {
+        bias: i32,
+        rest: [u8; 168],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTimeZoneInformation(tz: *mut Tzi) -> u32;
+    }
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let mut t = Tzi { bias: 0, rest: [0; 168] };
+        let r = unsafe { GetTimeZoneInformation(&mut t) };
+        // daylight bias лежить у rest[164..168] (DaylightBias); стандартний — у [80..84]
+        let std_bias = i32::from_le_bytes(t.rest[80..84].try_into().unwrap_or([0; 4]));
+        let dl_bias = i32::from_le_bytes(t.rest[164..168].try_into().unwrap_or([0; 4]));
+        let extra = if r == 2 { dl_bias } else { std_bias };
+        -((t.bias + extra) as i64) * 60
+    })
+}
+
+#[cfg(not(windows))]
+fn tz_offset_secs() -> i64 {
+    0
+}
+
+/// Відкрити файл/папку в системі (провідник, редактор за замовчуванням).
+pub fn open_path(p: &std::path::Path) {
+    let _ = std::process::Command::new("explorer").arg(p).spawn();
+}
+
+impl MkApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::setup(&cc.egui_ctx);
+        let cfg = Config::load();
+        let cwd = cfg.active_session().map(|s| s.cwd_path()).unwrap_or_default();
+        let ctx = cc.egui_ctx.clone();
+        let monitor = sysmon::spawn(move |_detailed| ctx.request_repaint());
+        if let Ok(mut p) = monitor.disk_path.lock() {
+            *p = cwd.to_string_lossy().to_string();
+        }
+        let n_back = cfg.backends.len();
+        let mut app = MkApp {
+            project: ProjectInfo::scan(&cwd),
+            cfg,
+            input: String::new(),
+            attach: Vec::new(),
+            queue: Vec::new(),
+            run: None,
+            events: VecDeque::new(),
+            ask: None,
+            usage: HashMap::new(),
+            models: Vec::new(),
+            models_rx: None,
+            mcp: Arc::new(Mutex::new(McpPool::default())),
+            mcp_status: Vec::new(),
+            mcp_at: Instant::now(),
+            monitor,
+            backends: Vec::new(),
+            backends_rx: None,
+            backends_at: None,
+            action_rx: mpsc::channel(),
+            last_error: None,
+            toast: None,
+            ui: UiState {
+                tab: Tab::Plan,
+                settings: false,
+                complex: false,
+                complex_task: String::new(),
+                autonomous: false,
+                plan_first: true,
+                complex_timed: false,
+                complex_minutes: "30".into(),
+                complex_rounds: 12,
+                palette: false,
+                palette_q: String::new(),
+                palette_sel: 0,
+                rename: None,
+                confirm_delete: None,
+                new_mcp: Default::default(),
+                plan_input: String::new(),
+                show_n: 80,
+                focus_input: true,
+                confirm_start: None,
+                backend_preset: vec![0; n_back],
+                ollama_pick: String::new(),
+                conn_test: None,
+                connect: false,
+                session_q: String::new(),
+                settings_page: 0,
+            },
+            title: String::new(),
+            conn: Conn::Checking,
+            found: Vec::new(),
+            scanning: false,
+            discover_rx: None,
+            auto_connect_pending: false,
+            auto_tried: false,
+            pending_send: std::env::var("MK_SEND").ok().filter(|s| !s.is_empty()),
+            plan_task: HashMap::new(),
+        };
+        cc.egui_ctx.set_zoom_factor(app.cfg.ui.scale);
+        for w in config::take_load_warnings() {
+            app.event(EvKind::Error, w.clone());
+            app.toast(format!("⚠ {w}"));
+        }
+        // для скріншот-тестів: MK_OPEN=settings[:N]|connect|system|palette|complex
+        if let Ok(v) = std::env::var("MK_OPEN") {
+            let (what, n) = v.split_once(':').map(|(a, b)| (a.to_string(), b.parse().unwrap_or(0))).unwrap_or((v.clone(), 0));
+            match what.as_str() {
+                "settings" => {
+                    app.ui.settings = true;
+                    app.ui.settings_page = n;
+                }
+                "connect" => app.ui.connect = true,
+                "system" => {
+                    app.cfg.show_right = true;
+                    app.ui.tab = Tab::System;
+                }
+                "palette" => app.ui.palette = true,
+                "complex" => app.ui.complex = true,
+                "auto" => app.ui.autonomous = true,
+                _ => {}
+            }
+        }
+        app.fetch_models();
+        app
+    }
+
+    // ---- доступ до сесій -------------------------------------------------
+    pub fn active(&self) -> &config::Session {
+        let i = self.cfg.active.min(self.cfg.sessions.len() - 1);
+        &self.cfg.sessions[i]
+    }
+    pub fn active_mut(&mut self) -> &mut config::Session {
+        let i = self.cfg.active.min(self.cfg.sessions.len() - 1);
+        &mut self.cfg.sessions[i]
+    }
+    fn session_by_id(&mut self, id: u32) -> Option<&mut config::Session> {
+        self.cfg.sessions.iter_mut().find(|s| s.id == id)
+    }
+    pub fn is_running(&self) -> bool {
+        self.run.is_some()
+    }
+    pub fn running_here(&self) -> bool {
+        self.run.as_ref().map(|r| r.session_id == self.active().id).unwrap_or(false)
+    }
+
+    pub fn toast(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()));
+    }
+
+    pub fn event(&mut self, kind: EvKind, text: impl Into<String>) {
+        self.events.push_back(EvItem { time: now_hm(), kind, text: text.into() });
+        while self.events.len() > 300 {
+            self.events.pop_front();
+        }
+    }
+
+    pub fn save_cfg(&self) {
+        let _ = self.cfg.save();
+    }
+
+    fn save_active(&self) {
+        let _ = config::save_session(self.active());
+    }
+
+    // ---- запуск агента ---------------------------------------------------
+    pub fn start(&mut self, job: Job, ctx: &egui::Context) {
+        let sid = self.active().id;
+        self.start_for(sid, job, ctx);
+    }
+
+    /// Запустити задачу в конкретній сесії (за id — індекси змінюються при видаленні).
+    pub fn start_for(&mut self, sid: u32, job: Job, ctx: &egui::Context) {
+        if self.run.is_some() {
+            match job {
+                Job::Turn { text, images } => {
+                    self.queue.push((sid, text, images));
+                    self.toast("Додано в чергу — піде після поточної задачі");
+                }
+                _ => self.toast("Агент зараз працює — дочекайся завершення або зупини (Esc)"),
+            }
+            return;
+        }
+        let Some(idx) = self.cfg.sessions.iter().position(|s| s.id == sid) else { return };
+        self.last_error = None;
+        let complex = matches!(job, Job::Complex { .. });
+        let planning = matches!(job, Job::Plan { .. });
+        if complex || planning {
+            self.cfg.show_right = true;
+            self.ui.tab = Tab::Plan;
+        }
+        // легкий клон налаштувань без історій усіх сесій
+        let sessions = std::mem::take(&mut self.cfg.sessions);
+        let wcfg = self.cfg.clone();
+        self.cfg.sessions = sessions;
+        let s = self.cfg.sessions[idx].clone();
+        let project = if idx == self.cfg.active { self.project.clone() } else { ProjectInfo::scan(&s.cwd_path()) };
+        let pool = self.mcp.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let c2 = cancel.clone();
+        let ctx2 = ctx.clone();
+        std::thread::Builder::new()
+            .name("agent".into())
+            .spawn(move || worker(wcfg, s, project, pool, c2, tx, ctx2, job))
+            .expect("agent thread");
+        self.run = Some(Run {
+            rx,
+            cancel,
+            started: Instant::now(),
+            session_id: sid,
+            complex,
+            status: "старт…".into(),
+            stop_at: None,
+            live_text: String::new(),
+            live_reason: String::new(),
+            pending: Vec::new(),
+            finished: false,
+            cancelled: false,
+        });
+        self.ui.tab = if complex { Tab::Plan } else { self.ui.tab };
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(r) = &mut self.run {
+            r.cancel.store(true, Ordering::Relaxed);
+            r.stop_at.get_or_insert_with(Instant::now);
+            r.status = "зупиняю…".into();
+        }
+        if let Some((_, _, tx)) = self.ask.take() {
+            let _ = tx.send(Approval::No);
+        }
+        self.queue.clear();
+    }
+
+    fn poll_run(&mut self, ctx: &egui::Context) {
+        let Some(mut run) = self.run.take() else { return };
+        let mut done = false;
+        loop {
+            match run.rx.try_recv() {
+                Ok(ev) => self.apply_event(&mut run, ev),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        // зупинка не дочекалась воркера (блокуюче читання) — від'єднуємось
+        let detach = run.stop_at.map(|t| t.elapsed() > Duration::from_secs(4)).unwrap_or(false);
+        if done || run.finished || detach {
+            self.finish(run, ctx);
+        } else {
+            self.run = Some(run);
+        }
+    }
+
+    fn apply_event(&mut self, run: &mut Run, ev: AgentEvent) {
+        let sid = run.session_id;
+        match ev {
+            AgentEvent::Status(s) => run.status = s,
+            AgentEvent::Delta(t) => run.live_text.push_str(&t),
+            AgentEvent::ReasoningDelta(r) => run.live_reason.push_str(&r),
+            AgentEvent::Msg(m) => {
+                if m.role == "assistant" {
+                    run.live_text.clear();
+                    run.live_reason.clear();
+                }
+                if m.role == "tool" {
+                    let id = m.tool_call_id.clone().unwrap_or_default();
+                    run.pending.retain(|p| p.0 != id);
+                    let name = m.name.clone().unwrap_or_default();
+                    let out = m.content.as_text();
+                    let bad = chat::is_error_output(&out);
+                    let ms = m.ms;
+                    self.event(if bad { EvKind::Error } else { EvKind::Tool }, format!("{name} · {:.1}с {}", ms as f32 / 1000.0, if bad { "✗" } else { "✓" }));
+                }
+                if let Some(s) = self.session_by_id(sid) {
+                    s.history.push(m);
+                }
+            }
+            AgentEvent::ToolStart { id, name, args } => {
+                run.status = format!("{name}: {}", crate::tools::summarize_args(&name, &args));
+                run.pending.push((id, name, args, Instant::now()));
+            }
+            AgentEvent::Usage { prompt, completion, tps } => {
+                self.usage.insert(sid, (prompt + completion, tps));
+            }
+            AgentEvent::Todos(t) => {
+                let done = agent::todos_done(&t);
+                let total = t.len();
+                if let Some(s) = self.session_by_id(sid) {
+                    s.todos = t;
+                }
+                if self.cfg.ui.auto_panel && total > 1 && !self.cfg.show_right {
+                    self.cfg.show_right = true;
+                    self.ui.tab = Tab::Plan;
+                }
+                self.event(EvKind::Plan, format!("план: {done}/{total}"));
+            }
+            AgentEvent::Compacted { before, after, summarized } => {
+                let how = if summarized { "саммарі" } else { "маскування старих виводів" };
+                self.event(EvKind::Info, format!("контекст стиснено ({how}): {} → {}", theme::fmt_tokens(before), theme::fmt_tokens(after)));
+            }
+            AgentEvent::Progress(p) => {
+                run.status = p.clone();
+                self.event(EvKind::Plan, p);
+            }
+            AgentEvent::Ask { tool, detail, reply } => self.ask = Some((tool, detail, reply)),
+            AgentEvent::Error(e) => {
+                self.event(EvKind::Error, e.clone());
+                self.last_error = Some(e);
+            }
+            AgentEvent::HistorySync { history, todos } => {
+                if let Some(s) = self.session_by_id(sid) {
+                    s.history = history;
+                    s.todos = todos;
+                }
+            }
+            AgentEvent::Finished { cancelled } => {
+                run.finished = true;
+                run.cancelled = cancelled;
+            }
+        }
+    }
+
+    fn finish(&mut self, run: Run, ctx: &egui::Context) {
+        let sid = run.session_id;
+        if let Some(s) = self.session_by_id(sid) {
+            agent::repair_history(&mut s.history);
+            let _ = config::save_session(s);
+        }
+        self.ask = None;
+        let secs = run.started.elapsed().as_secs();
+        // довга робота завершилась, а вікно у фоні — привернути увагу (мигання на панелі задач)
+        if secs >= 20 && !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        let cancelled = run.cancelled || run.stop_at.is_some();
+        if cancelled {
+            self.event(EvKind::Info, "зупинено користувачем");
+        } else if self.last_error.is_none() {
+            let plan_ready = self.plan_task.contains_key(&sid) && self.session_by_id(sid).map(|s| s.todos.iter().any(|t| t.status != agent::TodoStatus::Done)).unwrap_or(false);
+            if run.complex {
+                self.plan_task.remove(&sid);
+                self.toast(format!("✓ Автономну роботу завершено · {}", theme::fmt_dur(secs)));
+            } else if plan_ready {
+                self.toast("План готовий — перевір і натисни «Виконати за планом»");
+            } else {
+                self.toast(format!("✓ Готово · {}", theme::fmt_dur(secs)));
+            }
+        }
+        if !self.queue.is_empty() && (cancelled || self.last_error.is_some()) {
+            let n = self.queue.len();
+            self.queue.clear();
+            self.event(EvKind::Info, format!("черга ({n}) скасована: задачу зупинено або сталася помилка"));
+        }
+        // наступне з черги — у ту сесію, з якої його надіслали (якщо вона ще існує)
+        while !self.queue.is_empty() {
+            let (qsid, text, images) = self.queue.remove(0);
+            if self.cfg.sessions.iter().any(|s| s.id == qsid) {
+                self.start_for(qsid, Job::Turn { text, images }, ctx);
+                break;
+            }
+        }
+    }
+
+    // ---- дії користувача -------------------------------------------------
+    pub fn submit(&mut self, ctx: &egui::Context) {
+        let text = self.input.trim().to_string();
+        if text.is_empty() && self.attach.is_empty() {
+            return;
+        }
+        self.input.clear();
+        if text.starts_with('/') {
+            self.slash(&text, ctx);
+            return;
+        }
+        let images = std::mem::take(&mut self.attach);
+        self.touch_active(&text);
+        if self.ui.autonomous && !self.is_running() {
+            self.start_autonomous(text, images, ctx);
+            return;
+        }
+        self.start(Job::Turn { text, images }, ctx);
+    }
+
+    /// Автономна робота: спершу план (за замовчуванням) або одразу повний цикл.
+    pub fn start_autonomous(&mut self, task: String, images: Vec<String>, ctx: &egui::Context) {
+        let id = self.active().id;
+        self.plan_task.insert(id, task.clone());
+        if self.ui.plan_first {
+            self.start(Job::Plan { text: task, images }, ctx);
+        } else {
+            let (minutes, rounds) = self.complex_limits();
+            self.start(Job::Complex { task, images, minutes, rounds }, ctx);
+        }
+    }
+
+    fn complex_limits(&self) -> (Option<f64>, u32) {
+        let minutes = if self.ui.complex_timed { self.ui.complex_minutes.trim().replace(',', ".").parse::<f64>().ok().filter(|m| *m > 0.0) } else { None };
+        let rounds = if minutes.is_some() { self.ui.complex_rounds.max(30) } else { self.ui.complex_rounds };
+        (minutes, rounds)
+    }
+
+    /// Чи є в активній сесії план, який можна виконати.
+    pub fn can_execute_plan(&self) -> bool {
+        !self.is_running() && self.active().todos.iter().any(|t| t.status != agent::TodoStatus::Done)
+    }
+
+    /// Етап 2: виконати складений план автономно до кінця.
+    pub fn execute_plan(&mut self, ctx: &egui::Context) {
+        if !self.can_execute_plan() {
+            return;
+        }
+        let id = self.active().id;
+        let task = self.plan_task.get(&id).cloned().unwrap_or_else(|| "Виконай план до кінця.".into());
+        let (minutes, rounds) = self.complex_limits();
+        self.active_mut().updated = config::unix_now();
+        self.start(Job::Complex { task, images: Vec::new(), minutes, rounds }, ctx);
+    }
+
+    /// Оновити час сесії; перший запит дає їй назву (як у Claude).
+    pub fn touch_active(&mut self, text: &str) {
+        let s = self.active_mut();
+        s.updated = config::unix_now();
+        let untitled = s.name == NEW_SESSION || s.name == "Робоче" || s.name.starts_with("Сесія ");
+        if untitled && !s.history.iter().any(|m| m.role == "user") {
+            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text).trim();
+            s.name = panels::short(line, 42);
+        }
+        self.save_cfg();
+    }
+
+    pub fn slash(&mut self, cmd: &str, ctx: &egui::Context) {
+        let (name, arg) = cmd.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((cmd, ""));
+        match name {
+            "/clear" => self.clear_session(),
+            "/compact" => self.start(Job::Compact, ctx),
+            "/retry" => self.retry(ctx),
+            "/model" if !arg.is_empty() => {
+                self.active_mut().model = arg.to_string();
+                self.save_cfg();
+                self.toast(format!("Модель: {arg}"));
+            }
+            "/think" => match ThinkingLevel::parse(arg) {
+                Some(l) => {
+                    self.active_mut().thinking = l;
+                    self.save_cfg();
+                    self.toast(l.label());
+                }
+                None => self.toast("Використання: /think none|low|medium|high"),
+            },
+            "/cwd" => self.pick_folder(),
+            "/export" => self.export(),
+            "/complex" => {
+                if arg.is_empty() {
+                    self.ui.autonomous = true;
+                    self.toast("Автономний режим увімкнено — опиши задачу");
+                } else {
+                    self.touch_active(arg);
+                    self.start_autonomous(arg.to_string(), Vec::new(), ctx);
+                }
+            }
+            "/help" | "/" => self.toast("Команди: /clear /compact /retry /model /think /cwd /export /complex"),
+            _ => self.toast(format!("Невідома команда {name}")),
+        }
+    }
+
+    pub fn retry(&mut self, ctx: &egui::Context) {
+        if self.is_running() {
+            return;
+        }
+        let h = &self.active().history;
+        let Some(i) = h.iter().rposition(|m| m.role == "user" && !m.auto) else { return };
+        let raw = h[i].content.as_text();
+        let planning = raw.contains("\n\n[Planning mode]");
+        let text = chat::visible_user_text(&raw).to_string();
+        self.active_mut().history.truncate(i);
+        // планувальний хід повторюємо як планування (без права на запис), а не як звичайний
+        let job = if planning { Job::Plan { text, images: Vec::new() } } else { Job::Turn { text, images: Vec::new() } };
+        self.start(job, ctx);
+    }
+
+    pub fn edit_from(&mut self, i: usize) {
+        if self.is_running() {
+            return;
+        }
+        let Some(m) = self.active().history.get(i) else { return };
+        self.input = chat::visible_user_text(&m.content.as_text()).to_string();
+        self.active_mut().history.truncate(i);
+        self.save_active();
+        self.ui.focus_input = true;
+    }
+
+    pub fn clear_session(&mut self) {
+        if self.running_here() {
+            return;
+        }
+        let s = self.active_mut();
+        s.history.clear();
+        s.todos.clear();
+        let id = s.id;
+        self.usage.remove(&id);
+        self.last_error = None;
+        self.save_active();
+        self.toast("Історію сесії очищено");
+    }
+
+    pub fn new_session(&mut self) {
+        // порожня сесія вже є — просто перейти в неї, без клонів «Нова сесія»
+        if let Some(i) = self.cfg.sessions.iter().position(|s| s.history.is_empty() && s.todos.is_empty()) {
+            self.cfg.sessions[i].updated = config::unix_now();
+            self.switch_session(i);
+            return;
+        }
+        let model = self.active().model.clone();
+        let i = self.cfg.add_session(NEW_SESSION, &model);
+        self.switch_session(i);
+    }
+
+    pub fn switch_session(&mut self, i: usize) {
+        self.cfg.active = i.min(self.cfg.sessions.len() - 1);
+        self.ui.show_n = 80;
+        self.last_error = None;
+        self.rescan_project();
+        self.save_cfg();
+        self.ui.focus_input = true;
+    }
+
+    pub fn delete_session(&mut self, i: usize) {
+        if self.run.as_ref().map(|r| self.cfg.sessions.get(i).map(|s| s.id) == Some(r.session_id)).unwrap_or(false) {
+            self.toast("Спершу зупини агента в цій сесії");
+            return;
+        }
+        if let Some(id) = self.cfg.remove_session(i) {
+            config::delete_session_file(id);
+            self.usage.remove(&id);
+            self.plan_task.remove(&id);
+            self.queue.retain(|q| q.0 != id);
+            self.switch_session(self.cfg.active);
+        }
+    }
+
+    pub fn rescan_project(&mut self) {
+        let cwd = self.active().cwd_path();
+        if let Ok(mut p) = self.monitor.disk_path.lock() {
+            *p = cwd.to_string_lossy().to_string();
+        }
+        self.project = ProjectInfo::scan(&cwd);
+    }
+
+    pub fn pick_folder(&mut self) {
+        let start = self.active().cwd_path();
+        if let Some(dir) = rfd::FileDialog::new().set_directory(&start).pick_folder() {
+            self.active_mut().cwd = dir.to_string_lossy().to_string();
+            self.save_cfg();
+            self.rescan_project();
+            self.toast(format!("Папка проєкту: {}", dir.display()));
+        }
+    }
+
+    pub fn attach_files(&mut self) {
+        if let Some(files) = rfd::FileDialog::new().add_filter("Зображення", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_files() {
+            self.attach.extend(files.into_iter().map(|f| f.to_string_lossy().to_string()));
+        }
+    }
+
+    pub fn export(&mut self) {
+        let s = self.active();
+        let mut md = format!("# {}\n\nмодель: {} · папка: {}\n\n", s.name, s.model, s.cwd_path().display());
+        for m in &s.history {
+            match m.role.as_str() {
+                "user" if !m.auto => md.push_str(&format!("## 👤 Користувач\n\n{}\n\n", m.content.as_text())),
+                "assistant" => {
+                    let t = m.content.as_text();
+                    if !t.is_empty() {
+                        md.push_str(&format!("## 🤖 Агент\n\n{t}\n\n"));
+                    }
+                    for c in m.tool_calls.iter().flatten() {
+                        md.push_str(&format!("> 🔧 `{}` {}\n", c.function.name, crate::tools::summarize_args(&c.function.name, &c.function.arguments)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let name = s.name.clone();
+        if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}.md")).add_filter("Markdown", &["md"]).save_file() {
+            match std::fs::write(&path, md) {
+                Ok(_) => self.toast(format!("Експортовано: {}", path.display())),
+                Err(e) => self.toast(format!("Помилка експорту: {e}")),
+            }
+        }
+    }
+
+    pub fn fetch_models(&mut self) {
+        self.conn = Conn::Checking;
+        let api = self.cfg.api.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(openai::list_models(&api));
+        });
+        self.models_rx = Some(rx);
+    }
+
+    /// Пошук локальних серверів у фоні. `auto` — підключитись до першого знайденого.
+    pub fn discover(&mut self, auto: bool) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.auto_connect_pending = auto;
+        let cands = discover::candidates(&self.cfg);
+        let key = self.cfg.api.api_key.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(discover::scan(cands, key));
+        });
+        self.discover_rx = Some(rx);
+    }
+
+    /// Підключитися до знайденого сервера (і моделі) — один клік.
+    pub fn connect_to(&mut self, idx: usize, model: Option<String>) {
+        let Some(f) = self.found.get(idx).cloned() else { return };
+        self.cfg.api.base_url = f.base.clone();
+        let cur = self.active().model.clone();
+        let m = model.or_else(|| discover::pick_model(&f, &cur));
+        if let Some(m) = &m {
+            self.active_mut().model = m.clone();
+        }
+        // вікно контексту з пресета бекенда, якщо його знаємо
+        if let Some((bi, b)) = self.cfg.backends.iter().enumerate().find(|(_, b)| b.api_base() == f.base) {
+            let sel = self.ui.backend_preset.get(bi).copied().unwrap_or(0);
+            if let Some(p) = b.presets.get(sel) {
+                if p.ctx > 0 {
+                    self.cfg.api.ctx_tokens = p.ctx;
+                }
+            }
+        }
+        self.models = f.models.clone();
+        self.conn = Conn::Online;
+        self.save_cfg();
+        self.toast(format!("Підключено: {}{}", f.name, m.map(|m| format!(" · {}", panels::short(&m, 32))).unwrap_or_default()));
+    }
+
+    /// Назва для статусу підключення: ім'я бекенда за адресою або хост:порт.
+    pub fn server_name(&self) -> String {
+        let base = self.cfg.api.base_url.trim_end_matches('/').replace("://localhost", "://127.0.0.1");
+        if let Some(b) = self.cfg.backends.iter().find(|b| b.kind != config::BackendKind::App && b.api_base() == base) {
+            return b.name.clone();
+        }
+        if let Some(f) = self.found.iter().find(|f| f.base == base) {
+            return f.name.clone();
+        }
+        base.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches("/v1").to_string()
+    }
+
+    /// Фоновий запуск дії (старт/стоп бекендів тощо) з повідомленням у тост.
+    pub fn bg(&self, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        let tx = self.action_rx.0.clone();
+        std::thread::spawn(move || {
+            let msg = match f() {
+                Ok(m) => m,
+                Err(e) => format!("⚠ {e}"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    pub fn refresh_backends(&mut self, force: bool) {
+        if self.backends_rx.is_some() {
+            return;
+        }
+        if !force && self.backends_at.map(|t| t.elapsed() < Duration::from_secs(3)).unwrap_or(false) {
+            return;
+        }
+        self.backends_at = Some(Instant::now());
+        let list = self.cfg.backends.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(list.iter().map(crate::backends::probe).collect());
+        });
+        self.backends_rx = Some(rx);
+    }
+
+    fn poll_misc(&mut self) {
+        if let Some(rx) = &self.models_rx {
+            match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    self.models = list;
+                    self.models_rx = None;
+                    self.conn = Conn::Online;
+                    let cur = self.active().model.clone();
+                    if !self.models.is_empty() && !self.models.contains(&cur) {
+                        let f = Found { name: String::new(), base: String::new(), models: self.models.clone() };
+                        if let Some(m) = discover::pick_model(&f, &cur) {
+                            let models = self.models.clone();
+                            for s in &mut self.cfg.sessions {
+                                if !models.contains(&s.model) {
+                                    s.model = m.clone();
+                                }
+                            }
+                            self.save_cfg();
+                        }
+                    }
+                    if let Some(t) = &mut self.ui.conn_test {
+                        *t = format!("✓ з'єднання є · моделей: {}", self.models.len());
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.models_rx = None;
+                    self.conn = Conn::Offline(e.clone());
+                    if self.cfg.ui.auto_connect && !self.auto_tried {
+                        self.auto_tried = true;
+                        self.discover(true);
+                    }
+                    if let Some(t) = &mut self.ui.conn_test {
+                        *t = format!("✗ {e}");
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.models_rx = None,
+                Err(_) => {}
+            }
+        }
+        if let Some(rx) = &self.discover_rx {
+            if let Ok(list) = rx.try_recv() {
+                self.discover_rx = None;
+                self.scanning = false;
+                self.found = list;
+                if self.auto_connect_pending {
+                    self.auto_connect_pending = false;
+                    if self.conn != Conn::Online && !self.found.is_empty() {
+                        self.connect_to(0, None);
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.backends_rx {
+            if let Ok(list) = rx.try_recv() {
+                self.backends = list;
+                self.backends_rx = None;
+            }
+        }
+        while let Ok(msg) = self.action_rx.1.try_recv() {
+            self.event(EvKind::Info, msg.clone());
+            self.toast(msg);
+            self.backends_at = None;
+        }
+        if self.mcp_at.elapsed() > Duration::from_secs(2) {
+            if let Ok(p) = self.mcp.try_lock() {
+                self.mcp_status = p.status(&self.cfg.mcp_servers);
+                self.mcp_at = Instant::now();
+            }
+        }
+    }
+
+    pub fn do_action(&mut self, a: Action, ctx: &egui::Context) {
+        match a {
+            Action::Send(t) => {
+                self.input = t;
+                self.submit(ctx);
+            }
+            Action::SetInput(t) => {
+                self.input = t;
+                self.ui.focus_input = true;
+            }
+            Action::Retry => self.retry(ctx),
+            Action::EditFrom(i) => self.edit_from(i),
+            Action::Copy(t) => {
+                ctx.copy_text(t);
+                self.toast("Скопійовано");
+            }
+            Action::OpenSettings => self.ui.settings = true,
+            Action::OpenConnect => {
+                self.ui.connect = true;
+                self.discover(false);
+            }
+            Action::ShowMore => self.ui.show_n += 80,
+            Action::PickFolder => self.pick_folder(),
+            Action::ExecutePlan => self.execute_plan(ctx),
+            Action::Stop => self.stop(),
+        }
+    }
+
+    pub fn add_plan_item(&mut self, text: String) {
+        let s = self.active_mut();
+        s.todos.push(Todo { text: text.clone(), status: agent::TodoStatus::Pending });
+        self.save_active();
+        self.event(EvKind::Plan, format!("додано в план: {text}"));
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        // відкрите меню/випадний список закривається своїм Esc — не зупиняємо агента
+        let popup = ctx.memory(|m| m.any_popup_open());
+        let (esc, k, t, enter_ctrl, comma) = ctx.input_mut(|i| {
+            (
+                !popup && i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::COMMAND, Key::K),
+                i.consume_key(Modifiers::COMMAND, Key::T),
+                i.consume_key(Modifiers::COMMAND, Key::Enter),
+                i.consume_key(Modifiers::COMMAND, Key::Comma),
+            )
+        });
+        if esc {
+            if self.ask.is_some() {
+                if let Some((_, _, tx)) = self.ask.take() {
+                    let _ = tx.send(Approval::No);
+                }
+            } else if self.ui.palette || self.ui.settings || self.ui.complex || self.ui.confirm_delete.is_some() || self.ui.confirm_start.is_some() || self.ui.rename.is_some() || self.ui.connect {
+                self.ui.connect = false;
+                self.ui.palette = false;
+                self.ui.settings = false;
+                self.ui.complex = false;
+                self.ui.confirm_delete = None;
+                self.ui.confirm_start = None;
+                self.ui.rename = None;
+            } else if self.is_running() {
+                self.stop();
+            }
+        }
+        if k {
+            self.ui.palette = !self.ui.palette;
+            self.ui.palette_q.clear();
+            self.ui.palette_sel = 0;
+        }
+        if t {
+            self.new_session();
+        }
+        if comma {
+            self.ui.settings = true;
+        }
+        if enter_ctrl && !self.is_running() {
+            self.ui.autonomous = !self.ui.autonomous;
+            self.toast(if self.ui.autonomous { "Автономно: увімкнено — спершу план, потім виконання" } else { "Автономно: вимкнено" });
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let t = match &self.run {
+            Some(r) => format!("⏳ {} — MK-Harness", self.cfg.sessions.iter().find(|s| s.id == r.session_id).map(|s| s.name.as_str()).unwrap_or("")),
+            None => format!("{} — MK-Harness", self.active().name),
+        };
+        if t != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
+            self.title = t;
+        }
+    }
+}
+
+/// Потік агента.
+#[allow(clippy::too_many_arguments)]
+fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex<McpPool>>, cancel: Arc<AtomicBool>, tx: mpsc::Sender<AgentEvent>, ctx: egui::Context, job: Job) {
+    let send = |e: AgentEvent| {
+        let _ = tx.send(e);
+        ctx.request_repaint();
+    };
+    if cfg.mcp_servers.iter().any(|m| m.enabled) {
+        send(AgentEvent::Status("MCP: підключення…".into()));
+    }
+    let has_mcp = match pool.lock() {
+        Ok(mut p) => {
+            p.sync(&cfg.mcp_servers);
+            !p.defs().is_empty()
+        }
+        Err(_) => false,
+    };
+    let mut history = s.history.clone();
+    // системний промпт оновлюється, але саммарі попередньої компактації зберігається
+    let sys = agent::system_prompt(&cfg, &project, has_mcp);
+    const MARK: &str = "\n\n## Summary of earlier work\n";
+    match history.first_mut() {
+        Some(m) if m.role == "system" => {
+            let old = m.content.as_text();
+            let summary = old.find(MARK).map(|i| old[i..].to_string()).unwrap_or_default();
+            let new = format!("{sys}{summary}");
+            if new != old {
+                m.content = new.into();
+            }
+        }
+        _ => history.insert(0, Message::system(&sys)),
+    }
+    let target = openai::ChatTarget { api: &cfg.api, model: &s.model, thinking: s.thinking };
+    let chat = |m: &[Message], tools: Option<&[openai::ToolDef]>, on: &mut dyn FnMut(openai::StreamEvent)| openai::stream_chat(&target, m, tools, &cancel, on);
+    let mut on = |e: AgentEvent| send(e);
+    let mut a = agent::Agent::new(&cfg, s.cwd_path(), &chat, &cancel, &mut on);
+    a.mcp = Some(&pool);
+    a.todos = s.todos.clone();
+    let res = match job {
+        Job::Turn { text, images } => a.run_turn(&mut history, &text, &images, false).map(|_| ()),
+        Job::Complex { task, images, minutes, rounds } => {
+            let deadline = minutes.filter(|m| *m > 0.0).map(|m| Duration::from_secs((m * 60.0) as u64));
+            a.run_complex(&mut history, &task, &images, deadline, rounds)
+        }
+        Job::Plan { text, images } => a.run_plan(&mut history, &text, &images),
+        Job::Compact => a.force_compact(&mut history),
+    };
+    let todos = a.todos.clone();
+    drop(a);
+    if let Err(e) = res {
+        send(AgentEvent::Error(e));
+    }
+    send(AgentEvent::HistorySync { history, todos });
+    send(AgentEvent::Finished { cancelled: cancel.load(Ordering::Relaxed) });
+}
+
+pub const NEW_SESSION: &str = "Нова сесія";
+
+impl eframe::App for MkApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if (ctx.zoom_factor() - self.cfg.ui.scale).abs() > 0.001 {
+            ctx.set_zoom_factor(self.cfg.ui.scale);
+        }
+        self.poll_run(ctx);
+        self.poll_misc();
+        if self.conn == Conn::Online && self.run.is_none() {
+            if let Some(t) = self.pending_send.take() {
+                self.input = t;
+                self.submit(ctx);
+            } else if std::env::var_os("MK_AUTOEXEC").is_some() && self.can_execute_plan() && !self.plan_task.is_empty() && !self.active().todos.iter().any(|t| t.status == agent::TodoStatus::Done) {
+                self.execute_plan(ctx);
+            }
+        }
+        self.shortcuts(ctx);
+        self.update_title(ctx);
+        let system_open = self.cfg.show_right && self.ui.tab == Tab::System;
+        self.monitor.detailed.store(system_open, Ordering::Relaxed);
+        if system_open {
+            self.refresh_backends(false);
+            ctx.request_repaint_after(Duration::from_secs(3));
+        }
+        if self.run.is_some() {
+            // таймер і спінер — 8 кадрів/с замість безперервного рендеру
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if let Some((_, t)) = &self.toast {
+            if t.elapsed() > Duration::from_secs(4) {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
+        let mut actions: Vec<Action> = Vec::new();
+        panels::top_bar(self, ctx);
+        panels::status_bar(self, ctx);
+        panels::sidebar(self, ctx);
+        if self.cfg.show_right {
+            panels::right_panel(self, ctx);
+        }
+        panels::composer(self, ctx, &mut actions);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(theme::BG))
+            .show(ctx, |ui| chat::show(self, ui, &mut actions));
+        dialogs::show_all(self, ctx);
+        for a in actions {
+            self.do_action(a, ctx);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let running = self.run.is_some();
+        self.stop();
+        if running {
+            // дати воркеру мить, щоб вбити дерево bash-процесів (збірки, сервери)
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        for s in &self.cfg.sessions {
+            let _ = config::save_session(s);
+        }
+        let _ = self.cfg.save();
+    }
+}

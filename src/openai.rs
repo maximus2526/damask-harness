@@ -1,8 +1,12 @@
+//! OpenAI-сумісний клієнт (llama.cpp, LM Studio, Ollama, vLLM): стрімінг SSE,
+//! tool calls, reasoning (`reasoning_content` або `<think>`), облік токенів.
 use crate::config::{ApiSettings, ThinkingLevel};
 use serde::{Deserialize, Serialize};
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -53,7 +57,7 @@ impl Content {
         }
         Content::Parts(parts)
     }
-    /// Текст content (для логів/історії GUI).
+    /// Текст content (без зображень).
     pub fn as_text(&self) -> String {
         match self {
             Content::Text(s) => s.clone(),
@@ -67,17 +71,39 @@ impl Content {
                 .join("\n"),
         }
     }
-    pub fn image_count(&self) -> usize {
+    pub fn text_len(&self) -> usize {
         match self {
+            Content::Text(s) => s.len(),
             Content::Parts(ps) => ps
                 .iter()
-                .filter(|p| matches!(p, Part::ImageUrl { .. }))
-                .count(),
+                .map(|p| match p {
+                    Part::Text { text } => text.len(),
+                    Part::ImageUrl { .. } => 0,
+                })
+                .sum(),
+        }
+    }
+    pub fn image_count(&self) -> usize {
+        match self {
+            Content::Parts(ps) => ps.iter().filter(|p| matches!(p, Part::ImageUrl { .. })).count(),
             Content::Text(_) => 0,
+        }
+    }
+    /// Прибрати зображення (заміна текстовою міткою) — економія контексту/диска.
+    pub fn without_images(&self) -> Content {
+        match self {
+            Content::Text(_) => self.clone(),
+            Content::Parts(_) => {
+                let n = self.image_count();
+                let t = self.as_text();
+                Content::Text(if n > 0 { format!("{t}\n[{n} зображ. прибрано з контексту]") } else { t })
+            }
         }
     }
 }
 
+/// Повідомлення історії. Поля `reasoning/ms/name/auto` — лише для GUI і
+/// **ніколи не надсилаються моделі** (див. [`ApiMessage`]).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Message {
     pub role: String,
@@ -86,49 +112,111 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCallMsg>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_call_id: Option<String>,
+    /// Міркування моделі (показ у GUI; у модель не повертається — економія контексту).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reasoning: Option<String>,
+    /// Тривалість: для тула — виконання, для асистента — генерація (мс).
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub ms: u64,
+    /// Ім'я тула (для tool-повідомлень).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name: Option<String>,
+    /// Службове повідомлення, згенероване харнесом (автономний режим).
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub auto: bool,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl Message {
+    fn base(role: &str, content: Content) -> Message {
+        Message {
+            role: role.into(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning: None,
+            ms: 0,
+            name: None,
+            auto: false,
+        }
+    }
     pub fn system(s: &str) -> Message {
-        Message { role: "system".into(), content: s.into(), tool_calls: None, tool_call_id: None }
+        Message::base("system", s.into())
     }
     pub fn user(s: &str) -> Message {
-        Message { role: "user".into(), content: s.into(), tool_calls: None, tool_call_id: None }
+        Message::base("user", s.into())
+    }
+    /// Службове user-повідомлення харнесу (у GUI — як системний рядок).
+    pub fn auto_user(s: &str) -> Message {
+        let mut m = Message::base("user", s.into());
+        m.auto = true;
+        m
     }
     /// Користувацьке повідомлення з текстом і зображеннями (data-URL).
     pub fn user_media(text: &str, images: &[String]) -> Message {
-        Message {
-            role: "user".into(),
-            content: Content::media(text, images),
-            tool_calls: None,
-            tool_call_id: None,
-        }
+        Message::base("user", Content::media(text, images))
     }
     pub fn tool(call_id: &str, content: &str) -> Message {
-        Message {
-            role: "tool".into(),
-            content: content.into(),
-            tool_calls: None,
-            tool_call_id: Some(call_id.into()),
-        }
+        let mut m = Message::base("tool", content.into());
+        m.tool_call_id = Some(call_id.into());
+        m
     }
     pub fn assistant(content: &str, tool_calls: Option<Vec<ToolCallMsg>>) -> Message {
-        Message { role: "assistant".into(), content: content.into(), tool_calls, tool_call_id: None }
+        let mut m = Message::base("assistant", content.into());
+        m.tool_calls = tool_calls;
+        m
     }
 }
 
-#[derive(Serialize, Clone)]
+/// Дротова форма повідомлення: тільки поля, які розуміє API.
+#[derive(Serialize)]
+pub struct ApiMessage<'a> {
+    role: &'a str,
+    content: &'a Content,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<&'a Vec<ToolCallMsg>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a String>,
+}
+
+impl<'a> From<&'a Message> for ApiMessage<'a> {
+    fn from(m: &'a Message) -> Self {
+        ApiMessage {
+            role: &m.role,
+            content: &m.content,
+            tool_calls: m.tool_calls.as_ref().filter(|c| !c.is_empty()),
+            tool_call_id: m.tool_call_id.as_ref(),
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct ToolDef {
     #[serde(rename = "type")]
     pub kind: &'static str,
     pub function: ToolFnDef,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct ToolFnDef {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub parameters: serde_json::Value,
+}
+
+impl ToolDef {
+    pub fn new(name: &str, description: &str, parameters: serde_json::Value) -> ToolDef {
+        ToolDef {
+            kind: "function",
+            function: ToolFnDef { name: name.into(), description: description.into(), parameters },
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -155,90 +243,220 @@ pub struct ChatTarget<'a> {
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: &'a [Message],
+    messages: Vec<ApiMessage<'a>>,
     stream: bool,
+    stream_options: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
+    /// Qwen3/QwQ-шаблони llama.cpp: вимкнути мислення, коли рівень = None.
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<ToolDef>>,
+    chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolDef]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
 }
 
 impl<'a> ChatRequest<'a> {
-    fn from(t: &ChatTarget<'a>, messages: &'a [Message], tools: Option<Vec<ToolDef>>) -> ChatRequest<'a> {
-        let tool_choice = tools.as_ref().map(|_| "auto");
+    fn build(t: &ChatTarget<'a>, messages: &'a [Message], tools: Option<&'a [ToolDef]>) -> ChatRequest<'a> {
+        let tools = tools.filter(|t| !t.is_empty());
         ChatRequest {
             model: t.model,
-            messages,
+            messages: messages.iter().map(ApiMessage::from).collect(),
             stream: true,
+            stream_options: serde_json::json!({"include_usage": true}),
             reasoning_effort: match t.thinking {
                 ThinkingLevel::None => None,
                 lv => Some(lv.as_str()),
             },
+            chat_template_kwargs: match t.thinking {
+                ThinkingLevel::None => Some(serde_json::json!({"enable_thinking": false})),
+                _ => None,
+            },
+            tool_choice: tools.map(|_| "auto"),
             tools,
-            tool_choice,
-            temperature: 0.2,
+            temperature: t.api.temperature,
+            max_tokens: (t.api.max_out_tokens > 0).then_some(t.api.max_out_tokens),
         }
     }
 }
 
-/// Проміжний результат стріму: асинкація тексту та tool-викликів.
+/// Подія стріму для GUI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    Text(String),
+    Reasoning(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+}
+
+/// Результат одного виклику моделі.
+#[derive(Debug, Default, Clone)]
+pub struct ChatResult {
+    pub content: String,
+    pub reasoning: String,
+    pub calls: Vec<ToolCall>,
+    pub usage: Option<Usage>,
+    /// Токенів/с генерації (якщо сервер дав usage).
+    pub tps: f32,
+    pub gen_ms: u64,
+    /// Перервано користувачем (вміст — частковий).
+    pub cancelled: bool,
+}
+
+impl ChatResult {
+    pub fn text(s: &str) -> ChatResult {
+        ChatResult { content: s.into(), ..Default::default() }
+    }
+    pub fn tools(calls: Vec<ToolCall>) -> ChatResult {
+        ChatResult { calls, ..Default::default() }
+    }
+}
+
+/// Розділяє `<think>…</think>` у текстовому потоці (теги можуть рватися між чанками).
+#[derive(Default, Debug)]
+pub struct ThinkSplit {
+    inside: bool,
+    pending: String,
+}
+
+impl ThinkSplit {
+    /// Повертає (відповідь, міркування) для чергового шматка.
+    pub fn push(&mut self, chunk: &str) -> (String, String) {
+        let mut s = std::mem::take(&mut self.pending);
+        s.push_str(chunk);
+        let (mut out, mut think) = (String::new(), String::new());
+        loop {
+            let tag = if self.inside { "</think>" } else { "<think>" };
+            if let Some(i) = s.find(tag) {
+                let target = if self.inside { &mut think } else { &mut out };
+                target.push_str(&s[..i]);
+                s = s[i + tag.len()..].to_string();
+                self.inside = !self.inside;
+            } else {
+                let keep = partial_suffix(&s, tag);
+                let cut = s.len() - keep;
+                let target = if self.inside { &mut think } else { &mut out };
+                target.push_str(&s[..cut]);
+                self.pending = s[cut..].to_string();
+                break;
+            }
+        }
+        (out, think)
+    }
+    /// Залишок буфера наприкінці стріму.
+    pub fn finish(&mut self) -> (String, String) {
+        let rest = std::mem::take(&mut self.pending);
+        if self.inside {
+            (String::new(), rest)
+        } else {
+            (rest, String::new())
+        }
+    }
+}
+
+/// Найдовший суфікс `s`, що є префіксом `tag` (частковий тег на межі чанка).
+fn partial_suffix(s: &str, tag: &str) -> usize {
+    (1..tag.len()).rev().find(|&k| s.ends_with(&tag[..k])).unwrap_or(0)
+}
+
+/// Акумулятор SSE-стріму.
 #[derive(Default, Debug)]
 pub struct StreamAccumulator {
     pub content: String,
-    /// id → (name, arguments)
+    pub reasoning: String,
+    /// (id, name, arguments) за індексом tool call.
     pub calls: Vec<(String, String, String)>,
-}
-
-/// Парсить один SSE-рядок (`data: {...}` або `[DONE]`).
-/// Повертає false, якщо рядок не-дані.
-pub fn feed_sse(acc: &mut StreamAccumulator, line: &str) -> bool {
-    let Some(data) = line.strip_prefix("data:").map(|s| s.trim()) else {
-        return false;
-    };
-    if data == "[DONE]" || data.is_empty() {
-        return false;
-    }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-        return false;
-    };
-    let Some(delta) = v.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta")) else {
-        return false;
-    };
-    if let Some(text) = delta.get("content").and_then(|t| t.as_str()) {
-        acc.content.push_str(text);
-    }
-    if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
-        for c in calls {
-            let idx = c.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-            while acc.calls.len() <= idx {
-                acc.calls.push((String::new(), String::new(), String::new()));
-            }
-            if let Some(id) = c.get("id").and_then(|i| i.as_str()) {
-                if !id.is_empty() { acc.calls[idx].0 = id.to_string(); }
-            }
-            if let Some(fc) = c.get("function") {
-                if let Some(n) = fc.get("name").and_then(|n| n.as_str()) {
-                    acc.calls[idx].1.push_str(n);
-                }
-                if let Some(a) = fc.get("arguments").and_then(|a| a.as_str()) {
-                    acc.calls[idx].2.push_str(a);
-                }
-            }
-        }
-    }
-    true
+    pub usage: Option<Usage>,
+    split: ThinkSplit,
 }
 
 impl StreamAccumulator {
-    pub fn into_tool_calls(&self) -> Vec<ToolCall> {
+    /// Парсить один SSE-рядок. Повертає нові шматки для GUI.
+    pub fn feed(&mut self, line: &str) -> Vec<StreamEvent> {
+        let mut evs = Vec::new();
+        let Some(data) = line.trim().strip_prefix("data:").map(|s| s.trim()) else {
+            return evs;
+        };
+        if data == "[DONE]" || data.is_empty() {
+            return evs;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            return evs;
+        };
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            let g = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            self.usage = Some(Usage { prompt_tokens: g("prompt_tokens"), completion_tokens: g("completion_tokens") });
+        }
+        let Some(delta) = v.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta")) else {
+            return evs;
+        };
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(r) = delta.get(key).and_then(|t| t.as_str()).filter(|s| !s.is_empty()) {
+                self.reasoning.push_str(r);
+                evs.push(StreamEvent::Reasoning(r.to_string()));
+                break;
+            }
+        }
+        if let Some(text) = delta.get("content").and_then(|t| t.as_str()) {
+            let (out, think) = self.split.push(text);
+            self.push_split(out, think, &mut evs);
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+            for c in calls {
+                let idx = c.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                while self.calls.len() <= idx {
+                    self.calls.push(Default::default());
+                }
+                if let Some(id) = c.get("id").and_then(|i| i.as_str()).filter(|s| !s.is_empty()) {
+                    self.calls[idx].0 = id.to_string();
+                }
+                if let Some(fc) = c.get("function") {
+                    if let Some(n) = fc.get("name").and_then(|n| n.as_str()) {
+                        self.calls[idx].1.push_str(n);
+                    }
+                    if let Some(a) = fc.get("arguments").and_then(|a| a.as_str()) {
+                        self.calls[idx].2.push_str(a);
+                    }
+                }
+            }
+        }
+        evs
+    }
+
+    fn push_split(&mut self, out: String, think: String, evs: &mut Vec<StreamEvent>) {
+        if !think.is_empty() {
+            self.reasoning.push_str(&think);
+            evs.push(StreamEvent::Reasoning(think));
+        }
+        if !out.is_empty() {
+            self.content.push_str(&out);
+            evs.push(StreamEvent::Text(out));
+        }
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut evs = Vec::new();
+        let (out, think) = self.split.finish();
+        self.push_split(out, think, &mut evs);
+        evs
+    }
+
+    /// Готові tool-виклики (виклик без id отримує згенерований id — деякі сервери його не шлють).
+    pub fn tool_calls(&self) -> Vec<ToolCall> {
         self.calls
             .iter()
-            .filter(|(id, _, _)| !id.is_empty())
-            .map(|(id, name, args)| ToolCall {
-                id: id.clone(),
+            .enumerate()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(i, (id, name, args))| ToolCall {
+                id: if id.is_empty() { format!("call_{i}_{}", name) } else { id.clone() },
                 name: name.clone(),
                 arguments: args.clone(),
             })
@@ -246,74 +464,122 @@ impl StreamAccumulator {
     }
 }
 
-/// Блокуючий стрім-чат через v1/chat/completions. Повертає текст + tool-виклики.
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        // локальна модель може довго обробляти довгий промпт до першого токена
+        .timeout_read(Duration::from_secs(900))
+        .timeout_write(Duration::from_secs(60))
+        .build()
+}
+
+/// Блокуючий стрім-чат через v1/chat/completions.
+/// `cancel` перевіряється на кожному SSE-рядку; повертає частковий результат з `cancelled=true`.
 pub fn stream_chat(
     t: &ChatTarget,
     messages: &[Message],
-    tools: Option<Vec<ToolDef>>,
-    mut on_delta: Option<&mut dyn FnMut(String)>,
-) -> Result<(String, Vec<ToolCall>), String> {
+    tools: Option<&[ToolDef]>,
+    cancel: &AtomicBool,
+    on: &mut dyn FnMut(StreamEvent),
+) -> Result<ChatResult, String> {
     let url = format!("{}/chat/completions", t.api.base_url.trim_end_matches('/'));
-    let body = serde_json::to_string(&ChatRequest::from(t, messages, tools)).unwrap();
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(std::time::Duration::from_secs(300))
-        .timeout_write(std::time::Duration::from_secs(30))
-        .build();
-    let mut req = agent.post(&url);
-    if !t.api.api_key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", t.api.api_key));
-    }
-    let resp = req
-        .set("Content-Type", "application/json")
-        .send_string(&body)
-        .map_err(|e| format!("Помилка запиту до {}: {e}", t.api.base_url))?;
+    let body = serde_json::to_string(&ChatRequest::build(t, messages, tools)).map_err(|e| e.to_string())?;
+    let agent = http_agent();
+    let mut attempt = 0;
+    let resp = loop {
+        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        if !t.api.api_key.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", t.api.api_key));
+        }
+        match req.send_string(&body) {
+            Ok(r) => break r,
+            Err(ureq::Error::Status(code, r)) => {
+                let mut text = String::new();
+                let _ = r.into_reader().take(2000).read_to_string(&mut text);
+                return Err(format!("HTTP {code} від {}: {}", t.api.base_url, text.trim()));
+            }
+            Err(e) => {
+                attempt += 1;
+                if attempt > 2 || cancel.load(Ordering::Relaxed) {
+                    return Err(format!("Немає з'єднання з {}: {e}", t.api.base_url));
+                }
+                std::thread::sleep(Duration::from_millis(800 * attempt));
+            }
+        }
+    };
+    let start = Instant::now();
+    let mut first: Option<Instant> = None;
     let mut reader = BufReader::new(resp.into_reader());
     let mut acc = StreamAccumulator::default();
-    let mut last = 0usize;
     let mut line = String::new();
+    let mut cancelled = false;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         line.clear();
-        let n = std::io::BufRead::read_line(&mut reader, &mut line)
-            .map_err(|e| format!("Помилка читання стріму: {e}"))?;
+        let n = reader.read_line(&mut line).map_err(|e| format!("Обрив стріму: {e}"))?;
         if n == 0 {
             break;
         }
-        feed_sse(&mut acc, &line);
-        if let Some(cb) = on_delta.as_deref_mut() {
-            if acc.content.len() > last {
-                cb(acc.content[last..].to_string());
-                last = acc.content.len();
-            }
+        for ev in acc.feed(&line) {
+            first.get_or_insert_with(Instant::now);
+            on(ev);
+        }
+        if first.is_none() && !acc.calls.is_empty() {
+            first = Some(Instant::now());
         }
     }
-    let calls = acc.into_tool_calls();
-    Ok((acc.content, calls))
+    for ev in acc.finish() {
+        on(ev);
+    }
+    let gen = first.map(|f| f.elapsed()).unwrap_or_else(|| start.elapsed());
+    let tps = acc
+        .usage
+        .map(|u| u.completion_tokens as f32 / gen.as_secs_f32().max(0.05))
+        .unwrap_or(0.0);
+    Ok(ChatResult {
+        calls: if cancelled { Vec::new() } else { acc.tool_calls() },
+        content: acc.content.trim().to_string(),
+        reasoning: acc.reasoning.trim().to_string(),
+        usage: acc.usage,
+        tps,
+        gen_ms: start.elapsed().as_millis() as u64,
+        cancelled,
+    })
 }
 
-pub fn tool_defs(defs: &[(&'static str, &'static str, serde_json::Value)]) -> Vec<ToolDef> {
-    defs.iter()
-        .map(|(name, desc, params)| ToolDef {
-            kind: "function",
-            function: ToolFnDef { name, description: desc, parameters: params.clone() },
-        })
-        .collect()
+/// Список моделей сервера (`GET /models`).
+pub fn list_models(api: &ApiSettings) -> Result<Vec<String>, String> {
+    let url = format!("{}/models", api.base_url.trim_end_matches('/'));
+    let mut req = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build().get(&url);
+    if !api.api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", api.api_key));
+    }
+    let v: serde_json::Value = req
+        .call()
+        .map_err(|e| format!("{e}"))?
+        .into_json()
+        .map_err(|e| format!("некоректна відповідь: {e}"))?;
+    Ok(v.get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+        .unwrap_or_default())
 }
 
 /// MIME за розширенням (тільки типові медіа для моделей).
 pub fn image_mime(path: &str) -> Option<&'static str> {
     let p = path.to_ascii_lowercase();
-    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] {
-        if p.ends_with(ext) {
-            return Some(match ext {
-                ".png" => "image/png",
-                ".jpg" | ".jpeg" => "image/jpeg",
-                ".gif" => "image/gif",
-                ".webp" => "image/webp",
-                _ => "image/bmp",
-            });
-        }
-    }
-    None
+    let ext = p.rsplit('.').next()?;
+    Some(match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => return None,
+    })
 }
 
 /// Менший base64-енкодер без зовнішніх залежностей.
@@ -339,7 +605,7 @@ pub fn image_data_url(path: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod media_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -352,83 +618,106 @@ mod media_tests {
     }
 
     #[test]
-    fn media_content_serializes_to_parts_with_image_url() {
+    fn media_content_serializes_to_parts() {
         let m = Message::user_media("подивись", &["data:image/png;base64,AAA".into()]);
-        let v = serde_json::to_value(&m).unwrap();
-        assert_eq!(v["role"], "user");
-        assert_eq!(v["content"][0]["type"], "text");
+        let v = serde_json::to_value(ApiMessage::from(&m)).unwrap();
         assert_eq!(v["content"][0]["text"], "подивись");
         assert_eq!(v["content"][1]["type"], "image_url");
-        assert!(v["content"][1]["image_url"]["url"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:image/png;base64,"));
-        // text-only content лишається звичайним рядком (сумісність із v1)
         let t = Message::user("просто текст");
-        assert_eq!(serde_json::to_value(&t).unwrap()["content"], "просто текст");
+        assert_eq!(serde_json::to_value(ApiMessage::from(&t)).unwrap()["content"], "просто текст");
+        assert_eq!(m.content.without_images().image_count(), 0);
+    }
+
+    #[test]
+    fn ui_fields_never_reach_the_api() {
+        let mut m = Message::assistant("відповідь", None);
+        m.reasoning = Some("довгі міркування".into());
+        m.ms = 1200;
+        m.auto = true;
+        let v = serde_json::to_value(ApiMessage::from(&m)).unwrap();
+        assert!(v.get("reasoning").is_none());
+        assert!(v.get("ms").is_none());
+        assert!(v.get("auto").is_none());
+        assert!(v.get("tool_calls").is_none());
+        // але в збереженій історії вони є
+        let saved = serde_json::to_value(&m).unwrap();
+        assert_eq!(saved["reasoning"], "довгі міркування");
+    }
+
+    #[test]
+    fn sse_accumulates_content_tool_calls_and_usage() {
+        let mut acc = StreamAccumulator::default();
+        assert!(acc.feed(": keep-alive").is_empty());
+        let e = acc.feed(r#"data: {"choices":[{"delta":{"content":"привіт "}}]}"#);
+        assert_eq!(e, vec![StreamEvent::Text("привіт ".into())]);
+        acc.feed(r#"data: {"choices":[{"delta":{"reasoning_content":"хм"}}]}"#);
+        acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{\"cmd\":"}}]}}]}"#);
+        acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#);
+        acc.feed(r#"data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":7}}"#);
+        acc.feed("data: [DONE]");
+        assert_eq!(acc.content, "привіт ");
+        assert_eq!(acc.reasoning, "хм");
+        let calls = acc.tool_calls();
+        assert_eq!(calls[0].arguments, "{\"cmd\":\"ls\"}");
+        assert_eq!(acc.usage, Some(Usage { prompt_tokens: 120, completion_tokens: 7 }));
+    }
+
+    #[test]
+    fn tool_call_without_id_gets_generated_id() {
+        let mut acc = StreamAccumulator::default();
+        acc.feed(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ls","arguments":"{}"}}]}}]}"#);
+        assert_eq!(acc.tool_calls()[0].id, "call_0_ls");
+    }
+
+    #[test]
+    fn think_tags_split_across_chunks() {
+        let mut s = ThinkSplit::default();
+        let mut out = String::new();
+        let mut think = String::new();
+        for chunk in ["<thi", "nk>план", " дій</th", "ink>Від", "повідь"] {
+            let (o, t) = s.push(chunk);
+            out.push_str(&o);
+            think.push_str(&t);
+        }
+        let (o, t) = s.finish();
+        out.push_str(&o);
+        think.push_str(&t);
+        assert_eq!(think, "план дій");
+        assert_eq!(out, "Відповідь");
+    }
+
+    #[test]
+    fn request_has_usage_max_tokens_and_tools() {
+        let api = ApiSettings { base_url: "http://x/v1".into(), ..Default::default() };
+        let t = ChatTarget { api: &api, model: "m", thinking: ThinkingLevel::Low };
+        let defs = vec![ToolDef::new("bash", "run", serde_json::json!({"type":"object"}))];
+        let msgs = [Message::user("hi")];
+        let v = serde_json::to_value(ChatRequest::build(&t, &msgs, Some(&defs))).unwrap();
+        assert_eq!(v["reasoning_effort"], "low");
+        assert_eq!(v["tool_choice"], "auto");
+        assert_eq!(v["tools"][0]["function"]["name"], "bash");
+        assert_eq!(v["stream_options"]["include_usage"], true);
+        assert_eq!(v["max_tokens"], api.max_out_tokens);
+        assert!(v.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn thinking_none_disables_template_thinking() {
+        let api = ApiSettings::default();
+        let t = ChatTarget { api: &api, model: "m", thinking: ThinkingLevel::None };
+        let msgs = [Message::user("hi")];
+        let v = serde_json::to_value(ChatRequest::build(&t, &msgs, None)).unwrap();
+        assert!(v.get("reasoning_effort").is_none());
+        assert!(v.get("tools").is_none());
+        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], false);
     }
 
     #[test]
     fn image_data_url_from_tmp_file() {
-        let dir = std::env::temp_dir();
-        let p = dir.join("mk_harness_test_pic.png");
+        let p = std::env::temp_dir().join("mk_harness_test_pic.png");
         std::fs::write(&p, b"fakepng").unwrap();
-        let url = image_data_url(p.to_str().unwrap()).expect("data url");
-        assert!(url.starts_with("data:image/png;base64,"));
+        assert!(image_data_url(p.to_str().unwrap()).unwrap().starts_with("data:image/png;base64,"));
         assert_eq!(image_data_url("x.txt"), None);
         std::fs::remove_file(&p).ok();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sse_accumulates_content_and_tool_calls() {
-        let mut acc = StreamAccumulator::default();
-        assert!(!feed_sse(&mut acc, ": keep-alive"));
-        assert!(feed_sse(&mut acc, r#"data: {"choices":[{"delta":{"content":"привіт "}}]}"#));
-        assert!(feed_sse(&mut acc, r#"data: {"choices":[{"delta":{"content":"!"}}]}"#));
-        assert!(!feed_sse(&mut acc, "data: [DONE]"));
-        assert_eq!(acc.content, "привіт !");
-        assert!(acc.into_tool_calls().is_empty());
-    }
-
-    #[test]
-    fn sse_tool_call_chunks_merge() {
-        let mut acc = StreamAccumulator::default();
-        feed_sse(&mut acc, r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{\"cmd\":"}}]}}]}"#);
-        feed_sse(&mut acc, r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#);
-        let calls = acc.into_tool_calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].id, "call_1");
-        assert_eq!(calls[0].name, "bash");
-        assert_eq!(calls[0].arguments, "{\"cmd\":\"ls\"}");
-    }
-
-    #[test]
-    fn request_includes_reasoning_effort_and_tools() {
-        let api = ApiSettings { base_url: "http://x/v1".into(), api_key: String::new() };
-        let t = ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::Low };
-        let defs = tool_defs(&[("bash", "run", serde_json::json!({"type":"object"}))]);
-        let msgs = [Message::user("hi")];
-        let req = ChatRequest::from(&t, &msgs, Some(defs));
-        let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["reasoning_effort"], "low");
-        assert_eq!(v["tool_choice"], "auto");
-        assert_eq!(v["tools"][0]["function"]["name"], "bash");
-        assert!(v["stream"].as_bool().unwrap());
-    }
-
-    #[test]
-    fn no_tools_means_reasoning_none_field_omitted() {
-        let api = ApiSettings::default();
-        let t = ChatTarget { api: &api, model: "m", thinking: crate::config::ThinkingLevel::None };
-        let msgs = [Message::user("hi")];
-        let req = ChatRequest::from(&t, &msgs, None);
-        let v = serde_json::to_value(&req).unwrap();
-        assert!(v.get("reasoning_effort").is_none());
-        assert!(v.get("tools").is_none());
     }
 }
