@@ -1,6 +1,6 @@
 [package]
 name = "damask-harness"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "Damask Harness — легкий локальний агент-харнес для розробки на локальних моделях (12 GB VRAM+)"

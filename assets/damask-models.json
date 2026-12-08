@@ -3,7 +3,7 @@
   "engine": {
     "name": "Damask Engine",
     "repo": "https://github.com/maximus2526/Damask",
-    "exe_url": "https://github.com/maximus2526/Damask/releases/download/v1.1.0/strata-poly.exe",
+    "exe_url": "https://github.com/maximus2526/Damask/releases/download/v1.2.0/strata-poly.exe",
     "exe_path": "bin/strata-poly.exe",
     "start": "win\\start-damask.cmd",
     "stop": "win\\stop-damask.cmd"
