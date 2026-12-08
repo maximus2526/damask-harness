@@ -155,7 +155,7 @@ fn p(key: &str, label: &str, ctx: u32) -> Preset {
 pub fn default_backends() -> Vec<Backend> {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\user".into());
     let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| format!("{home}\\AppData\\Local"));
-    let damask = format!("{home}\\OneDrive\\Desktop\\LLMs\\Damask-lean\\win");
+    let damask = format!("{home}\\OneDrive\\Desktop\\LLMs\\Damask-lean2\\win");
     vec![
         Backend {
             name: "Damask Engine".into(),
@@ -168,9 +168,13 @@ pub fn default_backends() -> Vec<Backend> {
                 p("iq4-32k", l!("Qwen4-35B IQ4 · 32k (fast)", "Qwen4-35B IQ4 · 32k (швидко)"), 32768),
                 p("iq4-64k", "Qwen4-35B IQ4 · 64k", 65536),
                 p("iq4-128k", "Qwen4-35B IQ4 · 128k (BasinKV)", 131072),
+                p("iq4-256k", "Qwen4-35B IQ4 · 256k (BasinKV)", 262144),
                 p("iq4-df2", l!("Qwen4-35B IQ4 · 32k + DFlash2 (code)", "Qwen4-35B IQ4 · 32k + DFlash2 (код)"), 32768),
                 p("q4-32k", "Qwen4-35B Q4_K_XL · 32k", 32768),
                 p("abl-32k", "Qwen4-35B abliterated · 32k", 32768),
+                p("abl-64k", "Qwen4-35B abliterated · 64k", 65536),
+                p("abl-128k", "Qwen4-35B abliterated · 128k (BasinKV)", 131072),
+                p("abl-256k", "Qwen4-35B abliterated · 256k (BasinKV)", 262144),
                 p("iq4-32k --vision cpu", l!("IQ4 · 32k + images (CPU, 0 VRAM)", "IQ4 · 32k + картинки (CPU, 0 VRAM)"), 32768),
             ],
         },

@@ -365,7 +365,7 @@ mod owner_tests {
     fn install_root_and_port() {
         let b = crate::config::default_backends();
         let damask = install_root(&b[0]).unwrap();
-        assert!(damask.ends_with("damask-lean"), "{damask}");
+        assert!(damask.ends_with("damask-lean2"), "{damask}");
         assert_eq!(install_root(&b[1]).as_deref(), Some("d:\\polystrata"));
         // командний рядок Damask містить «c:\polystrata-data», але не «d:\polystrata»
         let cl = "python server.py --config c:\\users\\x\\desktop\\llms\\damask-lean\\data\\run.json c:\\polystrata-data\\models\\q.gguf";

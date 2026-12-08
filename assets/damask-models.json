@@ -20,7 +20,7 @@
       "recommended": true,
       "uncensored": false,
       "dir": "qwen4-UD-IQ4_XS",
-      "presets": ["iq4-32k", "iq4-64k", "iq4-128k", "iq4-df2"],
+      "presets": ["iq4-32k", "iq4-64k", "iq4-128k", "iq4-256k", "iq4-df2"],
       "files": [
         {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "size": 20516282464, "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/742bc191ff171a5678cc369d5d82436612426e23/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"},
         {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "size": 11520258240, "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/742bc191ff171a5678cc369d5d82436612426e23/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"}
@@ -36,7 +36,7 @@
       "recommended": false,
       "uncensored": true,
       "dir": "qwen4-abliterated\\UD-IQ4_XS",
-      "presets": ["abl-32k"],
+      "presets": ["abl-32k", "abl-64k", "abl-128k", "abl-256k"],
       "files": [
         {"name": "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf", "size": 20516282464, "url": "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/d233ec9c6dfd4a9057409e58a7bd2a007f70f9c0/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"},
         {"name": "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf", "size": 11520258240, "url": "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/d233ec9c6dfd4a9057409e58a7bd2a007f70f9c0/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf"}
