@@ -117,6 +117,9 @@ pub struct OrchestraRun {
     pub error: Option<String>,
     pub running: bool,
     pub planning: bool,
+    pub view_tab: u8, // 0 = Mission & DAG, 1 = Team & Settings
+    pub auto_run_after_plan: bool,
+    pub expanded_worker_api: std::collections::HashSet<usize>,
 }
 
 impl Default for OrchestraRun {
@@ -133,6 +136,9 @@ impl Default for OrchestraRun {
             error: None,
             running: false,
             planning: false,
+            view_tab: 0,
+            auto_run_after_plan: false,
+            expanded_worker_api: std::collections::HashSet::new(),
         }
     }
 }
@@ -1346,7 +1352,7 @@ impl DamaskApp {
         self.backends_rx = Some(rx);
     }
 
-    fn poll_misc(&mut self) {
+    fn poll_misc(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.models_rx {
             match rx.try_recv() {
                 Ok(Ok(list)) => {
@@ -1415,14 +1421,15 @@ impl DamaskApp {
                 self.mcp_at = Instant::now();
             }
         }
-        self.poll_orchestra();
+        self.poll_orchestra(ctx);
     }
 
-    fn poll_orchestra(&mut self) {
+    fn poll_orchestra(&mut self, ctx: &egui::Context) {
         use crate::orchestra::OrchEvent;
         let Some(rx) = self.orch.rx.take() else { return };
         let mut disconnected = false;
         let mut toast_msg: Option<String> = None;
+        let mut auto_start = false;
         loop {
             match rx.try_recv() {
                 Ok(ev) => match ev {
@@ -1440,6 +1447,10 @@ impl DamaskApp {
                         self.orch.planning = false;
                         self.orch.status = l!("Plan ready", "План готовий").into();
                         toast_msg = Some(l!("🎼 Orchestra DAG plan is ready", "🎼 План DAG оркестратора готовий").into());
+                        if self.orch.auto_run_after_plan {
+                            self.orch.auto_run_after_plan = false;
+                            auto_start = true;
+                        }
                     }
                     OrchEvent::TaskState { id, status, worker, detail } => {
                         self.orch.states.insert(id, (status, worker, detail));
@@ -1458,11 +1469,13 @@ impl DamaskApp {
                         self.orch.error = Some(e.clone());
                         self.orch.planning = false;
                         self.orch.running = false;
+                        self.orch.auto_run_after_plan = false;
                         self.orch.status = l!("Error", "Помилка").into();
                     }
                     OrchEvent::Finished { ok, cancelled } => {
                         self.orch.running = false;
                         self.orch.planning = false;
+                        self.orch.auto_run_after_plan = false;
                         self.orch.status = if cancelled {
                             l!("Cancelled", "Скасовано").into()
                         } else if ok {
@@ -1489,11 +1502,15 @@ impl DamaskApp {
         if disconnected {
             self.orch.planning = false;
             self.orch.running = false;
+            self.orch.auto_run_after_plan = false;
         } else {
             self.orch.rx = Some(rx);
         }
         if let Some(msg) = toast_msg {
             self.toast(msg);
+        }
+        if auto_start {
+            orchestra_ui::start_execute(self, ctx);
         }
     }
 
@@ -1786,7 +1803,9 @@ impl DamaskApp {
                 0 => "main.png",
                 1 => "connect.png",
                 2 => "settings.png",
-                3 => "system.png",
+                3 => "settings_mcp.png",
+                4 => "orchestra_mission.png",
+                5 => "orchestra_team.png",
                 _ => "extra.png",
             };
             let _ = std::fs::create_dir_all(&qa.dir);
@@ -1823,9 +1842,17 @@ impl DamaskApp {
                 self.ui.settings_page = 0;
             }
             3 => {
+                self.ui.settings = true;
+                self.ui.settings_page = 2;
+            }
+            4 => {
                 self.ui.settings = false;
-                self.cfg.show_right = true;
-                self.ui.tab = Tab::System;
+                self.ui.orchestra = true;
+                self.orch.view_tab = 0;
+            }
+            5 => {
+                self.ui.orchestra = true;
+                self.orch.view_tab = 1;
             }
             _ => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1852,7 +1879,7 @@ impl eframe::App for DamaskApp {
             ctx.set_zoom_factor(self.cfg.ui.scale);
         }
         self.poll_run(ctx);
-        self.poll_misc();
+        self.poll_misc(ctx);
         if self.conn == Conn::Online && self.run.is_none() {
             if let Some(t) = self.pending_send.take() {
                 // тестовий хук: «a ||| b ||| c» — перший запит іде одразу, решта стає в чергу

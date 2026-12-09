@@ -91,7 +91,7 @@ pub fn setup(ctx: &egui::Context) {
     v.hyperlink_color = BLUE;
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(168, 184, 212, 65);
     v.selection.stroke = Stroke::new(1.0, ACC_HI);
-    v.window_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 12.0), blur: 40.0, spread: 0.0, color: Color32::from_black_alpha(140) };
+    v.window_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 18.0), blur: 48.0, spread: 0.0, color: Color32::from_black_alpha(185) };
     v.popup_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(120) };
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = CARD;
@@ -266,12 +266,108 @@ pub fn option_card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
         .fill(CARD)
         .stroke(Stroke::new(1.0, LINE_SOFT))
         .rounding(Rounding::same(12.0))
-        .inner_margin(Margin::symmetric(16.0, 12.0))
+        .inner_margin(Margin::symmetric(18.0, 14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
             body(ui);
         });
+}
+
+/// Компактний перемикач (pill toggle switch).
+pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let (track_fill, track_border) = if *on {
+            (Color32::from_rgb(0x23, 0x4a, 0x3b), Color32::from_rgb(0x3f, 0x8f, 0x6c))
+        } else {
+            (Color32::from_rgb(0x1f, 0x25, 0x34), if hovered { LINE_HI } else { LINE })
+        };
+        ui.painter().rect(rect, 10.0, track_fill, Stroke::new(1.0, track_border));
+
+        let knob_x = if *on { rect.right() - 10.0 } else { rect.left() + 10.0 };
+        let knob_fill = if *on {
+            Color32::from_rgb(0xf4, 0xf7, 0xfb)
+        } else if hovered {
+            TX
+        } else {
+            Color32::from_rgb(0x9a, 0xa4, 0xb8)
+        };
+        ui.painter().circle_filled(egui::pos2(knob_x, rect.center().y), 7.0, knob_fill);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Рядок налаштування з назвою, підзаголовком і перемикачем праворуч.
+pub fn setting_toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        let max_w = (ui.available_width() - 50.0).max(120.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(max_w);
+            ui.add(egui::Label::new(RichText::new(title).size(13.0).color(TX)).wrap());
+            if !subtitle.is_empty() {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(dim(subtitle)).wrap());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle_switch(ui, on).changed() {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+/// Тонкий горизонтальний роздільник між секціями або рядками налаштувань.
+pub fn hairline(ui: &mut egui::Ui) {
+    ui.add_space(2.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, LINE_SOFT));
+    ui.add_space(2.0);
+}
+
+/// Однорядкове поле введення в єдиному стилі (`BTN_H` висота, `CODE_BG` фон).
+pub fn styled_input(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32, password: bool) -> egui::Response {
+    let id = ui.next_auto_id().with("si");
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let stroke_col = if focused { LINE_HI } else { LINE };
+    egui::Frame::none()
+        .fill(CODE_BG)
+        .stroke(Stroke::new(1.0, stroke_col))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 0.0))
+        .show(ui, |ui| {
+            ui.set_height(BTN_H);
+            if width.is_finite() {
+                ui.set_width((width - 20.0).max(40.0));
+            } else {
+                ui.set_width(ui.available_width().max(40.0));
+            }
+            ui.horizontal_centered(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id(id)
+                        .frame(false)
+                        .password(password)
+                        .vertical_align(egui::Align::Center)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(RichText::new(hint).color(FAINT)),
+                )
+            })
+            .inner
+        })
+        .inner
 }
 
 /// Пігулка-індикатор у топбарі.
