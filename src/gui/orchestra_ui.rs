@@ -1514,4 +1514,48 @@ mod tests {
         let waves = compute_waves(&tasks);
         assert_eq!(waves, vec![vec![0], vec![1, 2], vec![3]]);
     }
+
+    #[test]
+    fn compute_waves_ignores_unknown_and_self_deps() {
+        let tasks = vec![task("a", &["a", "ghost"]), task("b", &["a"]), task("c", &[])];
+        assert_eq!(compute_waves(&tasks), vec![vec![0, 2], vec![1]]);
+        assert!(compute_waves(&[]).is_empty());
+    }
+
+    #[test]
+    fn compute_waves_terminates_on_cycles() {
+        // Plans are validated against cycles, but the UI must never hang or panic if one slips through.
+        let tasks = vec![task("a", &["b"]), task("b", &["a"])];
+        let waves = compute_waves(&tasks);
+        assert_eq!(waves.iter().map(Vec::len).sum::<usize>(), 2);
+    }
+
+    /// The UI preview must match the order in which the engine actually schedules waves.
+    #[test]
+    fn compute_waves_matches_engine_scheduler() {
+        use crate::orchestra::next_ready_wave;
+        use std::collections::HashSet;
+        let tasks = vec![
+            task("lint", &[]),
+            task("api", &[]),
+            task("db", &["api"]),
+            task("ui", &["api", "lint"]),
+            task("e2e", &["ui", "db"]),
+            task("docs", &["api"]),
+        ];
+        let (mut done, failed, mut started) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let mut engine = Vec::new();
+        loop {
+            let wave = next_ready_wave(&tasks, &done, &failed, &started);
+            if wave.is_empty() {
+                break;
+            }
+            for &i in &wave {
+                started.insert(tasks[i].id.clone());
+                done.insert(tasks[i].id.clone());
+            }
+            engine.push(wave);
+        }
+        assert_eq!(compute_waves(&tasks), engine);
+    }
 }
