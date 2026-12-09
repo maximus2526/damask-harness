@@ -32,21 +32,29 @@ pub fn render(ui: &mut egui::Ui, text: &str, salt: u64) {
         } else if let Some((lvl, h)) = heading(t) {
             flush(ui, &mut para);
             ui.add_space(4.0);
-            ui.label(bold(h, [18.0, 16.0, 14.5][lvl.min(3) - 1]));
+            ui.add(egui::Label::new(bold(h, [18.0, 16.0, 14.5][lvl.min(3) - 1])).wrap());
         } else if t == "---" || t == "***" {
             flush(ui, &mut para);
             ui.separator();
         } else if let Some(rest) = bullet(t) {
             flush(ui, &mut para);
             let indent = (line.len() - t.len()) as f32 * 4.0;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.add_space(4.0 + indent);
-                ui.label(RichText::new(rest.0).color(ACC));
-                inline(ui, rest.1, 14.0, TX);
+                if !rest.0.is_empty() {
+                    ui.label(RichText::new(rest.0).color(ACC));
+                }
+                let rem = ui.available_width().max(60.0);
+                ui.allocate_ui_with_layout(egui::vec2(rem, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_max_width(rem);
+                    inline(ui, rest.1, 14.0, TX);
+                });
             });
         } else if let Some(q) = t.strip_prefix('>') {
             flush(ui, &mut para);
+            let q_max = (ui.available_width() - 12.0).max(60.0);
             egui::Frame::none().inner_margin(egui::Margin { left: 10.0, right: 0.0, top: 2.0, bottom: 2.0 }).show(ui, |ui| {
+                ui.set_max_width(q_max);
                 let r = ui.max_rect();
                 ui.painter().vline(r.left() - 8.0, r.y_range(), Stroke::new(2.0, LINE));
                 inline(ui, q.trim(), 13.5, DIM);
@@ -87,19 +95,33 @@ fn table(ui: &mut egui::Ui, rows: &[&str], salt: u64) {
         return;
     }
     let has_header = rows.get(1).map(|r| table_cells(r).is_none()).unwrap_or(false);
+    let max_w = ui.available_width().max(80.0);
+    let inner_max = (max_w - 22.0).max(60.0);
+    let cols = cells.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+    let cell_w = ((inner_max - (cols.saturating_sub(1) as f32 * 18.0)) / cols as f32).clamp(110.0, 320.0);
     egui::Frame::none().stroke(Stroke::new(1.0, LINE)).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
-        egui::Grid::new(("md_table", salt)).striped(true).spacing(egui::vec2(18.0, 6.0)).show(ui, |ui| {
-            for (i, row) in cells.iter().enumerate() {
-                for c in row {
-                    if i == 0 && has_header {
-                        ui.label(bold(c.replace("**", ""), 13.0));
-                    } else {
-                        inline(ui, c, 13.0, TX);
+        ui.set_max_width(inner_max);
+        egui::ScrollArea::horizontal()
+            .id_salt(("md_tbl_h", salt))
+            .max_width(inner_max)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new(("md_table", salt)).striped(true).spacing(egui::vec2(18.0, 6.0)).show(ui, |ui| {
+                    for (i, row) in cells.iter().enumerate() {
+                        for c in row {
+                            ui.allocate_ui_with_layout(egui::vec2(cell_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_max_width(cell_w);
+                                if i == 0 && has_header {
+                                    ui.add(egui::Label::new(bold(c.replace("**", ""), 13.0)).wrap());
+                                } else {
+                                    inline(ui, c, 13.0, TX);
+                                }
+                            });
+                        }
+                        ui.end_row();
                     }
-                }
-                ui.end_row();
-            }
-        });
+                });
+            });
     });
     ui.add_space(4.0);
 }
@@ -131,7 +153,7 @@ fn bullet(t: &str) -> Option<(&'static str, &str)> {
 /// Inline-форматування: `код`, **жирний**.
 pub fn inline(ui: &mut egui::Ui, s: &str, size: f32, color: Color32) {
     let mut job = LayoutJob::default();
-    job.wrap.max_width = ui.available_width();
+    job.wrap.max_width = ui.available_width().max(40.0);
     let normal = TextFormat { font_id: FontId::proportional(size), color, ..Default::default() };
     let strong = TextFormat { font_id: FontId::new(size, bold_family()), color: Color32::WHITE, ..Default::default() };
     let code = TextFormat { font_id: FontId::monospace(size - 1.5), color: GREEN, background: CODE_BG, ..Default::default() };
@@ -166,7 +188,7 @@ pub fn inline(ui: &mut egui::Ui, s: &str, size: f32, color: Color32) {
             }
         }
     }
-    ui.label(job);
+    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap).selectable(true));
 }
 
 const CODE_FONT_SIZE: f32 = 12.5;
@@ -374,6 +396,10 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, salt: u64) {
     let wrap_id = ui.id().with(("wrap", salt));
     let mut wrap = ui.ctx().data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
 
+    let block_w = ui.available_width().max(120.0);
+    let hdr_w = (block_w - 24.0).max(80.0);
+    let inner_w = (block_w - 26.0).max(80.0);
+
     egui::Frame::none()
         .fill(CODE_BG)
         .stroke(Stroke::new(1.0, LINE))
@@ -381,7 +407,8 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, salt: u64) {
         .inner_margin(egui::Margin::same(0.0))
         .outer_margin(egui::Margin::symmetric(0.0, 4.0))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width(block_w);
+            ui.set_max_width(block_w);
             ui.spacing_mut().item_spacing.y = 0.0;
 
             let hdr = egui::Frame::none()
@@ -389,7 +416,8 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, salt: u64) {
                 .rounding(egui::Rounding { nw: 9.0, ne: 9.0, sw: 0.0, se: 0.0 })
                 .inner_margin(egui::Margin::symmetric(12.0, 4.0))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    ui.set_min_width(hdr_w);
+                    ui.set_max_width(hdr_w);
                     ui.horizontal(|ui| {
                         let lang_label = if lang.is_empty() { l!("code", "код") } else { lang };
                         egui::Frame::none()
@@ -424,17 +452,19 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, salt: u64) {
             ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, LINE_SOFT));
 
             egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
                 let mut job = highlight_code(lang, &norm);
                 let show_gutter = lines.len() >= 3;
                 if !show_gutter {
                     if wrap {
-                        job.wrap.max_width = ui.available_width();
+                        job.wrap.max_width = inner_w;
                         ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap).selectable(true));
                     } else {
                         job.wrap.max_width = f32::INFINITY;
                         egui::ScrollArea::horizontal()
                             .id_salt(("code_h", salt))
+                            .max_width(inner_w)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
@@ -445,7 +475,7 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, salt: u64) {
 
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let total_w = ui.available_width();
+                    let total_w = inner_w;
                     let digits = lines.len().to_string().len();
                     let num_w = ui.painter().layout_no_wrap("8".repeat(digits), FontId::monospace(CODE_FONT_SIZE), FAINT).size().x;
                     let pad_left = 10.0;
@@ -475,6 +505,7 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, salt: u64) {
                     } else {
                         egui::ScrollArea::horizontal()
                             .id_salt(("code_h", salt))
+                            .max_width(code_w)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend).selectable(true));

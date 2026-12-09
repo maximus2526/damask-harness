@@ -66,6 +66,26 @@ fn count_search_matches(h: &[Message], q_lower: &str, show_thinking: bool) -> us
     h.iter().filter(|m| message_matches_query(m, q_lower, &results, show_thinking)).count()
 }
 
+pub const CHAT_MAX_W: f32 = 1400.0;
+
+/// Адаптивна ширина колонки чату та симетричний відступ з боків.
+/// Використовується однаково і в стрічці чату, і в полі вводу (composer).
+pub fn chat_col_layout(avail_w: f32) -> (f32, f32) {
+    let side = if avail_w < 700.0 { 16.0 } else { 22.0 };
+    let col_w = (avail_w - side * 2.0).clamp(200.0, CHAT_MAX_W);
+    let pad = ((avail_w - col_w) * 0.5).max(side);
+    (col_w, pad)
+}
+
+/// Ізольований контейнер фіксованої ширини, щоб жоден віджет всередині не розтягував сусідні блоки.
+fn locked_col(ui: &mut egui::Ui, col_w: f32, body: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_min_width(col_w);
+        ui.set_max_width(col_w);
+        body(ui);
+    });
+}
+
 pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let visible: usize = app.active().history.iter().filter(|m| m.role != "system").count();
     if visible == 0 && !app.running_here() && !app.ui.chat_search {
@@ -77,8 +97,7 @@ pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     if app.ui.chat_search {
         let q = app.ui.chat_search_q.trim().to_lowercase();
         let match_count = if q.is_empty() { 0 } else { count_search_matches(&app.active().history, &q, app.cfg.ui.show_thinking) };
-        let w = (ui.available_width() - 44.0).clamp(200.0, 780.0);
-        let pad = ((ui.available_width() - w) / 2.0).max(22.0);
+        let (w, pad) = chat_col_layout(ui.available_width());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(pad);
@@ -119,18 +138,19 @@ pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         });
         ui.add_space(2.0);
     }
+    let (col_w, pad) = chat_col_layout(ui.available_width());
     egui::ScrollArea::vertical().id_salt(("chat", app.active().id)).stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
-        let w = (ui.available_width() - 44.0).clamp(200.0, 780.0);
-        let pad = ((ui.available_width() - w) / 2.0).max(22.0);
+        let safe_w = (ui.available_width() - pad).clamp(160.0, col_w);
         ui.horizontal(|ui| {
             ui.add_space(pad);
-            ui.vertical(|ui| {
-                ui.set_width(w);
+            ui.allocate_ui_with_layout(Vec2::new(safe_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_min_width(safe_w);
+                ui.set_max_width(safe_w);
                 ui.add_space(18.0);
-                messages(app, ui, actions);
-                live(app, ui);
-                queued(app, ui, actions);
-                error_card(app, ui, actions);
+                messages(app, ui, safe_w, actions);
+                locked_col(ui, safe_w, |ui| live(app, ui));
+                locked_col(ui, safe_w, |ui| queued(app, ui, actions));
+                locked_col(ui, safe_w, |ui| error_card(app, ui, actions));
                 ui.add_space(14.0);
             });
         });
@@ -216,7 +236,7 @@ fn empty_state(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>
     });
 }
 
-fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn messages(app: &DamaskApp, ui: &mut egui::Ui, col_w: f32, actions: &mut Vec<Action>) {
     let s = app.active();
     let h = &s.history;
     let results: HashMap<&str, &Message> = h.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m))).collect();
@@ -256,12 +276,15 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             }
             "user" => user_bubble(app, ui, m, i, busy, (s.id, &cps), actions),
             "assistant" => {
+                let inner_w = ui.available_width();
                 if let Some(r) = m.reasoning.as_ref().filter(|_| app.cfg.ui.show_thinking) {
-                    thinking(ui, r, m.ms, ("think", s.id, i));
+                    locked_col(ui, inner_w, |ui| thinking(ui, r, m.ms, ("think", s.id, i)));
                 }
                 let text = strip_done(&m.content.as_text());
                 if !text.is_empty() {
-                    assistant_card(app, ui, &text, i as u64 + s.id as u64 * 100_000, Some(i) == last_assistant && !busy, (m.pp, m.tg), actions);
+                    locked_col(ui, inner_w, |ui| {
+                        assistant_card(app, ui, &text, i as u64 + s.id as u64 * 100_000, Some(i) == last_assistant && !busy, (m.pp, m.tg), actions);
+                    });
                 }
                 if !text.is_empty() {
                     *prev_todo = false;
@@ -269,7 +292,7 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 if let Some(calls) = &m.tool_calls {
                     let todo_only = !calls.is_empty() && calls.iter().all(|c| c.function.name == "todo");
                     if !(todo_only && *prev_todo) {
-                        tool_group(app, ui, calls, &results, (s.id, i));
+                        locked_col(ui, inner_w, |ui| tool_group(app, ui, calls, &results, (s.id, i)));
                     }
                     *prev_todo = todo_only;
                 }
@@ -278,18 +301,22 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         };
         if filtering {
             shown_matches += 1;
-            egui::Frame::none()
-                .stroke(Stroke::new(1.0, ACC.linear_multiply(0.45)))
-                .rounding(12.0)
-                .inner_margin(Margin::same(8.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(l!("🔍 match", "🔍 збіг")).size(11.0).color(ACC));
-                    render_msg(ui, &mut prev_todo);
-                });
+            locked_col(ui, col_w, |ui| {
+                let inner_w = (col_w - 18.0).max(120.0);
+                egui::Frame::none()
+                    .stroke(Stroke::new(1.0, ACC.linear_multiply(0.45)))
+                    .rounding(12.0)
+                    .inner_margin(Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.label(RichText::new(l!("🔍 match", "🔍 збіг")).size(11.0).color(ACC));
+                        render_msg(ui, &mut prev_todo);
+                    });
+            });
             ui.add_space(6.0);
         } else {
-            render_msg(ui, &mut prev_todo);
+            locked_col(ui, col_w, |ui| render_msg(ui, &mut prev_todo));
         }
     }
     if filtering && shown_matches == 0 {
@@ -381,13 +408,27 @@ fn user_bubble(app: &DamaskApp, ui: &mut egui::Ui, m: &Message, i: usize, busy: 
     };
     let top = ui.cursor().top();
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-        let max = ui.available_width() * 0.8;
+        let max_bubble = (ui.available_width() * 0.78).max(160.0);
+        let inner_max = (max_bubble - 28.0).max(120.0);
+        let text_w = if text.is_empty() {
+            0.0
+        } else {
+            ui.painter().layout(text.clone(), FontId::proportional(14.0), TX, inner_max).size().x + 2.0
+        };
+        let mode_w = mode
+            .map(|m| ui.painter().layout_no_wrap(m.to_string(), FontId::proportional(11.0), BLUE).size().x + 2.0)
+            .unwrap_or(0.0);
         let r = egui::Frame::none()
             .fill(CARD2)
             .rounding(16.0)
             .inner_margin(Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
-                ui.set_max_width(max);
+                ui.set_max_width(inner_max);
+                if image_urls.is_empty() {
+                    let content_w = text_w.max(mode_w).clamp(24.0, inner_max);
+                    ui.set_min_width(content_w);
+                    ui.set_max_width(content_w);
+                }
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     if !text.is_empty() || image_urls.is_empty() {
                         ui.add(egui::Label::new(RichText::new(&text).size(14.0).color(TX)).wrap());
@@ -409,7 +450,7 @@ fn user_bubble(app: &DamaskApp, ui: &mut egui::Ui, m: &Message, i: usize, busy: 
                                 let key = format!("user_img:{:x}", hasher.finish());
                                 if let Some((tex, [w, h])) = app.get_data_url_tex(ui.ctx(), &key, url) {
                                     if w > 0 && h > 0 {
-                                        let max_w = 260.0f32.min((max - 28.0).max(48.0));
+                                        let max_w = 260.0f32.min((inner_max - 8.0).max(48.0));
                                         let max_h = 180.0f32;
                                         let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
                                         let sz = Vec2::new((w as f32 * scale).max(24.0), (h as f32 * scale).max(24.0));
@@ -501,15 +542,19 @@ fn queued(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.add_space(10.0);
     for (k, text) in &mine {
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let max = ui.available_width() * 0.8;
+            let max_w = (ui.available_width() * 0.78).max(160.0);
+            let inner_max = (max_w - 28.0).max(120.0);
+            let vis = visible_user_text(text);
+            let content_w = (ui.painter().layout(vis.to_string(), FontId::proportional(14.0), DIM, inner_max).size().x + 2.0).clamp(24.0, inner_max);
             let r = egui::Frame::none()
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::new(1.0, LINE))
                 .rounding(16.0)
                 .inner_margin(Margin::symmetric(14.0, 10.0))
                 .show(ui, |ui| {
-                    ui.set_max_width(max);
-                    ui.add(egui::Label::new(RichText::new(visible_user_text(text)).size(14.0).color(DIM)).wrap());
+                    ui.set_min_width(content_w);
+                    ui.set_max_width(content_w);
+                    ui.add(egui::Label::new(RichText::new(vis).size(14.0).color(DIM)).wrap());
                 })
                 .response;
             if ui.rect_contains_pointer(r.rect.expand(30.0)) {
@@ -661,11 +706,103 @@ fn assistant_card(app: &DamaskApp, ui: &mut egui::Ui, text: &str, salt: u64, las
 }
 
 fn thinking(ui: &mut egui::Ui, text: &str, ms: u64, salt: impl std::hash::Hash) {
-    ui.horizontal(|ui| {
-        let label = if ms > 0 { lf!("✦ Thought · {:.1}s", "✦ Думало · {:.1}с", ms as f32 / 1000.0) } else { l!("✦ Thought", "✦ Думало").into() };
-        egui::CollapsingHeader::new(RichText::new(label).color(FAINT).size(12.0)).id_salt(salt).default_open(false).show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).italics().size(12.0).color(DIM)).wrap());
-        });
+    let label = if ms > 0 { lf!("✦ Thought · {:.1}s", "✦ Думало · {:.1}с", ms as f32 / 1000.0) } else { l!("✦ Thought", "✦ Думало").into() };
+    egui::CollapsingHeader::new(RichText::new(label).color(FAINT).size(12.0)).id_salt(salt).default_open(false).show(ui, |ui| {
+        ui.set_max_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(text).italics().size(12.0).color(DIM)).wrap());
+    });
+}
+
+fn sanitize_one_line(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    let mut last_space = false;
+    for ch in s.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        let c = if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch };
+        if c == ' ' {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(c);
+            last_space = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn tool_header_row(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    default_open: bool,
+    title: &str,
+    summary: &str,
+    right_badge: &str,
+    title_color: Color32,
+    right_color: Color32,
+    monospace_summary: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let row_w = ui.available_width().max(120.0);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 26.0), egui::Sense::click());
+    if resp.clicked() {
+        state.toggle(ui);
+    }
+    if ui.is_rect_visible(rect) {
+        let open = state.is_open();
+        let bg = if resp.hovered() {
+            Some(HOVER.linear_multiply(0.55))
+        } else if open {
+            Some(CARD.linear_multiply(0.65))
+        } else {
+            None
+        };
+        if let Some(fill) = bg {
+            ui.painter().rect_filled(rect, 6.0, fill);
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let p = ui.painter();
+        let chevron = if open { "▾" } else { "▸" };
+        let cg = p.layout_no_wrap(chevron.into(), FontId::proportional(11.0), title_color);
+        p.galley(egui::pos2(rect.left() + 8.0, rect.center().y - cg.size().y * 0.5), cg, title_color);
+
+        let title_x = rect.left() + 22.0;
+        let tg = p.layout_no_wrap(title.to_string(), FontId::proportional(12.5), title_color);
+        let title_w = tg.size().x;
+        p.galley(egui::pos2(title_x, rect.center().y - tg.size().y * 0.5), tg, title_color);
+
+        let right_x = if !right_badge.is_empty() {
+            let rg = p.layout_no_wrap(right_badge.to_string(), FontId::monospace(11.5), right_color);
+            let rx = rect.right() - 8.0 - rg.size().x;
+            p.galley(egui::pos2(rx, rect.center().y - rg.size().y * 0.5), rg, right_color);
+            rx
+        } else {
+            rect.right() - 8.0
+        };
+
+        let clean = sanitize_one_line(summary, 500);
+        let sum_left = title_x + title_w + 8.0;
+        let sum_avail = right_x - 10.0 - sum_left;
+        if sum_avail > 16.0 && !clean.is_empty() {
+            let mut job = LayoutJob::default();
+            job.wrap = egui::text::TextWrapping::truncate_at_width(sum_avail);
+            let font = if monospace_summary { FontId::monospace(12.0) } else { FontId::proportional(12.5) };
+            job.append(&clean, 0.0, TextFormat { font_id: font, color: FAINT, ..Default::default() });
+            let sg = p.layout_job(job);
+            p.galley(egui::pos2(sum_left, rect.center().y - sg.size().y * 0.5), sg, FAINT);
+        }
+    }
+    let clean_tip = sanitize_one_line(summary, 500);
+    let resp = if !clean_tip.is_empty() { resp.on_hover_text(clean_tip) } else { resp };
+    state.show_body_indented(&resp, ui, |ui| {
+        ui.set_max_width(ui.available_width());
+        body(ui);
     });
 }
 
@@ -683,24 +820,31 @@ fn tool_group(app: &DamaskApp, ui: &mut egui::Ui, calls: &[crate::openai::ToolCa
         ui.add_space(6.0);
         return;
     }
-    let mut head = if n == 1 {
+    let (title, summary) = if n == 1 {
         let c = &calls[0];
-        format!("{} {}  {}", tool_icon(&c.function.name), c.function.name, short(&crate::tools::summarize_args(&c.function.name, &c.function.arguments), 60))
+        (
+            format!("{} {}", tool_icon(&c.function.name), c.function.name),
+            crate::tools::summarize_args(&c.function.name, &c.function.arguments),
+        )
     } else {
         let mut uniq: Vec<&str> = Vec::new();
-        for n in &names {
-            if !uniq.contains(n) {
-                uniq.push(n);
+        for nm in &names {
+            if !uniq.contains(nm) {
+                uniq.push(nm);
             }
         }
-        format!("{} {}  ·  {n}", tool_icon(uniq[0]), short(&uniq.join(", "), 50))
+        (format!("{} {}", tool_icon(uniq[0]), uniq.join(", ")), format!("×{n}"))
     };
+    let mut badges: Vec<String> = Vec::new();
     if failed > 0 {
-        head.push_str(&format!("  ·  {failed} ✗"));
+        badges.push(format!("{failed} ✗"));
+    } else {
+        badges.push("✓".to_string());
     }
     if total_ms >= 100 {
-        head.push_str(&lf!("  ·  {:.1}s", "  ·  {:.1}с", total_ms as f32 / 1000.0));
+        badges.push(lf!("{:.1}s", "{:.1}с", total_ms as f32 / 1000.0));
     }
+    let right_badge = badges.join("  ");
     let single = n == 1;
     let mut group_media: Vec<String> = Vec::new();
     for c in calls {
@@ -709,7 +853,10 @@ fn tool_group(app: &DamaskApp, ui: &mut egui::Ui, calls: &[crate::openai::ToolCa
             group_media.extend(m);
         }
     }
-    egui::CollapsingHeader::new(RichText::new(head).size(12.5).color(if failed > 0 { YELLOW } else { FAINT })).id_salt(("tools", salt)).default_open(false).show(ui, |ui| {
+    let title_color = if failed > 0 { YELLOW } else { DIM };
+    let right_color = if failed > 0 { YELLOW } else { FAINT };
+    let gid = ui.make_persistent_id(("tools", salt));
+    tool_header_row(ui, gid, false, &title, &summary, &right_badge, title_color, right_color, false, |ui| {
         for c in calls {
             let res = results.get(c.id.as_str());
             let raw_out = res.map(|r| r.content.as_text()).unwrap_or_default();
@@ -724,14 +871,17 @@ fn tool_group(app: &DamaskApp, ui: &mut egui::Ui, calls: &[crate::openai::ToolCa
                 None => "…".to_string(),
                 Some(r) => lf!("{} {:.1}s", "{} {:.1}с", if bad { "✗" } else { "✓" }, r.ms as f32 / 1000.0),
             };
-            let line = format!("{} {}  {}   {status}", tool_icon(&c.function.name), c.function.name, short(&crate::tools::summarize_args(&c.function.name, &c.function.arguments), 70));
-            egui::CollapsingHeader::new(RichText::new(line).monospace().size(12.0).color(if bad { RED } else { DIM })).id_salt(("tool", &c.id)).default_open(false).show(ui, |ui| {
+            let sub_title = format!("{} {}", tool_icon(&c.function.name), c.function.name);
+            let sub_summary = crate::tools::summarize_args(&c.function.name, &c.function.arguments);
+            let sub_color = if bad { RED } else { DIM };
+            let sid = ui.make_persistent_id(("tool", &c.id));
+            tool_header_row(ui, sid, false, &sub_title, &sub_summary, &status, sub_color, if bad { RED } else { FAINT }, true, |ui| {
                 tool_output(ui, c, &out);
             });
         }
     });
     render_media_images(app, ui, &group_media);
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 }
 
 fn tool_fmt(color: Color32) -> TextFormat {
@@ -801,20 +951,24 @@ fn highlight_tool_output(name: &str, out: &str) -> LayoutJob {
 }
 
 fn tool_output(ui: &mut egui::Ui, c: &crate::openai::ToolCallMsg, out: &str) {
+    let col_w = ui.available_width().max(100.0);
     if matches!(c.function.name.as_str(), "bash" | "edit" | "write") {
         let args = crate::tools::summarize_args(&c.function.name, &c.function.arguments);
-        ui.label(RichText::new(format!("$ {}", short(&args, 400))).monospace().size(11.5).color(FAINT));
+        ui.add(egui::Label::new(RichText::new(format!("$ {}", short(&args, 400))).monospace().size(11.5).color(FAINT)).wrap());
     }
     let shown: String = out.chars().take(4000).collect();
+    let inner_w = (col_w - 18.0).max(80.0);
     egui::Frame::none()
         .fill(CODE_BG)
         .stroke(Stroke::new(1.0, LINE_SOFT))
         .rounding(8.0)
         .inner_margin(Margin::same(8.0))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             egui::ScrollArea::both()
                 .id_salt(("tout", &c.id))
+                .max_width(inner_w)
                 .max_height(320.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -847,19 +1001,33 @@ fn live(app: &DamaskApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
     }
     for (_, name, args, t0) in &run.pending {
-        ui.horizontal(|ui| {
-            egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, ACC.linear_multiply(0.5))).rounding(10.0).inner_margin(Margin::symmetric(12.0, 7.0)).show(ui, |ui| {
-                ui.set_width(ui.available_width() - 8.0);
+        let card_inner_w = (ui.available_width() - 26.0).max(120.0);
+        egui::Frame::none()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, ACC.linear_multiply(0.5)))
+            .rounding(10.0)
+            .inner_margin(Margin::symmetric(12.0, 7.0))
+            .show(ui, |ui| {
+                ui.set_min_width(card_inner_w);
+                ui.set_max_width(card_inner_w);
                 ui.horizontal(|ui| {
                     spinner(ui);
                     ui.label(RichText::new(format!("{} {}", tool_icon(name), name)).monospace().size(12.0).color(BLUE));
-                    ui.label(dim(short(&crate::tools::summarize_args(name, args), 60)));
+                    let timer = lf!("{:.0}s", "{:.0}с", t0.elapsed().as_secs_f32());
+                    let timer_w = ui.painter().layout_no_wrap(timer.clone(), FontId::proportional(11.5), FAINT).size().x + 12.0;
+                    let sum_w = (ui.available_width() - timer_w).max(20.0);
+                    let summary = sanitize_one_line(&crate::tools::summarize_args(name, args), 400);
+                    if !summary.is_empty() {
+                        let mut job = LayoutJob::default();
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(sum_w);
+                        job.append(&summary, 0.0, TextFormat { font_id: FontId::proportional(12.5), color: DIM, ..Default::default() });
+                        ui.add(egui::Label::new(job));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(faint(lf!("{:.0}s", "{:.0}с", t0.elapsed().as_secs_f32())));
+                        ui.label(faint(timer));
                     });
                 });
             });
-        });
         ui.add_space(6.0);
     }
     ui.vertical(|ui| {
@@ -909,6 +1077,28 @@ fn error_card(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
 #[cfg(test)]
 mod visible_tests {
+    #[test]
+    fn chat_col_layout_respects_bounds() {
+        let (w_narrow, pad_narrow) = super::chat_col_layout(500.0);
+        assert_eq!((w_narrow, pad_narrow), (468.0, 16.0));
+
+        let (w_std, pad_std) = super::chat_col_layout(856.0);
+        assert_eq!((w_std, pad_std), (812.0, 22.0));
+
+        let (w_wide, pad_wide) = super::chat_col_layout(1300.0);
+        assert_eq!((w_wide, pad_wide), (1256.0, 22.0));
+
+        let (w_ultra, pad_ultra) = super::chat_col_layout(2000.0);
+        assert_eq!(w_ultra, super::CHAT_MAX_W);
+        assert_eq!(pad_ultra, 300.0);
+    }
+
+    #[test]
+    fn sanitize_one_line_collapses_whitespace() {
+        assert_eq!(super::sanitize_one_line("  foo\n\tbar   baz  ", 100), "foo bar baz");
+        assert_eq!(super::sanitize_one_line("abcdef", 4), "abcd");
+    }
+
     #[test]
     fn strips_done_marker() {
         assert_eq!(super::strip_done("Тести пройшли.\nDONE"), "Тести пройшли.");
