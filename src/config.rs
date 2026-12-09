@@ -733,10 +733,12 @@ struct Raw {
     ui: Option<UiPrefs>,
     #[serde(default)]
     last_id: u32,
+    // нові секції читаємо поблажливо: один битий профіль (ручна правка, інша версія) не має
+    // зробити весь config.json «пошкодженим» і скинути ключ, сесії й решту налаштувань
     #[serde(default)]
-    providers: Vec<ProviderProfile>,
+    providers: Vec<serde_json::Value>,
     #[serde(default)]
-    orchestra: Option<OrchestraConfig>,
+    orchestra: Option<serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -777,9 +779,16 @@ impl<'de> Deserialize<'de> for Config {
         cfg.show_right = raw.show_right.unwrap_or(false);
         cfg.ui = raw.ui.unwrap_or_default();
         cfg.last_id = raw.last_id.max(cfg.sessions.iter().map(|s| s.id).max().unwrap_or(0));
-        cfg.providers = raw.providers;
-        if let Some(o) = raw.orchestra {
-            cfg.orchestra = o;
+        let bad = raw.providers.len();
+        cfg.providers = raw.providers.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
+        if cfg.providers.len() < bad {
+            warn(lf!("{} provider profile(s) in config.json could not be read and were skipped", "{} профіль(і) провайдерів у config.json не вдалося прочитати — пропущено", bad - cfg.providers.len()));
+        }
+        if let Some(o) = raw.orchestra.filter(|o| !o.is_null()) {
+            match serde_json::from_value(o) {
+                Ok(o) => cfg.orchestra = o,
+                Err(e) => warn(lf!("Orchestra settings in config.json could not be read ({e}); defaults used", "Налаштування оркестратора в config.json не вдалося прочитати ({e}); використано стандартні")),
+            }
         }
         cfg.ui.scale = cfg.ui.scale.clamp(0.8, 1.6);
         Ok(cfg)
@@ -1110,6 +1119,21 @@ mod tests {
         assert_eq!(c.orchestra.max_retries, 2);
         assert_eq!(c.orchestra.orchestrator_base_url, "http://127.0.0.1:8080/v1");
         assert!(c.orchestra.workers.is_empty());
+
+        // битий профіль провайдера чи секція оркестратора не скидають решту налаштувань (ключ, сесії)
+        let broken = r#"{"api":{"base_url":"https://api.example.com/v1","api_key":"sk-keep"},
+            "sessions":[{"id":7,"name":"S","model":"m"}],
+            "providers":[{"name":"ok","base_url":"https://a/v1","api_key":"k1"},{"name":"no-url"},{"name":"bad","base_url":"x","ctx_tokens":-5}],
+            "orchestra":{"workers":"oops"}}"#;
+        let c: Config = serde_json::from_str(broken).unwrap();
+        assert_eq!(c.api.api_key, "sk-keep");
+        assert_eq!(c.sessions[0].id, 7);
+        assert_eq!(c.providers.len(), 1);
+        assert_eq!(c.providers[0].api_key, "k1");
+        assert_eq!(c.orchestra, OrchestraConfig::default());
+        let _ = take_load_warnings();
+        let c: Config = serde_json::from_str(r#"{"orchestra":null}"#).unwrap();
+        assert_eq!(c.orchestra, OrchestraConfig::default());
 
         // Backward compatibility: old config without providers/orchestra/show_speed still loads cleanly
         let old = r#"{"ui":{"scale":1.1,"lang":"uk"}}"#;

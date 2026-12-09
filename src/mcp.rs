@@ -16,6 +16,8 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Помилка скасування («Стоп»); йде моделі, тому англійською.
 const CANCELLED: &str = "cancelled by user";
+/// Префікс JSON-RPC-помилки у відповіді: сервер живий і відповів, з'єднання не рвемо.
+const RPC_ERROR: &str = "MCP-помилка: ";
 /// Максимум рядків stderr/HTTP-логів на один сервер.
 const MAX_LOG_LINES: usize = 50;
 
@@ -319,12 +321,23 @@ impl McpConnection {
                 let id = *next_id;
                 *next_id += 1;
                 let body = serde_json::to_string(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).map_err(|e| e.to_string())?;
-                http_post(url, headers, session_id, body, Some(id), timeout, cancel, &self.logs, &self.tools_changed)?
-                    .unwrap_or(Value::Null)
+                match http_post(url, headers, session_id, body, Some(id), timeout, cancel, &self.logs, &self.tools_changed) {
+                    Ok(v) => v.unwrap_or(Value::Null),
+                    Err(e) if e == CANCELLED => {
+                        // як і для stdio: сервер має дізнатися про скасування; у фоні, щоб «Стоп» не чекав мережу
+                        let msg = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId": id, "reason": CANCELLED}}).to_string();
+                        let (url, headers, sid, logs) = (url.clone(), headers.clone(), session_id.clone(), Arc::clone(&self.logs));
+                        let _ = std::thread::Builder::new().name("mcp-cancel".into()).spawn(move || {
+                            let _ = http_post_sync(&url, &headers, sid.as_deref(), &msg, Duration::from_secs(5), &logs);
+                        });
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
         if let Some(err) = resp.get("error") {
-            return Err(format!("MCP-помилка: {err}"));
+            return Err(format!("{RPC_ERROR}{err}"));
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -478,16 +491,26 @@ fn http_post_sync(
         Err(ureq::Error::Status(code, r)) => {
             let mut text = String::new();
             let _ = r.into_reader().take(2000).read_to_string(&mut text);
-            let msg = format!("MCP HTTP {code}: {}", text.trim());
+            let msg = redact_headers(&format!("MCP HTTP {code}: {}", text.trim()), headers);
             push_log(logs, msg.clone());
             Err(msg)
         }
         Err(e) => {
-            let msg = format!("MCP HTTP error: {e}");
+            // ureq на некоректний заголовок пише «invalid header 'Authorization: Bearer <токен>'»
+            let msg = redact_headers(&format!("MCP HTTP error: {e}"), headers);
             push_log(logs, msg.clone());
             Err(msg)
         }
     }
+}
+
+/// Прибрати значення заголовків (токени) з тексту помилки — він іде в логи GUI і моделі.
+fn redact_headers(msg: &str, headers: &BTreeMap<String, String>) -> String {
+    headers.values().fold(msg.to_string(), |m, v| {
+        // «Bearer <токен>»: ховаємо і цілий рядок, і сам токен (сервер міг віддзеркалити лише його)
+        let m = crate::openai::redact(&m, v);
+        v.split_whitespace().filter(|p| p.len() >= 8).fold(m, |m, part| crate::openai::redact(&m, part))
+    })
 }
 
 fn handle_rpc_value(v: Value, expected_id: i64, tools_changed: &AtomicBool) -> Option<Value> {
@@ -495,7 +518,8 @@ fn handle_rpc_value(v: Value, expected_id: i64, tools_changed: &AtomicBool) -> O
         tools_changed.store(true, Ordering::Relaxed);
         return None;
     }
-    if v.get("method").is_some() && v.get("id").is_none() {
+    // нотифікації й запити сервера до клієнта (мають `method`) — не відповідь, навіть якщо id збігся
+    if v.get("method").is_some() {
         return None;
     }
     let id_ok = v.get("id").and_then(|i| i.as_i64()) == Some(expected_id)
@@ -870,8 +894,8 @@ impl McpPool {
         };
         let out = match conn.call_tool_with(&tool, args, cancel) {
             Ok(t) => t,
-            // «Стоп» — не збій сервера: з'єднання лишаємо
-            Err(err) if err == CANCELLED => format!("ERROR: {err}"),
+            // «Стоп» і JSON-RPC-помилка (невідомий тул, погані аргументи) — не збій сервера: з'єднання лишаємо
+            Err(err) if err == CANCELLED || err.starts_with(RPC_ERROR) => format!("ERROR: {err}"),
             Err(err) => {
                 e.conn = None;
                 e.error = Some(err.clone());
@@ -1263,6 +1287,39 @@ mod tests {
         let v = parse_http_rpc_body(sse, "text/event-stream", 7, &tc).unwrap();
         assert_eq!(v["id"], 7);
         assert!(tc.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn http_server_request_with_same_id_is_not_taken_as_response() {
+        let tc = AtomicBool::new(false);
+        // SSE: спершу запит сервера `ping` з тим самим id 3, далі справжня відповідь
+        let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"ok\":true}}\n\n";
+        let v = parse_http_rpc_body(sse, "text/event-stream", 3, &tc).unwrap();
+        assert_eq!(v["result"]["ok"], true);
+        // JSON-batch теж
+        let batch = r#"[{"jsonrpc":"2.0","id":"3","method":"roots/list"},{"jsonrpc":"2.0","id":3,"result":{"n":1}}]"#;
+        assert_eq!(parse_http_rpc_body(batch, "application/json", 3, &tc).unwrap()["result"]["n"], 1);
+        // лише запит — помилка, а не «відповідь»
+        let only_req = "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n\n";
+        assert!(parse_http_rpc_body(only_req, "text/event-stream", 3, &tc).is_err());
+    }
+
+    #[test]
+    fn http_header_secrets_are_redacted_from_errors_and_logs() {
+        let srv = McpServer {
+            name: "remote".into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            // перенос рядка в значенні: ureq повертає «invalid header 'Authorization: Bearer …'»
+            headers: [("Authorization".to_string(), "Bearer tok-SECRET-123456\n".to_string())].into_iter().collect(),
+            enabled: true,
+            ..Default::default()
+        };
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let err = McpConnection::spawn_with_logs(&srv, Arc::clone(&logs)).err().expect("must fail");
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(logs.lock().unwrap().iter().all(|l| !l.contains("SECRET")));
+        let h: BTreeMap<String, String> = [("X-Api-Key".to_string(), "abcd1234efgh".to_string())].into_iter().collect();
+        assert_eq!(redact_headers("MCP HTTP 401: bad key abcd1234efgh", &h), "MCP HTTP 401: bad key ***");
     }
 
     #[test]

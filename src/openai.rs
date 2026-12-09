@@ -263,25 +263,20 @@ pub fn is_local_url(url: &str) -> bool {
             Some(end) => &authority[1..end],
             None => authority,
         }
-    } else if authority == "::1" {
-        "::1"
+    } else if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        authority
     } else {
         authority.split(':').next().unwrap_or("")
     };
-    if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
-    {
-        return true;
+    // діапазони перевіряємо лише для справжніх IP: «10.example.com» — це хмарний хост, не LAN
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified();
     }
-    if let Some(rest) = host.strip_prefix("172.") {
-        if let Some((oct, _)) = rest.split_once('.') {
-            if let Ok(n) = oct.parse::<u8>() {
-                return (16..=31).contains(&n);
-            }
-        }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        // ::1, :: і ULA fc00::/7
+        return ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00;
     }
-    false
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "host.docker.internal"
 }
 
 /// Цільова конфігурація чату (API + модель + рівень мислення).
@@ -654,6 +649,33 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Найдовша пауза за `Retry-After`, яку ще чекаємо автоматично (с).
+const MAX_RETRY_WAIT: u64 = 30;
+
+/// Прибрати секрет (API-ключ) з тексту помилки: помилки йдуть у тости, панель подій і історію чату.
+pub fn redact(text: &str, secret: &str) -> String {
+    let secret = secret.trim();
+    if secret.len() < 4 {
+        return text.to_string();
+    }
+    text.replace(secret, "***")
+}
+
+/// Ключ для заголовка `Authorization`: обрізаний; з пробілами, переносами чи не-ASCII — помилка
+/// (інакше ureq повертає «invalid header 'Authorization: Bearer <ключ>'», тобто ключ у тексті помилки).
+fn auth_key(key: &str) -> Result<String, String> {
+    let key = key.trim();
+    if key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        Ok(key.to_string())
+    } else {
+        Err(l!(
+            "The API key contains spaces, line breaks or non-ASCII characters — paste it again",
+            "API-ключ містить пробіли, переноси рядків або не-ASCII символи — вставте його ще раз"
+        )
+        .into())
+    }
+}
+
 /// HTTP-запит і читання SSE в окремому потоці: блокуючі `send_string`/`read_line` (тайм-аут читання 900 с —
 /// prefill довгого промпту) не тримають «Стоп», бо `stream_chat` лише опитує канал.
 fn spawn_request(
@@ -691,8 +713,9 @@ fn spawn_request(
                         let retry_after = r.header("Retry-After").and_then(|s| s.trim().parse::<u64>().ok());
                         let mut text = String::new();
                         let _ = r.into_reader().take(2000).read_to_string(&mut text);
-                        if matches!(code, 429 | 502 | 503 | 504) && attempt < 3 {
-                            let wait_secs = retry_after.unwrap_or(1u64 << attempt).clamp(1, 15);
+                        // Retry-After довший за межу: не «ретраїмо» раніше, ніж просив сервер (знову 429), а одразу кажемо, скільки чекати
+                        if matches!(code, 429 | 502 | 503 | 504) && attempt < 3 && retry_after.map_or(true, |s| s <= MAX_RETRY_WAIT) {
+                            let wait_secs = retry_after.unwrap_or(1u64 << attempt).max(1);
                             let deadline = Instant::now() + Duration::from_secs(wait_secs);
                             while Instant::now() < deadline {
                                 if stop.load(Ordering::Relaxed) {
@@ -715,13 +738,17 @@ fn spawn_request(
                                 continue;
                             }
                         }
-                        let _ = tx.send(Wire::Fail(lf!("HTTP {code} from {}: {}", "HTTP {code} від {}: {}", base, text.trim())));
+                        let mut msg = lf!("HTTP {code} from {}: {}", "HTTP {code} від {}: {}", base, text.trim());
+                        if let Some(s) = retry_after.filter(|_| matches!(code, 429 | 502 | 503 | 504)) {
+                            msg.push_str(&lf!(" (retry after {s} s)", " (повторити через {s} с)"));
+                        }
+                        let _ = tx.send(Wire::Fail(redact(&msg, &key)));
                         return;
                     }
                     Err(e) => {
                         attempt += 1;
                         if attempt > 2 {
-                            let _ = tx.send(Wire::Fail(lf!("No connection to {}: {e}", "Немає з'єднання з {}: {e}", base)));
+                            let _ = tx.send(Wire::Fail(redact(&lf!("No connection to {}: {e}", "Немає з'єднання з {}: {e}", base), &key)));
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(800 * attempt));
@@ -764,7 +791,7 @@ pub fn stream_chat(
     let compat_body = serde_json::to_string(&ChatRequest::build_with_compat(t, messages, tools, true)).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let _stop = StopOnDrop(stop.clone());
-    let rx = spawn_request(url, t.api.base_url.clone(), t.api.api_key.clone(), body, compat_body, stop)?;
+    let rx = spawn_request(url, t.api.base_url.clone(), auth_key(&t.api.api_key)?, body, compat_body, stop)?;
     let mut sent = Instant::now();
     let mut start = Instant::now();
     let mut first: Option<Instant> = None;
@@ -832,13 +859,14 @@ pub fn stream_chat(
 /// Список моделей сервера (`GET /models`).
 pub fn list_models(api: &ApiSettings) -> Result<Vec<String>, String> {
     let url = format!("{}/models", api.base_url.trim_end_matches('/'));
+    let key = auth_key(&api.api_key)?;
     let mut req = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build().get(&url);
-    if !api.api_key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", api.api_key));
+    if !key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {key}"));
     }
     let v: serde_json::Value = req
         .call()
-        .map_err(|e| format!("{e}"))?
+        .map_err(|e| redact(&format!("{e}"), &key))?
         .into_json()
         .map_err(|e| lf!("invalid response: {e}", "некоректна відповідь: {e}"))?;
     Ok(v.get("data")
@@ -1042,6 +1070,102 @@ mod tests {
         format!("http://127.0.0.1:{port}/v1")
     }
 
+    /// Loopback-сервер на кілька з'єднань: на кожне — наступна відповідь зі списку; повертає base і записані запити.
+    fn serve_seq(responses: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for r in responses {
+                let Ok((mut s, _)) = l.accept() else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if buf.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+                let _ = s.write_all(r.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), seen)
+    }
+
+    fn status_resp(code: &str, extra_headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {code}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn rate_limit_is_retried_once_without_duplicating_output() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+        let (base, seen) = serve_seq(vec![
+            status_resp("429 Too Many Requests", "Retry-After: 1\r\n", "slow down"),
+            status_resp("200 OK", "Content-Type: text/event-stream\r\n", sse),
+        ]);
+        let t0 = Instant::now();
+        let res = chat_with(base, &AtomicBool::new(false)).unwrap();
+        assert_eq!(res.content, "ok");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(t0.elapsed() >= Duration::from_millis(900), "Retry-After honoured: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn long_retry_after_fails_fast_instead_of_retrying_early() {
+        let (base, seen) = serve_seq(vec![status_resp("429 Too Many Requests", "Retry-After: 120\r\n", "quota")]);
+        let t0 = Instant::now();
+        let err = chat_with(base, &AtomicBool::new(false)).unwrap_err();
+        assert!(err.contains("429") && err.contains("quota") && err.contains("120"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stop_during_backoff_returns_quickly() {
+        let (base, _seen) = serve_seq(vec![status_resp("503 Service Unavailable", "Retry-After: 20\r\n", "busy")]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            c.store(true, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        assert!(chat_with(base, &cancel).unwrap().cancelled);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn api_key_never_appears_in_errors() {
+        let secret = "sk-test-SECRET-1234567890";
+        // сервер віддзеркалює ключ у тілі помилки
+        let (base, seen) = serve_seq(vec![status_resp("401 Unauthorized", "", &format!("Incorrect API key provided: {secret}"))]);
+        let api = ApiSettings { base_url: base, api_key: format!(" {secret}\n"), ..Default::default() };
+        let t = ChatTarget { api: &api, model: "m", thinking: ThinkingLevel::Low };
+        let err = stream_chat(&t, &[Message::user("hi")], None, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert!(err.contains("401") && !err.contains(secret), "{err}");
+        // обрізаний ключ іде лише в Authorization
+        assert!(seen.lock().unwrap()[0].contains(&format!("Authorization: Bearer {secret}\r\n")));
+        // ключ з переносом усередині: ureq дав би «invalid header 'Authorization: Bearer …'»
+        let bad = ApiSettings { base_url: "http://127.0.0.1:1/v1".into(), api_key: "sk-AB\nCD-SECRET".into(), ..Default::default() };
+        let t = ChatTarget { api: &bad, model: "m", thinking: ThinkingLevel::Low };
+        let err = stream_chat(&t, &[Message::user("hi")], None, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert!(!err.contains("SECRET") && !err.contains("sk-AB"), "{err}");
+        assert!(!list_models(&bad).unwrap_err().contains("SECRET"));
+        assert_eq!(redact("x sk-1234 y", "sk-1234"), "x *** y");
+        assert_eq!(redact("abc", ""), "abc");
+    }
+
     fn chat_with(base: String, cancel: &AtomicBool) -> Result<ChatResult, String> {
         let api = ApiSettings { base_url: base, ..Default::default() };
         let t = ChatTarget { api: &api, model: "m", thinking: ThinkingLevel::Low };
@@ -1143,6 +1267,11 @@ mod tests {
             "http://10.0.0.5:8080/v1",
             "http://172.16.0.1/v1",
             "http://172.31.255.1:8080/v1",
+            "http://127.0.0.2:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://gpu-box.local:8080/v1",
+            "http://host.docker.internal:11434/v1",
+            "http://[fd12::5]:8080/v1",
         ] {
             assert!(is_local_url(local), "expected local: {local}");
         }
@@ -1154,6 +1283,11 @@ mod tests {
             "http://172.32.0.1/v1",
             "http://192.169.1.1/v1",
             "",
+            // імена, що лише починаються з «приватних» цифр, — не LAN
+            "https://10.example.com/v1",
+            "https://192.168.evil.io/v1",
+            "https://172.16.example.org/v1",
+            "https://localhost.example.com/v1",
         ] {
             assert!(!is_local_url(cloud), "expected cloud: {cloud}");
         }

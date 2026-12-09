@@ -3,7 +3,8 @@
 //! З аргументом `--extra` додатково має тули:
 //! - "argv" — повертає свої аргументи командного рядка (по одному на рядок);
 //! - "slow" — ніколи не відповідає (перевірка «Стоп»);
-//! - "ping_first" — спершу шле клієнту запит `ping` з тим самим id, що й виклик, і чекає відповідь.
+//! - "ping_first" — спершу шле клієнту запит `ping` з тим самим id, що й виклик, і чекає відповідь;
+//! - "rpc_error" — відповідає JSON-RPC-помилкою (-32602), сервер лишається живим.
 use std::io::{self, BufRead, Write};
 
 fn send(out: &mut io::Stdout, v: &serde_json::Value) -> bool {
@@ -44,7 +45,7 @@ fn main() {
             "tools/list" => {
                 let mut tools = vec![tool("echo")];
                 if extra {
-                    tools.extend(["argv", "slow", "ping_first"].map(tool));
+                    tools.extend(["argv", "slow", "ping_first", "rpc_error"].map(tool));
                 }
                 serde_json::json!({ "tools": tools })
             }
@@ -52,6 +53,13 @@ fn main() {
                 let text = match req["params"]["name"].as_str().unwrap_or("") {
                     "argv" => args.join("\n"),
                     "slow" => continue,
+                    "rpc_error" => {
+                        let err = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "Invalid params"}});
+                        if !send(&mut out, &err) {
+                            break;
+                        }
+                        continue;
+                    }
                     "ping_first" => {
                         // запит сервера до клієнта з тим самим id, що й виклик
                         if !send(&mut out, &serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"})) {
