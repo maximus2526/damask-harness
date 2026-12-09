@@ -208,7 +208,7 @@ fn run_shell_with(cmd: &str, shell: &str, cwd: &Path, timeout: Duration, cancel:
         Err(e) => return format!("ERROR: cannot start shell: {e}"),
     };
     #[cfg(windows)]
-    let _job = {
+    let job = {
         use std::os::windows::io::AsRawHandle;
         win_job::JobGuard::attach(child.as_raw_handle())
     };
@@ -265,6 +265,10 @@ fn run_shell_with(cmd: &str, shell: &str, cwd: &Path, timeout: Duration, cancel:
         }
         std::thread::sleep(Duration::from_millis(30));
     };
+    #[cfg(windows)]
+    if let (Some(_), Some(job)) = (status, job) {
+        job.release();
+    }
     // дочекатися читачів, але не довше 1.5 с
     let grace = Instant::now();
     while !(out_done.load(Ordering::Relaxed) && err_done.load(Ordering::Relaxed)) && grace.elapsed() < Duration::from_millis(1500) {
@@ -421,6 +425,20 @@ mod win_job {
                     return None;
                 }
                 Some(Self(job))
+            }
+        }
+
+        /// Команда завершилась сама: зняти KILL_ON_JOB_CLOSE, щоб запущене через `start`
+        /// (сервери, вотчери) жило далі. Без виклику Drop вбиває все дерево (таймаут/скасування).
+        pub fn release(self) {
+            unsafe {
+                let info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                SetInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
             }
         }
     }
@@ -724,20 +742,26 @@ fn run_multi_edit(args: &Value, ctx: &ToolCtx) -> String {
         Err(e) => return format!("ERROR: cannot read {p}: {e}"),
     };
     let mut buf = orig.clone();
+    let mut lines = Vec::with_capacity(pairs.len());
     for (i, (old, new)) in pairs.iter().enumerate() {
         let idx = i + 1;
         match apply_edit_inner(&buf, old, new, false, false) {
-            Ok(r) => buf = r.text,
+            Ok(r) => {
+                lines.push(r.line.to_string());
+                buf = r.text;
+            }
             Err(e) => return format!("ERROR: edit #{idx} {e} in {p}. No changes were made."),
         }
     }
-    if buf != orig {
-        ctx.snapshot(&full);
-        if let Err(e) = fs::write(&full, &buf) {
-            return format!("ERROR: cannot write {p}: {e}");
-        }
+    if buf == orig {
+        return format!("ERROR: multi_edit left {p} unchanged (new_text equals old_text)");
     }
-    format!("OK: applied {} edit(s) to {}", pairs.len(), rel(ctx.cwd, &full))
+    ctx.snapshot(&full);
+    if let Err(e) = fs::write(&full, &buf) {
+        return format!("ERROR: cannot write {p}: {e}");
+    }
+    // рядок кожної правки — у тексті після попередніх правок
+    format!("OK: applied {} edit(s) to {} at line(s) {}", pairs.len(), rel(ctx.cwd, &full), lines.join(", "))
 }
 
 struct EditResult {
@@ -1018,6 +1042,11 @@ fn human(b: u64) -> String {
 }
 
 // --- grep & glob --------------------------------------------------------
+/// Символьне посилання чи junction на теку: не заходимо (цикли, вихід за межі проєкту).
+fn is_dir_link(entry: &fs::DirEntry) -> bool {
+    entry.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+}
+
 fn should_visit_dir(name: &str) -> bool {
     (!SKIP_DIRS.contains(&name) && !name.starts_with('.')) || matches!(name, ".damask" | ".mk" | ".github")
 }
@@ -1296,7 +1325,7 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
             let path = entry.path();
             if path.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if should_visit_dir(&name) {
+                if should_visit_dir(&name) && !is_dir_link(&entry) {
                     stack.push(path);
                 }
             } else {
@@ -1343,6 +1372,7 @@ fn run_glob(args: &Value, ctx: &ToolCtx) -> String {
     const MAX_FILES: usize = 20_000;
     let mut matches = Vec::new();
     let mut scanned = 0usize;
+    let mut dirs = 0usize;
     let mut stack = vec![root.clone()];
     let mut truncated = false;
 
@@ -1350,7 +1380,7 @@ fn run_glob(args: &Value, ctx: &ToolCtx) -> String {
         if ctx.cancel.load(Ordering::Relaxed) {
             break;
         }
-        if scanned >= MAX_FILES {
+        if scanned >= MAX_FILES || dirs >= MAX_FILES {
             truncated = true;
             break;
         }
@@ -1362,8 +1392,9 @@ fn run_glob(args: &Value, ctx: &ToolCtx) -> String {
         for entry in rd.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                dirs += 1;
                 let name = entry.file_name().to_string_lossy().to_string();
-                if should_visit_dir(&name) {
+                if should_visit_dir(&name) && !is_dir_link(&entry) {
                     stack.push(path);
                 }
             } else {
@@ -1412,15 +1443,24 @@ fn run_screenshot(args: &Value, ctx: &ToolCtx) -> String {
     if mode != "screen" && mode != "window" {
         return format!("ERROR: unsupported screenshot mode '{mode}' (use \"screen\" or \"window\")");
     }
-    let out_path = if let Ok(p) = str_arg(args, "path") {
-        if !p.trim().is_empty() {
-            resolve(ctx.cwd, p)
-        } else {
-            default_screenshot_path()
+    let out_path = match str_arg(args, "path") {
+        Ok(p) if !p.trim().is_empty() => {
+            let path = resolve(ctx.cwd, p);
+            // screenshot не має обходити підтвердження write: лише новий .png-файл
+            let is_png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if !is_png {
+                return format!("ERROR: screenshot path must end with .png: {p}");
+            }
+            if path.exists() {
+                return format!("ERROR: {p} already exists; choose a new file name");
+            }
+            path
         }
-    } else {
-        default_screenshot_path()
+        _ => default_screenshot_path(),
     };
+    if let Err(e) = media_path_ok(&out_path) {
+        return e;
+    }
     if let Some(dir) = out_path.parent() {
         if let Err(e) = fs::create_dir_all(dir) {
             return format!("ERROR: cannot create screenshot directory: {e}");
@@ -1434,7 +1474,7 @@ fn run_screenshot(args: &Value, ctx: &ToolCtx) -> String {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let escaped = out_path.to_string_lossy().replace('\'', "''");
+        // шлях передаємо через змінну середовища: у PowerShell лапками є й ‘ ’ ‚ ‛, тож екранування `'` недостатньо
         let script = if mode == "window" {
             format!(
                 "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n\
@@ -1455,22 +1495,21 @@ fn run_screenshot(args: &Value, ctx: &ToolCtx) -> String {
                  $bmp = New-Object System.Drawing.Bitmap($w, $h)\n\
                  $g = [System.Drawing.Graphics]::FromImage($bmp)\n\
                  $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)\n\
-                 $bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)\n\
+                 $bmp.Save($env:DAMASK_SHOT_PATH, [System.Drawing.Imaging.ImageFormat]::Png)\n\
                  $g.Dispose(); $bmp.Dispose()\n\
                  Write-Output \"$($w)x$($h)\""
             )
         } else {
-            format!(
-                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n\
-                 $b = [System.Windows.Forms.SystemInformation]::VirtualScreen\n\
-                 $w = $b.Width; $h = $b.Height\n\
-                 $bmp = New-Object System.Drawing.Bitmap($w, $h)\n\
-                 $g = [System.Drawing.Graphics]::FromImage($bmp)\n\
-                 $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)\n\
-                 $bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)\n\
-                 $g.Dispose(); $bmp.Dispose()\n\
-                 Write-Output \"$($w)x$($h)\""
-            )
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n\
+             $b = [System.Windows.Forms.SystemInformation]::VirtualScreen\n\
+             $w = $b.Width; $h = $b.Height\n\
+             $bmp = New-Object System.Drawing.Bitmap($w, $h)\n\
+             $g = [System.Drawing.Graphics]::FromImage($bmp)\n\
+             $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)\n\
+             $bmp.Save($env:DAMASK_SHOT_PATH, [System.Drawing.Imaging.ImageFormat]::Png)\n\
+             $g.Dispose(); $bmp.Dispose()\n\
+             Write-Output \"$($w)x$($h)\""
+                .to_string()
         };
         let mut c = Command::new("powershell.exe");
         c.args([
@@ -1481,6 +1520,7 @@ fn run_screenshot(args: &Value, ctx: &ToolCtx) -> String {
             "-EncodedCommand",
             &ps_encoded_command(&script),
         ])
+        .env("DAMASK_SHOT_PATH", &out_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1509,6 +1549,18 @@ fn default_screenshot_path() -> PathBuf {
     std::env::temp_dir().join("damask-screenshots").join(format!("shot_{ms}.png"))
 }
 
+/// Маркер `[MEDIA:шлях]` агент читає до першої `]` у рядку: такий шлях зламав би маркер.
+fn media_path_ok(path: &Path) -> Result<(), String> {
+    let s = path.to_string_lossy();
+    if s.contains(']') || s.contains('\n') || s.contains('\r') {
+        return Err(format!("ERROR: path {s} contains ']' or a line break; rename or copy the image first"));
+    }
+    Ok(())
+}
+
+/// Зображення цілком кодується в base64 у запит до моделі.
+const MAX_IMAGE_BYTES: u64 = 10 << 20;
+
 fn run_show_image(args: &Value, ctx: &ToolCtx) -> String {
     let p = match str_arg(args, "path") {
         Ok(p) if !p.trim().is_empty() => p,
@@ -1523,7 +1575,14 @@ fn run_show_image(args: &Value, ctx: &ToolCtx) -> String {
     if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg")) {
         return format!("ERROR: unsupported image extension for {p} (expected .png, .jpg, or .jpeg)");
     }
+    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_IMAGE_BYTES {
+        return format!("ERROR: {p} is too large to show ({}; limit {})", human(size), human(MAX_IMAGE_BYTES));
+    }
     let abs = clean_abs_path(&path);
+    if let Err(e) = media_path_ok(&abs) {
+        return e;
+    }
     let filename = abs.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
     format!("[MEDIA:{}]\nShowing image in chat: {filename}", abs.display())
 }
@@ -1586,17 +1645,74 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_local_host(url: &str) -> bool {
-    let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let authority = after_scheme.split(&['/', '?', '#'][..]).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
-    } else {
-        host_port.split(':').next().unwrap_or("").to_string()
-    };
-    let h = host.to_ascii_lowercase();
-    h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h.starts_with("192.168.") || h.starts_with("10.")
+/// Loopback, приватні, link-local (169.254 — метадані хмар), CGNAT, ULA тощо.
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00
+                || (s0 & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_private_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Хост не з публічного інтернету: IP-літерал приватної мережі, однослівне ім'я (intranet),
+/// локальні суфікси або ім'я, що резолвиться в приватну адресу. Нерезолвний хост теж вважаємо локальним.
+fn host_is_private(host: &str, port: u16) -> bool {
+    use std::net::ToSocketAddrs;
+    let h = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return is_private_ip(ip);
+    }
+    const LOCAL_SUFFIXES: [&str; 7] = [".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp"];
+    if !h.contains('.') || LOCAL_SUFFIXES.iter().any(|s| h.ends_with(s)) {
+        return true;
+    }
+    match (h.as_str(), port).to_socket_addrs() {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            addrs.is_empty() || addrs.iter().any(|a| is_private_ip(a.ip()))
+        }
+        Err(_) => true,
+    }
+}
+
+/// Розбір URL тим самим парсером, яким користується ureq: (хост, порт, чи є user:pass@).
+fn url_parts(url: &str) -> Option<(String, u16, bool)> {
+    let req = ureq::AgentBuilder::new().build().get(url);
+    let ru = req.request_url().ok()?;
+    let u = ru.as_url();
+    let port = u.port_or_known_default()?;
+    let creds = !u.username().is_empty() || u.password().is_some();
+    Some((ru.host().to_string(), port, creds))
+}
+
+/// (чи хост публічний, чи можна віддати URL сторонньому сервісу r.jina.ai).
+/// Jina — лише для публічного хоста без user:pass@ у URL.
+fn fetch_policy(url: &str) -> (bool, bool) {
+    match url_parts(url) {
+        Some((host, port, creds)) => {
+            let public = !host_is_private(&host, port);
+            (public, public && !creds && !host.eq_ignore_ascii_case("r.jina.ai"))
+        }
+        None => (false, false),
+    }
 }
 
 fn read_response_body(resp: ureq::Response, url: &str) -> Result<Vec<u8>, String> {
@@ -1609,9 +1725,27 @@ fn read_response_body(resp: ureq::Response, url: &str) -> Result<Vec<u8>, String
     Ok(bytes)
 }
 
-fn fetch_direct(url: &str) -> Result<String, (Option<u16>, String)> {
-    let resp = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
+/// Резолвер для публічних URL: не дає редиректу чи DNS (rebinding) завести запит у локальну мережу.
+fn public_only_resolver(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = netloc.to_socket_addrs()?.collect();
+    if addrs.iter().any(|a| is_private_ip(a.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to follow a public URL into a local/private address",
+        ));
+    }
+    Ok(addrs)
+}
+
+/// Прямий запит. Ok((текст, чи це HTML)). `public_only` — заборонити з'єднання з приватними адресами
+/// (зокрема після редиректу).
+fn fetch_direct(url: &str, public_only: bool) -> Result<(String, bool), (Option<u16>, String)> {
+    let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(20));
+    if public_only {
+        builder = builder.resolver(public_only_resolver);
+    }
+    let resp = builder
         .build()
         .get(url)
         .set("Accept", "text/markdown, text/plain;q=0.8, text/html;q=0.7")
@@ -1630,11 +1764,20 @@ fn fetch_direct(url: &str) -> Result<String, (Option<u16>, String)> {
             // не-UTF-8 сторінки й обрізання посеред символу не дають порожнього тексту
             let body = String::from_utf8_lossy(&bytes);
             if is_raw {
-                Ok(body.into_owned())
+                Ok((body.into_owned(), false))
             } else {
-                Ok(html_to_text(&body))
+                Ok((html_to_text(&body), true))
             }
         }
+    }
+}
+
+/// Коли варто повторити через Jina: HTML-сторінка майже без тексту (JS-рендер) або 403/429.
+/// Короткі JSON/plain-відповіді — нормальні, їх URL третій стороні не віддаємо.
+fn wants_jina_fallback(direct: &Result<(String, bool), (Option<u16>, String)>) -> bool {
+    match direct {
+        Ok((text, is_html)) => *is_html && text.trim().chars().count() < 160,
+        Err((code, _)) => matches!(code, Some(403 | 429)),
     }
 }
 
@@ -1653,9 +1796,9 @@ fn fetch_via_jina(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn run_fetch(args: &Value) -> String {
+fn run_fetch(args: &Value, cancel: &AtomicBool) -> String {
     let url = match str_arg(args, "url") {
-        Ok(u) if u.starts_with("http://") || u.starts_with("https://") => u,
+        Ok(u) if u.starts_with("http://") || u.starts_with("https://") => u.trim(),
         Ok(_) => return "ERROR: url must start with http:// or https://".into(),
         Err(e) => return e,
     };
@@ -1672,37 +1815,30 @@ fn run_fetch(args: &Value) -> String {
         .unwrap_or(default_max)
         .clamp(500, 16000) as usize;
 
-    let can_jina = !is_local_host(url) && !url.contains("r.jina.ai/");
+    // публічний URL: jina дозволено, а прямий запит не пускаємо в локальну мережу (редиректи, DNS)
+    let (public, can_jina) = fetch_policy(url);
+    const VIA_JINA: &str = "[fetched via r.jina.ai]\n";
     let text = if jina && can_jina {
         match fetch_via_jina(url) {
-            Ok(t) => t,
-            Err(jina_err) => match fetch_direct(url) {
-                Ok(t) => t,
+            Ok(t) => format!("{VIA_JINA}{t}"),
+            Err(jina_err) => match fetch_direct(url, true) {
+                Ok((t, _)) => t,
                 Err((_, direct_err)) => return format!("{jina_err}; direct fallback: {direct_err}"),
             },
         }
     } else {
-        match fetch_direct(url) {
-            Ok(t) => {
-                let t_len = t.trim().chars().count();
-                if t_len < 160 && can_jina {
-                    match fetch_via_jina(url) {
-                        Ok(jt) if jt.trim().chars().count() > t_len => jt,
-                        _ => t,
-                    }
-                } else {
-                    t
-                }
+        let direct = fetch_direct(url, public);
+        if can_jina && !cancel.load(Ordering::Relaxed) && wants_jina_fallback(&direct) {
+            match (direct, fetch_via_jina(url)) {
+                (Ok((t, _)), Ok(jt)) if jt.trim().chars().count() > t.trim().chars().count() => format!("{VIA_JINA}{jt}"),
+                (Ok((t, _)), _) => t,
+                (Err(_), Ok(jt)) => format!("{VIA_JINA}{jt}"),
+                (Err((_, direct_err)), Err(_)) => return direct_err,
             }
-            Err((code, direct_err)) => {
-                if matches!(code, Some(403 | 429)) && can_jina {
-                    match fetch_via_jina(url) {
-                        Ok(jt) => jt,
-                        Err(_) => return direct_err,
-                    }
-                } else {
-                    return direct_err;
-                }
+        } else {
+            match direct {
+                Ok((t, _)) => t,
+                Err((_, direct_err)) => return direct_err,
             }
         }
     };
@@ -2099,7 +2235,7 @@ fn parse_ddg_with_markers(
             let window_end = lower[next_pos..]
                 .find(link_marker)
                 .map(|j| next_pos + j)
-                .unwrap_or_else(|| html.len().min(next_pos + 2500));
+                .unwrap_or_else(|| floor_boundary(html, html.len().min(next_pos + 2500)));
             let snippet = extract_snippet_near(&html[next_pos..window_end], snippet_marker);
             out.push((title, url, snippet));
         }
@@ -2212,7 +2348,7 @@ pub fn run(name: &str, args: &Value, ctx: &ToolCtx) -> String {
         "glob" => run_glob(args, ctx),
         "screenshot" => run_screenshot(args, ctx),
         "show_image" => run_show_image(args, ctx),
-        "fetch" => run_fetch(args),
+        "fetch" => run_fetch(args, ctx.cancel),
         "web_search" => run_web_search(args),
         other => format!("ERROR: unknown tool '{other}'"),
     }
@@ -2830,6 +2966,218 @@ mod tests {
         );
         assert!(r3.starts_with("ERROR: edit #1"), "{r3}");
         assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), original);
+        fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mk_tools_rv_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Одноразовий HTTP-сервер на loopback.
+    fn serve_once(body: &'static str, ctype: &'static str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/page")
+    }
+
+    #[test]
+    fn private_ips_are_detected() {
+        for ip in ["127.0.0.2", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:192.168.1.1"] {
+            assert!(is_private_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["93.184.215.14", "8.8.8.8", "172.32.0.1", "2606:4700::1111"] {
+            assert!(!is_private_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn fetch_policy_keeps_private_urls_and_credentials_away_from_jina() {
+        for url in [
+            "http://localhost:3000/",
+            "http://LOCALHOST./x",
+            "http://127.0.0.2:8080/",
+            "http://172.20.0.5/api",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8000/",
+            "http://[fd12::1]/",
+            "http://intranet/wiki",
+            "http://printer.local/",
+            "http://app.localhost/",
+            "http://2130706433/",
+            "http://0.0.0.0:5000/",
+        ] {
+            assert_eq!(fetch_policy(url), (false, false), "{url}");
+        }
+        // публічний IP-літерал: DNS не потрібен
+        assert_eq!(fetch_policy("https://93.184.215.14/docs?q=1"), (true, true));
+        // облікові дані в URL не віддаємо третій стороні
+        assert_eq!(fetch_policy("https://user:secret@93.184.215.14/"), (true, false));
+    }
+
+    #[test]
+    fn jina_fallback_only_for_thin_html_or_blocked() {
+        assert!(wants_jina_fallback(&Ok(("".into(), true))));
+        assert!(!wants_jina_fallback(&Ok(("{\"ok\":true}".into(), false))), "short JSON is a real answer");
+        assert!(!wants_jina_fallback(&Ok(("x".repeat(400), true))));
+        assert!(wants_jina_fallback(&Err((Some(403), String::new()))));
+        assert!(wants_jina_fallback(&Err((Some(429), String::new()))));
+        assert!(!wants_jina_fallback(&Err((Some(404), String::new()))));
+        assert!(!wants_jina_fallback(&Err((None, String::new()))));
+    }
+
+    #[test]
+    fn public_only_fetch_refuses_private_addresses() {
+        // так само спрацює після редиректу з публічного сайту: резолвер спільний для всіх переходів
+        let err = fetch_direct("http://127.0.0.1:9/", true).unwrap_err();
+        assert!(err.1.contains("private"), "{}", err.1);
+    }
+
+    #[test]
+    fn local_fetch_works_without_jina() {
+        let cancel = AtomicBool::new(false);
+        let url = serve_once("<html><body><p>tiny local page</p></body></html>", "text/html");
+        let out = run_fetch(&json!({ "url": url }), &cancel);
+        assert!(out.contains("tiny local page"), "{out}");
+        assert!(!out.contains("jina"), "{out}");
+        let url = serve_once("{\"ok\":true}", "application/json");
+        let out = run_fetch(&json!({ "url": url }), &cancel);
+        assert_eq!(out, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn ddg_parser_survives_multibyte_text_at_window_edge() {
+        // без наступного посилання вікно сніпета = +2500 байт; «я» — 2 байти, а префікс у 29 ASCII-байтів
+        // робить межу непарною, тобто посеред символу
+        for prefix in ["", "x"] {
+            let html = format!(
+                "<a class=\"result__a\" href=\"https://example.com/\">Title</a>{prefix}<div class=\"result__snippet\">{}</div>",
+                "я".repeat(2000)
+            );
+            let res = parse_ddg_html(&html, 5);
+            assert_eq!(res.len(), 1);
+            assert_eq!(res[0].1, "https://example.com/");
+            assert!(res[0].2.starts_with("яяя"), "{:?}", res[0].2.chars().take(5).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn screenshot_refuses_overwrite_and_bad_paths() {
+        let dir = tmp("shot");
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        fs::write(dir.join("main.rs"), "fn main() {}").unwrap();
+        fs::write(dir.join("old.png"), "png").unwrap();
+        let r = run("screenshot", &json!({"path": "main.rs"}), &ctx);
+        assert!(r.contains("must end with .png"), "{r}");
+        let r = run("screenshot", &json!({"path": "old.png"}), &ctx);
+        assert!(r.contains("already exists"), "{r}");
+        let r = run("screenshot", &json!({"path": "shot[1].png"}), &ctx);
+        assert!(r.contains("contains ']'"), "{r}");
+        assert_eq!(fs::read_to_string(dir.join("main.rs")).unwrap(), "fn main() {}");
+        assert_eq!(fs::read_to_string(dir.join("old.png")).unwrap(), "png");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn show_image_rejects_huge_files_and_marker_breaking_names() {
+        let dir = tmp("img");
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let big = fs::File::create(dir.join("big.png")).unwrap();
+        big.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        drop(big);
+        let r = run("show_image", &json!({"path": "big.png"}), &ctx);
+        assert!(r.contains("too large"), "{r}");
+        fs::write(dir.join("a]b.png"), "png").unwrap();
+        let r = run("show_image", &json!({"path": "a]b.png"}), &ctx);
+        assert!(r.starts_with("ERROR") && r.contains("']'"), "{r}");
+        fs::write(dir.join("ok.png"), "png").unwrap();
+        let r = run("show_image", &json!({"path": "ok.png"}), &ctx);
+        assert!(r.starts_with("[MEDIA:"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn glob_and_grep_do_not_follow_junction_loops() {
+        let dir = tmp("junction");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.txt"), "needle").unwrap();
+        let st = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("loop"))
+            .arg(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success() && dir.join("loop").is_dir(), "mklink /J failed");
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("glob", &json!({"pattern": "**/*.txt"}), &ctx);
+        assert_eq!(r, "sub/a.txt");
+        // rg, якщо є, або власний обхід — в обох випадках один збіг
+        let r = run("grep", &json!({"pattern": "needle"}), &ctx);
+        assert_eq!(r.lines().count(), 1, "{r}");
+        fs::remove_dir(dir.join("loop")).ok();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_edit_reports_lines_and_rejects_noop() {
+        let dir = tmp("medit");
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        fs::write(dir.join("f.txt"), "один\nдва\nтри\n").unwrap();
+        let r = run("multi_edit", &json!({"path": "f.txt", "edits": [
+            {"old_text": "три", "new_text": "3"},
+            {"old_text": "два", "new_text": "2"}
+        ]}), &ctx);
+        assert!(r.ends_with("at line(s) 3, 2"), "{r}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "один\n2\n3\n");
+        let r = run("multi_edit", &json!({"path": "f.txt", "edits": [{"old_text": "один", "new_text": "один"}]}), &ctx);
+        assert!(r.starts_with("ERROR") && r.contains("unchanged"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_start_keeps_background_process_alive() {
+        // підказка таймауту радить `start` для серверів — такий процес не можна вбивати після повернення
+        let dir = tmp("bgjob");
+        let cancel = AtomicBool::new(false);
+        let r = run_shell(
+            "start \"\" /b cmd /c \"ping -n 3 127.0.0.1 >nul & echo alive> survived.txt\"",
+            &dir,
+            Duration::from_secs(30),
+            &cancel,
+        );
+        assert!(!r.contains("TIMEOUT"), "{r}");
+        let t = Instant::now();
+        while !dir.join("survived.txt").exists() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(dir.join("survived.txt").exists(), "background process was killed when bash returned");
         fs::remove_dir_all(&dir).ok();
     }
 }
