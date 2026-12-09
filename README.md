@@ -16,7 +16,7 @@ It works best with **[Damask Engine](https://github.com/maximus2526/Damask)**, a
 
 ### 1. Run the app
 
-Open `damask-harness.exe`. There is nothing to install: it is a single ~7 MB file. The interface is in English by default; Ukrainian is available in **Settings → Interface → Language**.
+Open `damask-harness.exe`. There is nothing to install: it is a single ~10 MB file. The interface is in English by default; Ukrainian is available in **Settings → Interface → Language**.
 
 ### 2. Get a model
 
