@@ -4,7 +4,7 @@ use super::panels::short;
 use super::theme::*;
 use super::{Action, Conn, DamaskApp};
 use crate::openai::Message;
-use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, text::LayoutJob, Align, Color32, FontId, Layout, Margin, RichText, Stroke, TextFormat, Vec2};
 use std::collections::HashMap;
 
 pub fn is_error_output(out: &str) -> bool {
@@ -20,6 +20,7 @@ fn tool_icon(name: &str) -> &'static str {
         "edit" => "✎",
         "ls" => "📁",
         "grep" => "🔍",
+        "glob" => "🔎",
         "todo" => "📋",
         "fetch" => "🌐",
         _ => "🔌",
@@ -44,8 +45,8 @@ pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         return;
     }
     egui::ScrollArea::vertical().id_salt(("chat", app.active().id)).stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
-        let w = (ui.available_width() - 48.0).clamp(200.0, 780.0);
-        let pad = ((ui.available_width() - w) / 2.0).max(24.0);
+        let w = (ui.available_width() - 44.0).clamp(200.0, 780.0);
+        let pad = ((ui.available_width() - w) / 2.0).max(22.0);
         ui.horizontal(|ui| {
             ui.add_space(pad);
             ui.vertical(|ui| {
@@ -179,7 +180,7 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 }
                 let text = strip_done(&m.content.as_text());
                 if !text.is_empty() {
-                    assistant_card(ui, &text, i as u64 + s.id as u64 * 100_000, Some(i) == last_assistant && !busy, (m.pp, m.tg), actions);
+                    assistant_card(app, ui, &text, i as u64 + s.id as u64 * 100_000, Some(i) == last_assistant && !busy, (m.pp, m.tg), actions);
                 }
                 if !text.is_empty() {
                     prev_todo = false;
@@ -187,7 +188,7 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 if let Some(calls) = &m.tool_calls {
                     let todo_only = !calls.is_empty() && calls.iter().all(|c| c.function.name == "todo");
                     if !(todo_only && prev_todo) {
-                        tool_group(ui, calls, &results, (s.id, i));
+                        tool_group(app, ui, calls, &results, (s.id, i));
                     }
                     prev_todo = todo_only;
                 }
@@ -372,10 +373,100 @@ fn queued(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.add_space(8.0);
 }
 
-fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (f32, f32), actions: &mut Vec<Action>) {
+/// Витягти всі `[MEDIA:<шлях>]` з тексту, повернувши очищений текст і список шляхів.
+pub fn extract_media(text: &str) -> (String, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut kept_lines = Vec::new();
+    for line in text.lines() {
+        let mut rest = line;
+        let mut cleaned = String::new();
+        let mut found_in_line = false;
+        while let Some(start) = rest.find("[MEDIA:") {
+            cleaned.push_str(&rest[..start]);
+            let after = &rest[start + 7..];
+            if let Some(end) = after.find(']') {
+                let p = after[..end].trim();
+                if !p.is_empty() {
+                    paths.push(p.to_string());
+                }
+                rest = &after[end + 1..];
+                found_in_line = true;
+            } else {
+                cleaned.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+        cleaned.push_str(rest);
+        if found_in_line && cleaned.trim().is_empty() {
+            continue;
+        }
+        kept_lines.push(if found_in_line { cleaned } else { line.to_string() });
+    }
+    let clean_text = kept_lines.join("\n").trim_end().to_string();
+    (clean_text, paths)
+}
+
+fn open_media_viewer(path: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", path]).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn render_media_images(app: &DamaskApp, ui: &mut egui::Ui, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let max_w = ui.available_width().min(460.0).max(60.0);
+    let max_h = 340.0f32;
+    for path in paths {
+        if let Some((tex, [w, h])) = app.get_image_tex(ui.ctx(), path) {
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+            let sz = Vec2::new((w as f32 * scale).max(24.0), (h as f32 * scale).max(24.0));
+            ui.add_space(4.0);
+            let frame_resp = egui::Frame::none()
+                .fill(CODE_BG)
+                .stroke(Stroke::new(1.0, LINE))
+                .rounding(10.0)
+                .inner_margin(Margin::same(2.0))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Image::new((tex.id(), sz))
+                            .rounding(8.0)
+                            .sense(egui::Sense::click()),
+                    )
+                });
+            let resp = frame_resp.inner.on_hover_text(lf!(
+                "{path}\n{w}×{h} · click to open",
+                "{path}\n{w}×{h} · клік — відкрити"
+            ));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                open_media_viewer(path);
+            }
+        }
+    }
+}
+
+fn assistant_card(app: &DamaskApp, ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (f32, f32), actions: &mut Vec<Action>) {
+    let (clean_text, media) = extract_media(text);
     let r = ui.vertical(|ui| {
+        ui.set_min_width(ui.available_width());
         ui.set_max_width(ui.available_width());
-        markdown::render(ui, text, salt);
+        if !clean_text.is_empty() {
+            markdown::render(ui, &clean_text, salt);
+        }
+        render_media_images(app, ui, &media);
     });
     let hovered = ui.rect_contains_pointer(r.response.rect.expand2(Vec2::new(0.0, 14.0)));
     // дії під відповіддю: видно на останній або при наведенні; місце резервується, щоб нічого не стрибало
@@ -386,7 +477,7 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
         ui.spacing_mut().item_spacing.x = 2.0;
         if hovered || last {
             if mini_icon(ui, "⧉", l!("Copy answer", "Копіювати відповідь")).clicked() {
-                actions.push(Action::Copy(text.to_string()));
+                actions.push(Action::Copy(clean_text.clone()));
             }
             if last && mini_icon(ui, "↻", l!("Regenerate answer", "Згенерувати відповідь заново")).clicked() {
                 actions.push(Action::Retry);
@@ -395,7 +486,7 @@ fn assistant_card(ui: &mut egui::Ui, text: &str, salt: u64, last: bool, speed: (
         // швидкість моделі: генерація (decode) і обробка промпту (prefill)
         let (pp, tg) = speed;
         // MK_NOSPEED: тестовий хук для запису відео без цифр швидкості
-        if (tg > 0.0 || pp > 0.0) && std::env::var_os("MK_NOSPEED").is_none() {
+        if app.cfg.ui.show_speed && (tg > 0.0 || pp > 0.0) && std::env::var_os("MK_NOSPEED").is_none() {
             ui.add_space(8.0);
             let mut parts = Vec::new();
             if tg > 0.0 {
@@ -420,7 +511,7 @@ fn thinking(ui: &mut egui::Ui, text: &str, ms: u64, salt: impl std::hash::Hash) 
     });
 }
 
-fn tool_group(ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: &HashMap<&str, &Message>, salt: (u32, usize)) {
+fn tool_group(app: &DamaskApp, ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: &HashMap<&str, &Message>, salt: (u32, usize)) {
     let n = calls.len();
     let failed = calls.iter().filter(|c| results.get(c.id.as_str()).map(|r| is_error_output(&r.content.as_text())).unwrap_or(false)).count();
     let total_ms: u64 = calls.iter().filter_map(|c| results.get(c.id.as_str()).map(|r| r.ms)).sum();
@@ -453,10 +544,18 @@ fn tool_group(ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: 
         head.push_str(&lf!("  ·  {:.1}s", "  ·  {:.1}с", total_ms as f32 / 1000.0));
     }
     let single = n == 1;
+    let mut group_media: Vec<String> = Vec::new();
+    for c in calls {
+        if let Some(res) = results.get(c.id.as_str()) {
+            let (_, m) = extract_media(&res.content.as_text());
+            group_media.extend(m);
+        }
+    }
     egui::CollapsingHeader::new(RichText::new(head).size(12.5).color(if failed > 0 { YELLOW } else { FAINT })).id_salt(("tools", salt)).default_open(false).show(ui, |ui| {
         for c in calls {
             let res = results.get(c.id.as_str());
-            let out = res.map(|r| r.content.as_text()).unwrap_or_default();
+            let raw_out = res.map(|r| r.content.as_text()).unwrap_or_default();
+            let (out, _) = extract_media(&raw_out);
             if single {
                 // один виклик: заголовок уже описує його — одразу вивід
                 tool_output(ui, c, &out);
@@ -473,7 +572,74 @@ fn tool_group(ui: &mut egui::Ui, calls: &[crate::openai::ToolCallMsg], results: 
             });
         }
     });
+    render_media_images(app, ui, &group_media);
     ui.add_space(6.0);
+}
+
+fn tool_fmt(color: Color32) -> TextFormat {
+    TextFormat {
+        font_id: FontId::monospace(11.5),
+        color,
+        ..Default::default()
+    }
+}
+
+fn split_line_prefix(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    let lead = line.len() - trimmed.len();
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 7 && trimmed.as_bytes().get(digits) == Some(&b'|') {
+        let split_at = lead + digits + 1;
+        Some((&line[..split_at], &line[split_at..]))
+    } else {
+        None
+    }
+}
+
+fn is_diff_like(name: &str, out: &str) -> bool {
+    name == "edit"
+        || out.starts_with("@@ ")
+        || out.contains("\n@@ ")
+        || out.starts_with("diff --git ")
+        || out.contains("\ndiff --git ")
+        || ((out.starts_with("--- ") || out.contains("\n--- ")) && (out.starts_with("+++ ") || out.contains("\n+++ ")))
+}
+
+fn highlight_tool_output(name: &str, out: &str) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let norm = out.replace('\t', "    ");
+    let diff = is_diff_like(name, &norm);
+    let add_bg = Color32::from_rgb(0x12, 0x26, 0x1a);
+    let del_bg = Color32::from_rgb(0x28, 0x15, 0x1b);
+    let code_text = Color32::from_rgb(0xc5, 0xcd, 0xde);
+
+    for (li, line) in norm.split('\n').enumerate() {
+        if li > 0 {
+            job.append("\n", 0.0, tool_fmt(DIM));
+        }
+        if diff && line.starts_with("+++") {
+            job.append(line, 0.0, tool_fmt(GREEN));
+        } else if diff && line.starts_with("---") {
+            job.append(line, 0.0, tool_fmt(RED));
+        } else if diff && line.starts_with("@@") {
+            job.append(line, 0.0, tool_fmt(BLUE));
+        } else if diff && line.starts_with('+') {
+            let mut fmt = tool_fmt(GREEN);
+            fmt.background = add_bg;
+            job.append(line, 0.0, fmt);
+        } else if diff && line.starts_with('-') {
+            let mut fmt = tool_fmt(RED);
+            fmt.background = del_bg;
+            job.append(line, 0.0, fmt);
+        } else if let Some((prefix, rest)) = split_line_prefix(line) {
+            job.append(prefix, 0.0, tool_fmt(FAINT));
+            job.append(rest, 0.0, tool_fmt(code_text));
+        } else {
+            job.append(line, 0.0, tool_fmt(DIM));
+        }
+    }
+    job
 }
 
 fn tool_output(ui: &mut egui::Ui, c: &crate::openai::ToolCallMsg, out: &str) {
@@ -482,10 +648,26 @@ fn tool_output(ui: &mut egui::Ui, c: &crate::openai::ToolCallMsg, out: &str) {
         ui.label(RichText::new(format!("$ {}", short(&args, 400))).monospace().size(11.5).color(FAINT));
     }
     let shown: String = out.chars().take(4000).collect();
-    egui::Frame::none().fill(CODE_BG).rounding(8.0).inner_margin(Margin::same(8.0)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(if shown.is_empty() { l!("(empty)", "(порожньо)").into() } else { shown }).monospace().size(11.5).color(DIM)).wrap());
-    });
+    egui::Frame::none()
+        .fill(CODE_BG)
+        .stroke(Stroke::new(1.0, LINE_SOFT))
+        .rounding(8.0)
+        .inner_margin(Margin::same(8.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::both()
+                .id_salt(("tout", &c.id))
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if shown.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(l!("(empty)", "(порожньо)")).monospace().size(11.5).color(FAINT)).selectable(true));
+                    } else {
+                        let job = highlight_tool_output(&c.function.name, &shown);
+                        ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
+                    }
+                });
+        });
 }
 
 fn live(app: &DamaskApp, ui: &mut egui::Ui) {
@@ -583,5 +765,12 @@ mod visible_tests {
     fn hides_harness_instructions() {
         assert_eq!(super::visible_user_text("задача\n\n[Planning mode] Do NOT"), "задача");
         assert_eq!(super::visible_user_text("просто текст"), "просто текст");
+    }
+
+    #[test]
+    fn extracts_media_tags() {
+        let (clean, paths) = super::extract_media("Captured\n[MEDIA:C:\\tmp\\shot.png]\nDone");
+        assert_eq!(clean, "Captured\nDone");
+        assert_eq!(paths, vec!["C:\\tmp\\shot.png"]);
     }
 }

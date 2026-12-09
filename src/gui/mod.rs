@@ -3,6 +3,7 @@ mod chat;
 mod dialogs;
 mod markdown;
 mod model_manager;
+mod orchestra_ui;
 mod panels;
 mod system;
 pub mod theme;
@@ -91,11 +92,47 @@ pub enum Action {
     Copy(String),
     OpenSettings,
     OpenConnect,
+    OpenContext,
+    MaskToolOutputs,
+    CompactNow,
     ShowMore,
     PickFolder,
     ExecutePlan,
     Stop,
     Unqueue(usize),
+}
+
+/// Живий стан мультиагентного оркестратора.
+pub struct OrchestraRun {
+    pub rx: Option<mpsc::Receiver<crate::orchestra::OrchEvent>>,
+    pub cancel: Arc<AtomicBool>,
+    pub goal: String,
+    pub plan: Option<crate::orchestra::OrchPlan>,
+    pub states: HashMap<String, (crate::orchestra::OrchTaskStatus, String, String)>,
+    pub logs: HashMap<String, Vec<String>>,
+    pub status: String,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub running: bool,
+    pub planning: bool,
+}
+
+impl Default for OrchestraRun {
+    fn default() -> Self {
+        OrchestraRun {
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            goal: String::new(),
+            plan: None,
+            states: HashMap::new(),
+            logs: HashMap::new(),
+            status: String::new(),
+            summary: None,
+            error: None,
+            running: false,
+            planning: false,
+        }
+    }
 }
 
 /// Стан діалогів і дрібниць інтерфейсу.
@@ -117,6 +154,12 @@ pub struct UiState {
     pub rename: Option<(usize, String)>,
     pub confirm_delete: Option<usize>,
     pub new_mcp: (String, String, String),
+    pub mcp_edit: Option<usize>,
+    pub mcp_url: String,
+    pub mcp_env: String,
+    pub mcp_cwd: String,
+    pub mcp_headers: String,
+    pub mcp_http_mode: bool,
     pub plan_input: String,
     pub show_n: usize,
     pub focus_input: bool,
@@ -142,6 +185,12 @@ pub struct UiState {
     pub last_active: u32,
     /// Вікно «Моделі».
     pub models: bool,
+    /// Модалка інспектора контекстного вікна.
+    pub context_modal: bool,
+    /// Модалка мультиагентного оркестратора.
+    pub orchestra: bool,
+    /// Назва нового профілю провайдера для збереження.
+    pub profile_name: String,
 }
 
 pub struct DamaskApp {
@@ -186,6 +235,10 @@ pub struct DamaskApp {
     pub done_at: Option<Instant>,
     /// Менеджер моделей: маніфест, завантаження.
     pub mm: model_manager::State,
+    /// Кеш декодованих текстур для inline-скріншотів і зображень у чаті.
+    pub img_cache: std::cell::RefCell<HashMap<String, Option<(egui::TextureHandle, [usize; 2])>>>,
+    /// Живий стан мультиагентного оркестратора.
+    pub orch: OrchestraRun,
 }
 
 fn now_hm() -> String {
@@ -281,6 +334,12 @@ impl DamaskApp {
                 rename: None,
                 confirm_delete: None,
                 new_mcp: Default::default(),
+                mcp_edit: None,
+                mcp_url: String::new(),
+                mcp_env: String::new(),
+                mcp_cwd: String::new(),
+                mcp_headers: String::new(),
+                mcp_http_mode: false,
                 plan_input: String::new(),
                 show_n: 80,
                 focus_input: true,
@@ -298,6 +357,9 @@ impl DamaskApp {
                 plan_edit: None,
                 last_active: 0,
                 models: false,
+                context_modal: false,
+                orchestra: false,
+                profile_name: String::new(),
             },
             title: String::new(),
             conn: Conn::Checking,
@@ -310,6 +372,8 @@ impl DamaskApp {
             plan_task: HashMap::new(),
             done_at: None,
             mm: model_manager::State::default(),
+            img_cache: std::cell::RefCell::new(HashMap::new()),
+            orch: OrchestraRun::default(),
         };
         cc.egui_ctx.set_zoom_factor(app.cfg.ui.scale);
         if std::env::var_os("MK_MODELS").is_some() {
@@ -405,8 +469,55 @@ impl DamaskApp {
         let _ = self.cfg.save();
     }
 
-    fn save_active(&self) {
+    pub fn save_active(&self) {
         let _ = config::save_session(self.active());
+    }
+
+    /// Завантажити та закешувати текстуру зображення (PNG/JPEG) для inline-перегляду в чаті.
+    pub fn get_image_tex(&self, ctx: &egui::Context, path: &str) -> Option<(egui::TextureHandle, [usize; 2])> {
+        if let Some(cached) = self.img_cache.borrow().get(path) {
+            return cached.clone();
+        }
+        let loaded = image::open(path).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = ctx.load_texture(format!("media:{path}"), color_img, egui::TextureOptions::LINEAR);
+            (tex, size)
+        });
+        self.img_cache.borrow_mut().insert(path.to_string(), loaded.clone());
+        loaded
+    }
+
+    /// Асинхронно синхронізувати пул MCP-серверів із поточним конфігом.
+    pub fn sync_mcp(&self) {
+        let pool = self.mcp.clone();
+        let servers = self.cfg.mcp_servers.clone();
+        std::thread::Builder::new()
+            .name("mcp-sync".into())
+            .spawn(move || {
+                if let Ok(mut p) = pool.lock() {
+                    p.sync(&servers);
+                }
+            })
+            .ok();
+    }
+
+    /// Перезапустити один MCP-сервер у фоні.
+    pub fn restart_mcp(&self, name: String) {
+        let pool = self.mcp.clone();
+        let servers = self.cfg.mcp_servers.clone();
+        let tx = self.action_rx.0.clone();
+        std::thread::Builder::new()
+            .name("mcp-restart".into())
+            .spawn(move || {
+                if let Ok(mut p) = pool.lock() {
+                    p.restart(&name);
+                    p.sync(&servers);
+                    let _ = tx.send(lf!("MCP restarted: {name}", "MCP перезапущено: {name}"));
+                }
+            })
+            .ok();
     }
 
     // ---- запуск агента ---------------------------------------------------
@@ -719,6 +830,8 @@ impl DamaskApp {
         match name {
             "/clear" => self.clear_session(),
             "/compact" => self.start(Job::Compact, ctx),
+            "/context" => self.ui.context_modal = true,
+            "/orchestra" => self.ui.orchestra = true,
             "/retry" => self.retry(ctx),
             "/undo" => match self.active().history.iter().rposition(|m| m.role == "user" && !m.auto) {
                 Some(i) if !self.running_here() => self.ui.confirm_rewind = Some(i),
@@ -752,7 +865,7 @@ impl DamaskApp {
                     self.start_autonomous(arg.to_string(), Vec::new(), ctx);
                 }
             }
-            "/help" | "/" => self.toast(l!("Commands: /clear /compact /retry /undo /model /think /cwd /export /complex + your own from .damask/commands", "Команди: /clear /compact /retry /undo /model /think /cwd /export /complex + власні з .damask/commands")),
+            "/help" | "/" => self.toast(l!("Commands: /clear /compact /context /orchestra /retry /undo /model /think /cwd /export /complex + your own from .damask/commands", "Команди: /clear /compact /context /orchestra /retry /undo /model /think /cwd /export /complex + власні з .damask/commands")),
             // «/usr/bin/x не працює» — це текст, а не команда
             _ if looks_like_path(name) => {
                 let images = std::mem::take(&mut self.attach);
@@ -1161,6 +1274,86 @@ impl DamaskApp {
                 self.mcp_at = Instant::now();
             }
         }
+        self.poll_orchestra();
+    }
+
+    fn poll_orchestra(&mut self) {
+        use crate::orchestra::OrchEvent;
+        let Some(rx) = self.orch.rx.take() else { return };
+        let mut disconnected = false;
+        let mut toast_msg: Option<String> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => match ev {
+                    OrchEvent::Status(s) => self.orch.status = s,
+                    OrchEvent::PlanReady(plan) => {
+                        self.orch.states.clear();
+                        self.orch.logs.clear();
+                        for t in &plan.tasks {
+                            self.orch.states.insert(
+                                t.id.clone(),
+                                (crate::orchestra::OrchTaskStatus::Pending, String::new(), String::new()),
+                            );
+                        }
+                        self.orch.plan = Some(plan);
+                        self.orch.planning = false;
+                        self.orch.status = l!("Plan ready", "План готовий").into();
+                        toast_msg = Some(l!("🎼 Orchestra DAG plan is ready", "🎼 План DAG оркестратора готовий").into());
+                    }
+                    OrchEvent::TaskState { id, status, worker, detail } => {
+                        self.orch.states.insert(id, (status, worker, detail));
+                    }
+                    OrchEvent::WorkerLog { id, line } => {
+                        let entry = self.orch.logs.entry(id).or_default();
+                        if entry.len() >= 200 {
+                            entry.remove(0);
+                        }
+                        entry.push(line);
+                    }
+                    OrchEvent::Summary(s) => {
+                        self.orch.summary = Some(s);
+                    }
+                    OrchEvent::Error(e) => {
+                        self.orch.error = Some(e.clone());
+                        self.orch.planning = false;
+                        self.orch.running = false;
+                        self.orch.status = l!("Error", "Помилка").into();
+                    }
+                    OrchEvent::Finished { ok, cancelled } => {
+                        self.orch.running = false;
+                        self.orch.planning = false;
+                        self.orch.status = if cancelled {
+                            l!("Cancelled", "Скасовано").into()
+                        } else if ok {
+                            l!("Completed", "Завершено").into()
+                        } else {
+                            l!("Finished with errors", "Завершено з помилками").into()
+                        };
+                        toast_msg = Some(if cancelled {
+                            l!("⏹ Orchestra stopped", "⏹ Оркестратор зупинено").into()
+                        } else if ok {
+                            l!("✓ Orchestra run completed", "✓ Оркестратор успішно завершив роботу").into()
+                        } else {
+                            l!("⚠ Orchestra finished with failures", "⚠ Оркестратор завершив із помилками").into()
+                        });
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.orch.planning = false;
+            self.orch.running = false;
+        } else {
+            self.orch.rx = Some(rx);
+        }
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
     }
 
     pub fn do_action(&mut self, a: Action, ctx: &egui::Context) {
@@ -1189,6 +1382,13 @@ impl DamaskApp {
                 self.ui.connect = true;
                 self.discover(false);
             }
+            Action::OpenContext => self.ui.context_modal = true,
+            Action::MaskToolOutputs => {
+                let n = agent::mask_tool_outputs_now(&mut self.active_mut().history, 6);
+                self.save_active();
+                self.toast(lf!("Masked {n} old tool outputs", "Замасковано {n} старих виводів тулів"));
+            }
+            Action::CompactNow => self.start(Job::Compact, ctx),
             Action::ShowMore => self.ui.show_n += 80,
             Action::PickFolder => self.pick_folder(),
             Action::ExecutePlan => self.execute_plan(ctx),
@@ -1226,8 +1426,10 @@ impl DamaskApp {
                 if let Some((_, _, tx)) = self.ask.take() {
                     let _ = tx.send(Approval::No);
                 }
-            } else if self.ui.palette || self.ui.settings || self.ui.complex || self.ui.confirm_delete.is_some() || self.ui.confirm_start.is_some() || self.ui.confirm_rewind.is_some() || self.ui.rename.is_some() || self.ui.connect || self.ui.models {
+            } else if self.ui.palette || self.ui.settings || self.ui.complex || self.ui.confirm_delete.is_some() || self.ui.confirm_start.is_some() || self.ui.confirm_rewind.is_some() || self.ui.rename.is_some() || self.ui.connect || self.ui.models || self.ui.context_modal || self.ui.orchestra {
                 self.ui.models = false;
+                self.ui.context_modal = false;
+                self.ui.orchestra = false;
                 self.ui.confirm_rewind = None;
                 self.ui.connect = false;
                 self.ui.palette = false;
@@ -1438,7 +1640,7 @@ impl eframe::App for DamaskApp {
             self.refresh_backends(false);
             ctx.request_repaint_after(Duration::from_secs(3));
         }
-        if self.run.is_some() {
+        if self.run.is_some() || self.orch.running || self.orch.planning {
             // таймер і спінер — 8 кадрів/с замість безперервного рендеру
             ctx.request_repaint_after(Duration::from_millis(120));
         }
@@ -1484,6 +1686,7 @@ impl eframe::App for DamaskApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let running = self.run.is_some();
+        self.orch.cancel.store(true, Ordering::Relaxed);
         self.stop();
         if running {
             // дати воркеру мить, щоб вбити дерево bash-процесів (збірки, сервери)

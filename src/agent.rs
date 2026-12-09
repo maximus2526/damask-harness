@@ -78,6 +78,165 @@ pub enum TurnEnd {
     Cancelled,
 }
 
+/// Окремий елемент для інспектора контекстного вікна.
+#[derive(Clone, Debug, Default)]
+pub struct ContextItem {
+    pub label: String,
+    pub category: &'static str,
+    pub tokens: u32,
+}
+
+/// Деталізація використання контекстного вікна за категоріями.
+#[derive(Clone, Debug, Default)]
+pub struct ContextBreakdown {
+    pub ctx_limit: u32,
+    pub system_prompt: u32,
+    pub agents_and_skills: u32,
+    pub builtin_tools: u32,
+    pub mcp_tools: u32,
+    pub user_messages: u32,
+    pub assistant_messages: u32,
+    pub tool_outputs: u32,
+    pub images: u32,
+    pub total_used: u32,
+    pub free: u32,
+    pub top_items: Vec<ContextItem>,
+}
+
+/// Оцінити розбивку зайнятого контексту за категоріями і знайти топ-5 найважчих елементів.
+pub fn context_breakdown(
+    history: &[Message],
+    ctx_limit: u32,
+    builtin_tools: &[ToolDef],
+    mcp_tools: &[ToolDef],
+    project: &ProjectInfo,
+) -> ContextBreakdown {
+    let mut bd = ContextBreakdown { ctx_limit, ..Default::default() };
+    let mut items: Vec<ContextItem> = Vec::new();
+
+    let agents_chars: usize = project.agents.as_ref().map(|(_, text, _)| text.len() + 40).unwrap_or(0);
+    let skills_chars: usize = project
+        .skills
+        .iter()
+        .map(|sk| sk.name.len() + sk.description.len() + sk.path.to_string_lossy().len() + 10)
+        .sum();
+    let est_agents_skills = ((agents_chars + skills_chars) / 3) as u32;
+
+    bd.builtin_tools = builtin_tools
+        .iter()
+        .map(|d| (serde_json::to_string(d).map(|s| s.len()).unwrap_or(0) / 3) as u32)
+        .sum();
+    if bd.builtin_tools > 0 {
+        items.push(ContextItem {
+            label: format!("Built-in tools ({})", builtin_tools.len()),
+            category: "tools",
+            tokens: bd.builtin_tools,
+        });
+    }
+
+    bd.mcp_tools = mcp_tools
+        .iter()
+        .map(|d| (serde_json::to_string(d).map(|s| s.len()).unwrap_or(0) / 3) as u32)
+        .sum();
+    if bd.mcp_tools > 0 {
+        items.push(ContextItem {
+            label: format!("MCP tools ({})", mcp_tools.len()),
+            category: "mcp",
+            tokens: bd.mcp_tools,
+        });
+    }
+
+    let mut sys_total = 0u32;
+    for (idx, m) in history.iter().enumerate() {
+        let img_tok = (m.content.image_count() * 800) as u32;
+        bd.images = bd.images.saturating_add(img_tok);
+        let call_chars: usize = m
+            .tool_calls
+            .as_ref()
+            .map(|c| c.iter().map(|t| t.function.arguments.len() + 20).sum())
+            .unwrap_or(0);
+        let text_tok = ((m.content.text_len() + call_chars + 8) / 3) as u32;
+        match m.role.as_str() {
+            "system" => {
+                sys_total = sys_total.saturating_add(text_tok);
+            }
+            "user" => {
+                bd.user_messages = bd.user_messages.saturating_add(text_tok);
+                let total = text_tok + img_tok;
+                if total > 0 {
+                    let preview: String = m.content.as_text().lines().next().unwrap_or("").chars().take(36).collect();
+                    let label = if preview.trim().is_empty() {
+                        format!("user #{idx}")
+                    } else {
+                        format!("user: {}", preview.trim())
+                    };
+                    items.push(ContextItem { label, category: "user", tokens: total });
+                }
+            }
+            "tool" => {
+                bd.tool_outputs = bd.tool_outputs.saturating_add(text_tok);
+                let total = text_tok + img_tok;
+                if total > 0 {
+                    let name = m.name.as_deref().unwrap_or("output");
+                    items.push(ContextItem {
+                        label: format!("tool: {name}"),
+                        category: "tool",
+                        tokens: total,
+                    });
+                }
+            }
+            _ => {
+                bd.assistant_messages = bd.assistant_messages.saturating_add(text_tok);
+                let total = text_tok + img_tok;
+                if total > 0 {
+                    let preview: String = m.content.as_text().lines().next().unwrap_or("").chars().take(36).collect();
+                    let label = if preview.trim().is_empty() {
+                        format!("assistant #{idx}")
+                    } else {
+                        format!("assistant: {}", preview.trim())
+                    };
+                    items.push(ContextItem { label, category: "assistant", tokens: total });
+                }
+            }
+        }
+    }
+
+    if sys_total > 0 {
+        bd.agents_and_skills = est_agents_skills.min(sys_total);
+        bd.system_prompt = sys_total.saturating_sub(bd.agents_and_skills);
+        if bd.system_prompt > 0 {
+            items.push(ContextItem {
+                label: "System prompt".into(),
+                category: "system",
+                tokens: bd.system_prompt,
+            });
+        }
+        if bd.agents_and_skills > 0 {
+            items.push(ContextItem {
+                label: "AGENTS.md & Skills".into(),
+                category: "agents",
+                tokens: bd.agents_and_skills,
+            });
+        }
+    }
+
+    bd.total_used = bd
+        .system_prompt
+        .saturating_add(bd.agents_and_skills)
+        .saturating_add(bd.builtin_tools)
+        .saturating_add(bd.mcp_tools)
+        .saturating_add(bd.user_messages)
+        .saturating_add(bd.assistant_messages)
+        .saturating_add(bd.tool_outputs)
+        .saturating_add(bd.images);
+    bd.free = bd.ctx_limit.saturating_sub(bd.total_used);
+
+    items.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    items.truncate(5);
+    bd.top_items = items;
+    bd
+}
+
 /// Оцінка токенів: символи/3 (кирилиця й код) + ~800 на зображення.
 pub fn estimate_tokens(history: &[Message]) -> u32 {
     let chars: usize = history
@@ -95,16 +254,16 @@ pub fn estimate_tokens(history: &[Message]) -> u32 {
 /// Системний промпт: англійською (менше токенів), стабільний між ходами (KV-кеш сервера).
 pub fn system_prompt(cfg: &Config, project: &ProjectInfo, has_mcp: bool) -> String {
     let mut s = format!(
-        "You are Damask, an autonomous coding agent on the user's Windows PC.\n\
+        "You are Damask, an autonomous coding agent on Windows.\n\
 Working directory: {cwd}\n\
 Rules:\n\
-- Work through tools; never invent file contents, APIs or command output. Unsure? Check with grep/read first.\n\
-- bash runs cmd.exe (not POSIX): use dir, type, findstr, or call git/cargo/npm/python directly. Use relative paths.\n\
-- Read before editing. Prefer edit for changes; write for new files. Keep each write under ~150 lines — split big files into several edits.\n\
-- For tasks with 3+ steps keep a plan via the todo tool and update statuses as you go.\n\
-- Verify changes with real builds/tests when possible. Fix failures before reporting.\n\
-- Your reply limit is ~{out} tokens. Be concise; no filler.\n\
-- When done, answer with a short summary and no tool calls. Reply in the user's language.\n",
+- Use tools; never invent files, APIs or output. Check with glob/grep/read.\n\
+- bash runs cmd.exe (shell=\"powershell\" for PowerShell). Use relative paths.\n\
+- Read before edit; write for new files (<150 lines each).\n\
+- Use screenshot or show_image to share images in chat.\n\
+- Keep a todo plan for 3+ steps and update statuses.\n\
+- Verify with builds/tests; fix failures before reporting.\n\
+- Reply limit ~{out} tokens. Be concise; when done summarize with no tool calls, in the user's language.\n",
         cwd = project.cwd.display(),
         out = cfg.api.max_out_tokens,
     );
@@ -319,26 +478,101 @@ impl<'a> Agent<'a> {
             self.push(history, msg);
             // зображення додаємо ПІСЛЯ всіх tool-результатів пакета: assistant → tool… → user
             let mut media: Vec<String> = Vec::new();
-            for call in &calls {
-                if self.cancelled() {
-                    self.push(history, Message::tool(&call.id, "cancelled by user"));
-                    continue;
+            let all_readonly_parallel = calls.len() >= 2
+                && !self.cancelled()
+                && calls.iter().all(|c| {
+                    let resolved = self.resolve_name(&c.name);
+                    matches!(resolved.as_str(), "read" | "ls" | "grep" | "glob")
+                        && !tools::needs_approval(&resolved)
+                });
+            if all_readonly_parallel {
+                // Підготувати виклики послідовно (ToolStart, анти-цикл, парсинг JSON), а виконати паралельно
+                enum Prepared {
+                    Immediate(String),
+                    Run(Value),
                 }
-                self.emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.arguments.clone() });
-                let t0 = Instant::now();
-                let out = self.exec(call);
-                let mut tm = Message::tool(&call.id, &out);
-                tm.ms = t0.elapsed().as_millis() as u64;
-                tm.name = Some(call.name.clone());
-                self.push(history, tm);
-                // зображення з read → окремим user-повідомленням (tool-role зазвичай лише текст).
-                // Маркер приймаємо лише від read: вивід fetch/bash/MCP — недовірений текст
-                if self.resolve_name(&call.name) != "read" {
-                    continue;
+                let mut prepared: Vec<(String, Prepared)> = Vec::with_capacity(calls.len());
+                for call in &calls {
+                    self.emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.arguments.clone() });
+                    let resolved = self.resolve_name(&call.name);
+                    let sig = format!("{}|{}", call.name, call.arguments.trim());
+                    let repeats = self.recent.iter().rev().take_while(|s| **s == sig).count();
+                    self.recent.push(sig);
+                    if self.recent.len() > 8 {
+                        self.recent.remove(0);
+                    }
+                    if repeats >= 2 {
+                        prepared.push((resolved, Prepared::Immediate("REPEAT: you already made this exact call twice with the same result. Change your approach.".into())));
+                        continue;
+                    }
+                    match tools::parse_args(&call.arguments) {
+                        Ok(v) => prepared.push((resolved, Prepared::Run(v))),
+                        Err(e) => prepared.push((resolved, Prepared::Immediate(format!("ERROR: invalid JSON arguments ({e}). Resend the call with valid JSON.")))),
+                    }
                 }
-                if let Some(rest) = out.strip_prefix("[MEDIA:") {
-                    if let Some(url) = rest.split(']').next().and_then(openai::image_data_url) {
-                        media.push(url);
+                let cwd = &self.cwd;
+                let cancel = self.cancel;
+                let results: Vec<(String, u64)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = prepared
+                        .into_iter()
+                        .map(|(resolved, item)| {
+                            scope.spawn(move || {
+                                let t0 = Instant::now();
+                                let out = match item {
+                                    Prepared::Immediate(msg) => msg,
+                                    Prepared::Run(args) => {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            "cancelled by user".into()
+                                        } else {
+                                            let ctx = ToolCtx { cwd, cancel, snap: None };
+                                            tools::run(&resolved, &args, &ctx)
+                                        }
+                                    }
+                                };
+                                (out, t0.elapsed().as_millis() as u64)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| ("ERROR: tool thread panicked".into(), 0)))
+                        .collect()
+                });
+                for (call, (out, ms)) in calls.iter().zip(results) {
+                    let mut tm = Message::tool(&call.id, &out);
+                    tm.ms = ms;
+                    tm.name = Some(call.name.clone());
+                    self.push(history, tm);
+                    if self.resolve_name(&call.name) == "read" {
+                        if let Some(rest) = out.strip_prefix("[MEDIA:") {
+                            if let Some(url) = rest.split(']').next().and_then(openai::image_data_url) {
+                                media.push(url);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for call in &calls {
+                    if self.cancelled() {
+                        self.push(history, Message::tool(&call.id, "cancelled by user"));
+                        continue;
+                    }
+                    self.emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.arguments.clone() });
+                    let t0 = Instant::now();
+                    let out = self.exec(call);
+                    let mut tm = Message::tool(&call.id, &out);
+                    tm.ms = t0.elapsed().as_millis() as u64;
+                    tm.name = Some(call.name.clone());
+                    self.push(history, tm);
+                    // зображення з read → окремим user-повідомленням (tool-role зазвичай лише текст).
+                    // Маркер приймаємо лише від read: вивід fetch/bash/MCP — недовірений текст
+                    if self.resolve_name(&call.name) != "read" {
+                        continue;
+                    }
+                    if let Some(rest) = out.strip_prefix("[MEDIA:") {
+                        if let Some(url) = rest.split(']').next().and_then(openai::image_data_url) {
+                            media.push(url);
+                        }
                     }
                 }
             }
@@ -691,6 +925,25 @@ pub fn mask_old(history: &mut [Message], keep: usize) -> usize {
         }
     }
     n
+}
+
+/// Замінити старі tool-виводи (довші за 240 символів, поза останніми `keep_recent` повідомленнями)
+/// на компактну заглушку `[masked tool output: <name>, <N> chars]`. Повертає кількість замаскованих.
+pub fn mask_tool_outputs_now(history: &mut [Message], keep_recent: usize) -> usize {
+    let end = history.len().saturating_sub(keep_recent);
+    let mut count = 0usize;
+    for m in &mut history[..end] {
+        if m.role == "tool" {
+            let text = m.content.as_text();
+            let chars = text.chars().count();
+            if chars > 240 {
+                let name = m.name.as_deref().unwrap_or("tool");
+                m.content = format!("[masked tool output: {name}, {chars} chars]").into();
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Скоротити довгі рядкові значення в JSON-аргументах виклику (JSON лишається валідним).
@@ -1185,5 +1438,105 @@ mod tests {
         let tools_json: usize = tools::defs(false).iter().chain([todo_def()].iter()).map(|d| serde_json::to_string(d).unwrap().len()).sum();
         // промпт + схеми тулів ≈ < 1.3k токенів на старті
         assert!((p.len() + tools_json) / 3 < 1300, "{}", (p.len() + tools_json) / 3);
+    }
+
+    #[test]
+    fn context_breakdown_splits_categories_and_top_items() {
+        let proj = ProjectInfo {
+            cwd: PathBuf::from("D:\\proj"),
+            agents: Some((PathBuf::from("D:\\proj\\AGENTS.md"), "a".repeat(300), 300)),
+            skills: vec![crate::project::Skill {
+                name: "rust".into(),
+                description: "Rust helper".into(),
+                path: PathBuf::from("D:\\proj\\SKILL.md"),
+                global: false,
+            }],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let sys = system_prompt(&cfg, &proj, false);
+        let mut tool_msg = Message::tool("c1", &"x".repeat(900));
+        tool_msg.name = Some("read".into());
+        let h = vec![
+            Message::system(&sys),
+            Message::user_media("hello", &["data:image/png;base64,AAAA".into()]),
+            Message::assistant("reply", None),
+            tool_msg,
+        ];
+        let builtin = tools::defs(false);
+        let mcp = vec![ToolDef::new("srv__ping", "Ping", json!({"type":"object"}))];
+        let bd = context_breakdown(&h, 32768, &builtin, &mcp, &proj);
+        assert!(bd.system_prompt > 0);
+        assert!(bd.agents_and_skills > 0);
+        assert!(bd.builtin_tools > 0);
+        assert!(bd.mcp_tools > 0);
+        assert!(bd.user_messages > 0);
+        assert!(bd.assistant_messages > 0);
+        assert!(bd.tool_outputs >= 300);
+        assert_eq!(bd.images, 800);
+        assert_eq!(
+            bd.total_used,
+            bd.system_prompt
+                + bd.agents_and_skills
+                + bd.builtin_tools
+                + bd.mcp_tools
+                + bd.user_messages
+                + bd.assistant_messages
+                + bd.tool_outputs
+                + bd.images
+        );
+        assert_eq!(bd.free, 32768u32.saturating_sub(bd.total_used));
+        assert!(!bd.top_items.is_empty() && bd.top_items.len() <= 5);
+        assert!(bd.top_items.windows(2).all(|w| w[0].tokens >= w[1].tokens));
+    }
+
+    #[test]
+    fn mask_tool_outputs_now_masks_only_old_long_outputs() {
+        let mut m0 = Message::tool("1", &"a".repeat(300));
+        m0.name = Some("read".into());
+        let mut m1 = Message::tool("2", &"b".repeat(100));
+        m1.name = Some("ls".into());
+        let mut m2 = Message::tool("3", &"c".repeat(500));
+        m2.name = Some("grep".into());
+        let mut h = vec![m0, m1, m2];
+        let masked = mask_tool_outputs_now(&mut h, 1);
+        assert_eq!(masked, 1);
+        assert_eq!(h[0].content.as_text(), "[masked tool output: read, 300 chars]");
+        assert_eq!(h[1].content.as_text().len(), 100);
+        assert_eq!(h[2].content.as_text().len(), 500);
+    }
+
+    #[test]
+    fn parallel_readonly_tools_preserve_order() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_parallel_ro");
+        std::fs::write(dir.join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta").unwrap();
+        let chat = scripted(vec![
+            ChatResult::tools(vec![
+                call("c1", "read", r#"{"path":"a.txt"}"#),
+                call("c2", "read", r#"{"path":"b.txt"}"#),
+                call("c3", "glob", r#"{"pattern":"*.txt"}"#),
+            ]),
+            ChatResult::text("done"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        assert_eq!(a.run_turn(&mut h, "read both", &[], false).unwrap(), TurnEnd::Answered("done".into()));
+        let tools: Vec<(&str, String)> = h
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.content.as_text()))
+            .collect();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].0, "c1");
+        assert!(tools[0].1.contains("alpha"));
+        assert_eq!(tools[1].0, "c2");
+        assert!(tools[1].1.contains("beta"));
+        assert_eq!(tools[2].0, "c3");
+        assert!(tools[2].1.contains("a.txt") && tools[2].1.contains("b.txt"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

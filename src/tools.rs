@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 /// Ліміт виводу тула (символи). ~1.7k токенів.
 pub const OUT_CAP: usize = 6000;
-const SKIP_DIRS: [&str; 6] = ["target", ".git", "node_modules", ".venv", "__pycache__", "dist"];
+const SKIP_DIRS: [&str; 13] = [
+    "target", ".git", "node_modules", ".venv", "__pycache__", "dist",
+    "build", "out", "bin", "obj", ".vs", ".next", ".turbo",
+];
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -102,23 +105,112 @@ fn rel(cwd: &Path, p: &Path) -> String {
     p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-// --- bash (cmd.exe) ------------------------------------------------------
+/// Видалити ANSI escape-послідовності (CSI, OSC, одиночні ESC) та згорнути `\r`-перезаписи.
+pub fn strip_ansi(s: &str) -> String {
+    let mut clean = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut chunk_start = 0;
+    while i < b.len() {
+        if b[i] == 0x1B {
+            clean.push_str(&s[chunk_start..i]);
+            i += 1;
+            if i < b.len() {
+                if b[i] == b'[' {
+                    // CSI: ESC [ ... final byte 0x40..=0x7E
+                    i += 1;
+                    while i < b.len() {
+                        let c = b[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&c) {
+                            break;
+                        }
+                    }
+                } else if b[i] == b']' {
+                    // OSC: ESC ] ... BEL (0x07) або ST (ESC \)
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if b[i] == 0x1B && i + 1 < b.len() && b[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    i += ch_len;
+                }
+            }
+            while i < b.len() && !s.is_char_boundary(i) {
+                i += 1;
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    clean.push_str(&s[chunk_start..]);
+
+    let normalized = clean.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line.rsplit('\r').next().unwrap_or(""));
+    }
+    out
+}
+
+// --- bash (cmd.exe / powershell) ----------------------------------------
 fn run_bash(args: &Value, ctx: &ToolCtx) -> String {
     let cmd = match str_arg(args, "cmd").or_else(|_| str_arg(args, "command")) {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let has_explicit_cmd = args.get("cmd").is_some()
+        || args.get("command").is_some()
+        || args.get("script").is_some();
+    let shell = if has_explicit_cmd {
+        args.get("shell").and_then(|v| v.as_str()).unwrap_or("cmd")
+    } else {
+        "cmd"
+    };
     let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(120).clamp(1, 1800);
-    run_shell(cmd, ctx.cwd, Duration::from_secs(timeout), ctx.cancel)
+    run_shell_with(cmd, shell, ctx.cwd, Duration::from_secs(timeout), ctx.cancel)
 }
 
 /// Запуск команди з таймаутом і скасуванням (вбиває все дерево процесів).
 pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) -> String {
-    let mut c = shell_command(cmd);
-    c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_shell_with(cmd, "cmd", cwd, timeout, cancel)
+}
+
+fn run_shell_with(cmd: &str, shell: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) -> String {
+    let mut c = match shell_command(cmd, shell) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    c.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env("CARGO_TERM_COLOR", "never")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return format!("ERROR: cannot start shell: {e}"),
+    };
+    #[cfg(windows)]
+    let _job = {
+        use std::os::windows::io::AsRawHandle;
+        win_job::JobGuard::attach(child.as_raw_handle())
     };
     // Читачі пишуть у спільні буфери: якщо фоновий онук тримає пайп відкритим,
     // ми не чекаємо його вічно, а забираємо те, що вже прочитано.
@@ -189,13 +281,19 @@ pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) 
         text.push_str("\n[stderr]\n");
         text.push_str(err.trim_end());
     }
-    if let Some(st) = status {
+    let failed = if let Some(st) = status {
         if !st.success() {
             text.push_str(&format!("\n[exit {}]", st.code().unwrap_or(-1)));
+            true
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
     text.push_str(&note);
-    let text = text.replace("\r\n", "\n");
+    let mut text = strip_ansi(&text);
+    append_posix_hint_if_needed(cmd, shell, failed, &mut text);
     if text.trim().is_empty() {
         "(no output, exit 0)".into()
     } else {
@@ -203,18 +301,169 @@ pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) 
     }
 }
 
+fn append_posix_hint_if_needed(cmd: &str, shell: &str, failed: bool, text: &mut String) {
+    if !failed || !shell.trim().eq_ignore_ascii_case("cmd") {
+        return;
+    }
+    let trimmed = cmd.trim_start();
+    const POSIX_CMDS: [&str; 8] = ["ls ", "cat ", "grep ", "head ", "tail ", "rm ", "sed ", "awk "];
+    let is_posix = POSIX_CMDS.iter().any(|p| trimmed.starts_with(p) || trimmed == p.trim_end());
+    if is_posix && text.to_ascii_lowercase().contains("not recognized") {
+        text.push_str("\n[hint: use built-in read/grep/ls/glob tools or pass shell=\"powershell\"]");
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn base64_utf16le(s: &str) -> String {
+    let mut bytes = Vec::with_capacity(s.len() * 2);
+    for u in s.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ps_encoded_command(cmd: &str) -> String {
+    let script = format!(
+        "$OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding; {cmd}"
+    );
+    base64_utf16le(&script)
+}
+
 #[cfg(windows)]
-fn shell_command(cmd: &str) -> Command {
+mod win_job {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        #[allow(dead_code)]
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+    }
+
+    pub struct JobGuard(Handle);
+
+    impl JobGuard {
+        pub fn attach(process: Handle) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 || AssignProcessToJobObject(job, process) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn shell_command(cmd: &str, shell: &str) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
-    let mut c = Command::new("cmd.exe");
-    // cmd /C виконує лише перший рядок — багаторядковий скрипт зшиваємо в один
-    let cmd = join_cmd_lines(cmd);
-    // raw_arg — без зайвого екранування лапок; /S знімає лише зовнішні лапки
-    c.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{cmd}\""));
-    c.creation_flags(CREATE_NO_WINDOW);
-    // Python та інші — UTF-8 у пайп
-    c.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
-    c
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "" | "cmd" => {
+            let mut c = Command::new("cmd.exe");
+            // cmd /C виконує лише перший рядок — багаторядковий скрипт зшиваємо в один
+            let cmd = join_cmd_lines(cmd);
+            // raw_arg — без зайвого екранування лапок; /S знімає лише зовнішні лапки
+            c.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{cmd}\""));
+            c.creation_flags(CREATE_NO_WINDOW);
+            Ok(c)
+        }
+        "powershell" | "pwsh" => {
+            let mut c = Command::new("powershell.exe");
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &ps_encoded_command(cmd),
+            ]);
+            c.creation_flags(CREATE_NO_WINDOW);
+            Ok(c)
+        }
+        other => Err(format!("ERROR: unsupported shell '{other}' (use \"cmd\" or \"powershell\")")),
+    }
 }
 
 /// Багаторядкова команда → один рядок для `cmd /C` (який після першого переносу все відкидає):
@@ -286,10 +535,15 @@ fn oem_decode(b: &[u8]) -> String {
 }
 
 #[cfg(not(windows))]
-fn shell_command(cmd: &str) -> Command {
-    let mut c = Command::new("sh");
-    c.arg("-c").arg(cmd);
-    c
+fn shell_command(cmd: &str, shell: &str) -> Result<Command, String> {
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "" | "cmd" | "sh" | "bash" => {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(cmd);
+            Ok(c)
+        }
+        other => Err(format!("ERROR: shell '{other}' is only supported on Windows")),
+    }
 }
 
 #[cfg(windows)]
@@ -401,10 +655,14 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     };
     let mut s = orig.clone();
     let mut notes: Vec<String> = Vec::new();
+    let mut first_line = 0usize;
     for (k, (old, new)) in pairs.iter().enumerate() {
         let tag = if pairs.len() > 1 { format!("edit {}: ", k + 1) } else { String::new() };
         match apply_edit(&s, old, new, all) {
             Ok(r) => {
+                if first_line == 0 {
+                    first_line = r.line;
+                }
                 s = r.text;
                 notes.push(format!("{tag}{} replacement(s) at line {}{}", r.count, r.line, if r.fuzzy { " (matched ignoring indentation)" } else { "" }));
             }
@@ -417,7 +675,23 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     }
     ctx.snapshot(&path);
     match fs::write(&path, &s) {
-        Ok(_) => format!("edited {p}: {}", notes.join("; ")),
+        Ok(_) => {
+            let lines: Vec<&str> = s.lines().collect();
+            let snippet = if !lines.is_empty() && first_line > 0 {
+                let idx = (first_line - 1).min(lines.len() - 1);
+                let start = idx.saturating_sub(1);
+                let end = (start + 5).min(lines.len());
+                let ctx_lines: Vec<String> = lines[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| format!("{}| {}", start + i + 1, l))
+                    .collect();
+                format!("\n{}", ctx_lines.join("\n"))
+            } else {
+                String::new()
+            };
+            format!("edited {p}: {}{snippet}", notes.join("; "))
+        }
         Err(e) => format!("ERROR: cannot write {p}: {e}"),
     }
 }
@@ -523,6 +797,9 @@ pub fn canonical_name(name: &str) -> &str {
         "edit" | "edit_file" | "str_replace" | "replace" | "multi_edit" | "multiedit" | "apply_edit" | "str_replace_editor" => "edit",
         "ls" | "list" | "list_dir" | "list_files" | "dir" | "list_directory" => "ls",
         "grep" | "search" | "find" | "grep_search" | "search_files" | "ripgrep" | "rg" => "grep",
+        "glob" | "find_files" | "search_files_glob" => "glob",
+        "screenshot" | "take_screenshot" | "capture_screen" => "screenshot",
+        "show_image" | "display_image" | "send_image" => "show_image",
         "fetch" | "web_fetch" | "http_get" | "curl" => "fetch",
         "todo" | "todos" | "todo_write" | "todowrite" | "plan" | "update_plan" => "todo",
         _ => name,
@@ -677,7 +954,177 @@ fn human(b: u64) -> String {
     }
 }
 
-// --- grep ---------------------------------------------------------------
+// --- grep & glob --------------------------------------------------------
+fn should_visit_dir(name: &str) -> bool {
+    (!SKIP_DIRS.contains(&name) && !name.starts_with('.')) || matches!(name, ".damask" | ".mk" | ".github")
+}
+
+fn seg_match(pat: &str, txt: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = txt.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.strip_prefix("./").unwrap_or(&pat);
+    let txt = path.replace('\\', "/");
+    let txt = txt.strip_prefix("./").unwrap_or(&txt);
+
+    let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let t_segs: Vec<&str> = txt.split('/').filter(|s| !s.is_empty()).collect();
+
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t_segs.len() {
+        if pi < p_segs.len() && p_segs[pi] == "**" {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p_segs.len() && seg_match(p_segs[pi], t_segs[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p_segs.len() && p_segs[pi] == "**" {
+        pi += 1;
+    }
+    pi == p_segs.len()
+}
+
+fn glob_matches_file(glob: &str, rel_path: &str, file_name: &str) -> bool {
+    glob_match(glob, rel_path) || (!glob.contains('/') && glob_match(glob, file_name))
+}
+
+fn split_rg_prefix(l: &str) -> Option<(&str, char, &str, &str)> {
+    let start = if l.as_bytes().get(1) == Some(&b':') { 2 } else { 0 };
+    for (i, ch) in l[start..].char_indices() {
+        let idx = start + i;
+        if ch == ':' || ch == '-' {
+            let after = &l[idx + 1..];
+            if let Some(end) = after.find(ch) {
+                let num = &after[..end];
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some((&l[..idx], ch, num, &after[end + 1..]));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_rg_grep(
+    pattern: &str,
+    root: &Path,
+    cwd: &Path,
+    ext: Option<&str>,
+    glob: Option<&str>,
+    icase: bool,
+    context: usize,
+) -> Option<String> {
+    let mut c = Command::new("rg");
+    c.current_dir(cwd)
+        .arg("--no-heading")
+        .arg("--line-number")
+        .arg("--color=never")
+        .arg("--max-filesize=1500K");
+    if icase {
+        c.arg("-i");
+    }
+    if context > 0 {
+        c.arg("-C").arg(context.to_string());
+    }
+    if let Some(e) = ext {
+        c.arg("-g").arg(format!("*.{e}"));
+    }
+    if let Some(g) = glob {
+        c.arg("--glob").arg(g);
+    }
+    for d in SKIP_DIRS {
+        c.arg("-g").arg(format!("!{d}"));
+    }
+    c.arg("--").arg(pattern);
+    let target = if root == cwd { ".".to_string() } else { rel(cwd, root) };
+    c.arg(&target);
+    if root.is_dir() {
+        for d in [".damask", ".mk", ".github"] {
+            let sub = root.join(d);
+            if sub.is_dir() {
+                c.arg(rel(cwd, &sub));
+            }
+        }
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = c.output().ok()?;
+    match out.status.code() {
+        Some(0) => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let mut lines = Vec::new();
+            let mut hit_count = 0usize;
+            for l in raw.lines() {
+                if let Some((p, sep, num, rest)) = split_rg_prefix(l) {
+                    if sep == ':' {
+                        hit_count += 1;
+                        if hit_count > 100 {
+                            lines.push("…[100 match limit; narrow the search]".into());
+                            break;
+                        }
+                    }
+                    let clean_p = p.replace('\\', "/");
+                    let clean_p = clean_p.strip_prefix("./").unwrap_or(&clean_p);
+                    let trimmed: String = rest.trim().chars().take(200).collect();
+                    lines.push(format!("{clean_p}{sep}{num}{sep} {trimmed}"));
+                } else {
+                    lines.push(l.to_string());
+                }
+            }
+            if lines.is_empty() {
+                Some(format!("no matches for '{pattern}'"))
+            } else {
+                Some(cap_head(lines.join("\n"), ""))
+            }
+        }
+        Some(1) => Some(format!("no matches for '{pattern}'")),
+        _ => None,
+    }
+}
+
 fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
     let pattern = match str_arg(args, "pattern") {
         Ok(p) if !p.is_empty() => p,
@@ -686,15 +1133,25 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
     };
     let icase = args.get("ignore_case").and_then(|v| v.as_bool()).unwrap_or(false);
     let ext = str_arg(args, "ext").ok().map(|e| e.trim_start_matches('.').to_lowercase());
-    let needle = if icase { pattern.to_lowercase() } else { pattern.to_string() };
+    let glob = str_arg(args, "glob").ok().filter(|g| !g.trim().is_empty());
+    let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0).clamp(0, 5) as usize;
     let root = resolve(ctx.cwd, str_arg(args, "path").unwrap_or("."));
+
+    if !ctx.cancel.load(Ordering::Relaxed) {
+        if let Some(res) = try_rg_grep(pattern, &root, ctx.cwd, ext.as_deref(), glob, icase, context) {
+            return res;
+        }
+    }
+
+    let needle = if icase { pattern.to_lowercase() } else { pattern.to_string() };
     let mut hits = Vec::new();
-    let mut files = 0;
+    let mut match_count = 0usize;
+    let mut files = 0usize;
     let mut stack = vec![root.clone()];
     if root.is_file() {
         stack.clear();
     }
-    let check = |path: &Path, hits: &mut Vec<String>| {
+    let check = |path: &Path, hits: &mut Vec<String>, match_count: &mut usize| {
         let Ok(meta) = fs::metadata(path) else { return };
         if meta.len() > 1_500_000 {
             return;
@@ -704,24 +1161,67 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
             return;
         }
         let s = String::from_utf8_lossy(&bytes);
-        for (i, line) in s.lines().enumerate() {
-            let hay = if icase { line.to_lowercase() } else { line.to_string() };
-            if hay.contains(&needle) {
-                let l: String = line.trim().chars().take(200).collect();
-                hits.push(format!("{}:{}: {}", rel(ctx.cwd, path), i + 1, l));
-                if hits.len() >= 100 {
+        let lines: Vec<&str> = s.lines().collect();
+        let match_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let hay = if icase { line.to_lowercase() } else { (*line).to_string() };
+                hay.contains(&needle).then_some(i)
+            })
+            .collect();
+        if match_indices.is_empty() {
+            return;
+        }
+        let rpath = rel(ctx.cwd, path);
+        if context == 0 {
+            for i in match_indices {
+                let l: String = lines[i].trim().chars().take(200).collect();
+                hits.push(format!("{rpath}:{}: {l}", i + 1));
+                *match_count += 1;
+                if *match_count >= 100 {
                     return;
                 }
+            }
+            return;
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &m in &match_indices {
+            let lo = m.saturating_sub(context);
+            let hi = (m + context).min(lines.len() - 1);
+            if let Some(last) = ranges.last_mut() {
+                if lo <= last.1 + 1 {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            ranges.push((lo, hi));
+        }
+        for (ri, (lo, hi)) in ranges.into_iter().enumerate() {
+            if ri > 0 {
+                hits.push("--".into());
+            }
+            for idx in lo..=hi {
+                let is_match = match_indices.binary_search(&idx).is_ok();
+                let sep = if is_match { ':' } else { '-' };
+                let l: String = lines[idx].trim().chars().take(200).collect();
+                hits.push(format!("{rpath}{sep}{}{sep} {l}", idx + 1));
+                if is_match {
+                    *match_count += 1;
+                }
+            }
+            if *match_count >= 100 {
+                return;
             }
         }
     };
     if root.is_file() {
-        check(&root, &mut hits);
+        check(&root, &mut hits, &mut match_count);
     }
     const MAX_FILES: usize = 20_000;
     let mut truncated = false;
     while let Some(dir) = stack.pop() {
-        if hits.len() >= 100 || ctx.cancel.load(Ordering::Relaxed) {
+        if match_count >= 100 || ctx.cancel.load(Ordering::Relaxed) {
             break;
         }
         if files >= MAX_FILES {
@@ -733,8 +1233,7 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
             let path = entry.path();
             if path.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                // службові теки проєкту (скайли, команди) — шукаємо, як і list_files у project.rs
-                if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') || matches!(name.as_str(), ".damask" | ".mk" | ".github") {
+                if should_visit_dir(&name) {
                     stack.push(path);
                 }
             } else {
@@ -744,9 +1243,16 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
                         continue;
                     }
                 }
+                if let Some(g) = glob {
+                    let rpath = rel(ctx.cwd, &path);
+                    let fname = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                    if !glob_matches_file(g, &rpath, &fname) {
+                        continue;
+                    }
+                }
                 files += 1;
-                check(&path, &mut hits);
-                if hits.len() >= 100 {
+                check(&path, &mut hits, &mut match_count);
+                if match_count >= 100 {
                     break;
                 }
             }
@@ -756,9 +1262,207 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
     if hits.is_empty() {
         format!("no matches for '{pattern}' ({files} files searched){cut}")
     } else {
-        let more = if hits.len() >= 100 { "\n…[100 match limit; narrow the search]".to_string() } else { cut };
+        let more = if match_count >= 100 { "\n…[100 match limit; narrow the search]".to_string() } else { cut };
         cap_head(hits.join("\n") + &more, "")
     }
+}
+
+fn run_glob(args: &Value, ctx: &ToolCtx) -> String {
+    let pattern = match str_arg(args, "pattern") {
+        Ok(p) if !p.trim().is_empty() => p.trim(),
+        Ok(_) => return "ERROR: empty pattern".into(),
+        Err(e) => return e,
+    };
+    let path_str = str_arg(args, "path").unwrap_or(".");
+    let root = resolve(ctx.cwd, path_str);
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200).clamp(1, 500) as usize;
+
+    const MAX_FILES: usize = 20_000;
+    let mut matches = Vec::new();
+    let mut scanned = 0usize;
+    let mut stack = vec![root.clone()];
+    let mut truncated = false;
+
+    while let Some(dir) = stack.pop() {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if scanned >= MAX_FILES {
+            truncated = true;
+            break;
+        }
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if dir == root => return format!("ERROR: {path_str}: {e}"),
+            Err(_) => continue,
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if should_visit_dir(&name) {
+                    stack.push(path);
+                }
+            } else {
+                scanned += 1;
+                let rel_root = rel(&root, &path);
+                let rel_cwd = rel(ctx.cwd, &path);
+                if glob_match(pattern, &rel_root) || (root != ctx.cwd && glob_match(pattern, &rel_cwd)) {
+                    matches.push(rel_cwd);
+                }
+            }
+        }
+    }
+
+    matches.sort();
+    matches.dedup();
+    if matches.is_empty() {
+        let cut = if truncated { format!(" (stopped after {MAX_FILES} files)") } else { String::new() };
+        return format!("no files matched '{pattern}'{cut}");
+    }
+    let total = matches.len();
+    let shown = total.min(limit);
+    let mut out = matches[..shown].join("\n");
+    if total > limit {
+        out.push_str(&format!("\n…[showing {limit} of {total} matches; narrow the pattern or path]"));
+    } else if truncated {
+        out.push_str(&format!("\n…[stopped after {MAX_FILES} files; narrow the path]"));
+    }
+    cap_head(out, "")
+}
+
+// --- screenshot & show_image --------------------------------------------
+fn clean_abs_path(path: &Path) -> PathBuf {
+    let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
+fn run_screenshot(args: &Value, ctx: &ToolCtx) -> String {
+    let mode = str_arg(args, "mode").unwrap_or("screen").trim().to_ascii_lowercase();
+    if mode != "screen" && mode != "window" {
+        return format!("ERROR: unsupported screenshot mode '{mode}' (use \"screen\" or \"window\")");
+    }
+    let out_path = if let Ok(p) = str_arg(args, "path") {
+        if !p.trim().is_empty() {
+            resolve(ctx.cwd, p)
+        } else {
+            default_screenshot_path()
+        }
+    } else {
+        default_screenshot_path()
+    };
+    if let Some(dir) = out_path.parent() {
+        if let Err(e) = fs::create_dir_all(dir) {
+            return format!("ERROR: cannot create screenshot directory: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (mode, out_path);
+        return "ERROR: screenshot is only supported on Windows".into();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let escaped = out_path.to_string_lossy().replace('\'', "''");
+        let script = if mode == "window" {
+            format!(
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n\
+                 $code = @'\n\
+                 [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n\
+                 [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);\n\
+                 [StructLayout(LayoutKind.Sequential)] public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}\n\
+                 '@\n\
+                 Add-Type -MemberDefinition $code -Name Win32Shot -Namespace Damask | Out-Null\n\
+                 $hwnd = [Damask.Win32Shot]::GetForegroundWindow()\n\
+                 $r = New-Object Damask.Win32Shot+RECT\n\
+                 if ($hwnd -eq [IntPtr]::Zero -or -not [Damask.Win32Shot]::GetWindowRect($hwnd, [ref]$r) -or ($r.Right -le $r.Left) -or ($r.Bottom -le $r.Top)) {{\n\
+                     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen\n\
+                     $x = $b.X; $y = $b.Y; $w = $b.Width; $h = $b.Height\n\
+                 }} else {{\n\
+                     $x = $r.Left; $y = $r.Top; $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top\n\
+                 }}\n\
+                 $bmp = New-Object System.Drawing.Bitmap($w, $h)\n\
+                 $g = [System.Drawing.Graphics]::FromImage($bmp)\n\
+                 $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)\n\
+                 $bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)\n\
+                 $g.Dispose(); $bmp.Dispose()\n\
+                 Write-Output \"$($w)x$($h)\""
+            )
+        } else {
+            format!(
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n\
+                 $b = [System.Windows.Forms.SystemInformation]::VirtualScreen\n\
+                 $w = $b.Width; $h = $b.Height\n\
+                 $bmp = New-Object System.Drawing.Bitmap($w, $h)\n\
+                 $g = [System.Drawing.Graphics]::FromImage($bmp)\n\
+                 $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)\n\
+                 $bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)\n\
+                 $g.Dispose(); $bmp.Dispose()\n\
+                 Write-Output \"$($w)x$($h)\""
+            )
+        };
+        let mut c = Command::new("powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &ps_encoded_command(&script),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+        let output = match c.output() {
+            Ok(o) => o,
+            Err(e) => return format!("ERROR: failed to launch powershell for screenshot: {e}"),
+        };
+        if !output.status.success() || !out_path.is_file() {
+            let err = decode_console(&output.stderr);
+            return format!("ERROR: screenshot failed: {}", err.trim());
+        }
+        let stdout = decode_console(&output.stdout);
+        let dims = stdout.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim).unwrap_or("unknown");
+        let full = clean_abs_path(&out_path);
+        let full_str = full.display().to_string();
+        format!("[MEDIA:{full_str}]\nScreenshot saved ({dims}): {full_str}")
+    }
+}
+
+fn default_screenshot_path() -> PathBuf {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::env::temp_dir().join("damask-screenshots").join(format!("shot_{ms}.png"))
+}
+
+fn run_show_image(args: &Value, ctx: &ToolCtx) -> String {
+    let p = match str_arg(args, "path") {
+        Ok(p) if !p.trim().is_empty() => p,
+        Ok(_) => return "ERROR: empty path".into(),
+        Err(e) => return e,
+    };
+    let path = resolve(ctx.cwd, p);
+    if !path.is_file() {
+        return format!("ERROR: image file not found: {p}");
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg")) {
+        return format!("ERROR: unsupported image extension for {p} (expected .png, .jpg, or .jpeg)");
+    }
+    let abs = clean_abs_path(&path);
+    let filename = abs.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
+    format!("[MEDIA:{}]\nShowing image in chat: {filename}", abs.display())
 }
 
 // --- fetch (опційно) ----------------------------------------------------
@@ -837,7 +1541,7 @@ pub fn needs_approval(name: &str) -> bool {
 }
 
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "bash" | "read" | "write" | "edit" | "ls" | "grep" | "fetch")
+    matches!(name, "bash" | "read" | "write" | "edit" | "ls" | "grep" | "glob" | "screenshot" | "show_image" | "fetch")
 }
 
 /// Виконати вбудований тул. Повертає текст для message role=tool.
@@ -849,6 +1553,9 @@ pub fn run(name: &str, args: &Value, ctx: &ToolCtx) -> String {
         "edit" => run_edit(args, ctx),
         "ls" => run_ls(args, ctx),
         "grep" => run_grep(args, ctx),
+        "glob" => run_glob(args, ctx),
+        "screenshot" => run_screenshot(args, ctx),
+        "show_image" => run_show_image(args, ctx),
         "fetch" => run_fetch(args),
         other => format!("ERROR: unknown tool '{other}'"),
     }
@@ -860,8 +1567,9 @@ pub fn summarize_args(name: &str, args: &str) -> String {
     let pick = |k: &str| str_arg(&v, k).ok().map(String::from);
     let s = match canonical_name(name) {
         "bash" => pick("cmd").or_else(|| pick("command")),
-        "read" | "write" | "edit" | "ls" => pick("path"),
-        "grep" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| lf!(" in {x}", " у {x}")).unwrap_or_default())),
+        "read" | "write" | "edit" | "ls" | "show_image" => pick("path"),
+        "screenshot" => pick("mode").or_else(|| pick("path")),
+        "grep" | "glob" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| lf!(" in {x}", " у {x}")).unwrap_or_default())),
         "fetch" => pick("url"),
         "todo" => v.get("todos").and_then(|t| t.as_array()).map(|a| lf!("{} items", "{} пунктів", a.len())),
         _ => None,
@@ -874,8 +1582,8 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
     let mut v = vec![
         ToolDef::new(
             "bash",
-            "Run a Windows cmd.exe command in the project dir. Returns stdout/stderr/exit code.",
-            json!({"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer","description":"seconds, default 120"}},"required":["cmd"]}),
+            "Run a command in project dir (cmd default, or shell=\"powershell\").",
+            json!({"type":"object","properties":{"cmd":{"type":"string"},"shell":{"type":"string","enum":["cmd","powershell"]},"timeout":{"type":"integer"}},"required":["cmd"]}),
         ),
         ToolDef::new(
             "read",
@@ -899,8 +1607,23 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "grep",
-            "Find a substring in files recursively. Optional ext filter (e.g. \"rs\").",
-            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"ext":{"type":"string"},"ignore_case":{"type":"boolean"}},"required":["pattern"]}),
+            "Search text in files recursively (ext/glob/context/ignore_case).",
+            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"ext":{"type":"string"},"glob":{"type":"string"},"context":{"type":"integer"},"ignore_case":{"type":"boolean"}},"required":["pattern"]}),
+        ),
+        ToolDef::new(
+            "glob",
+            "Find files by glob pattern (*, ?, **), skipping build dirs.",
+            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer"}},"required":["pattern"]}),
+        ),
+        ToolDef::new(
+            "screenshot",
+            "Capture a Windows screenshot (mode: screen|window) and show it in chat.",
+            json!({"type":"object","properties":{"mode":{"type":"string","enum":["screen","window"]},"path":{"type":"string"}}}),
+        ),
+        ToolDef::new(
+            "show_image",
+            "Display a local PNG/JPG image inline in chat.",
+            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         ),
     ];
     if web {
@@ -1107,9 +1830,142 @@ mod tests {
     #[test]
     fn defs_are_compact_objects() {
         let all = defs(true);
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 10);
         let total: usize = all.iter().map(|d| serde_json::to_string(d).unwrap().len()).sum();
-        assert!(total < 2600, "схеми тулів мають бути стислими: {total}");
-        assert_eq!(defs(false).len(), 6);
+        assert!(total < 3200, "схеми тулів мають бути стислими: {total}");
+        assert_eq!(defs(false).len(), 9);
+    }
+
+    #[test]
+    fn strip_ansi_and_progress_bars() {
+        assert_eq!(strip_ansi("\x1b[31;1merror\x1b[0m: bad"), "error: bad");
+        assert_eq!(strip_ansi("\x1b]0;Window Title\x07ok"), "ok");
+        assert_eq!(strip_ansi("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\"), "link");
+        assert_eq!(strip_ansi("\x1bMпривіт\x1b[2K!"), "привіт!");
+        assert_eq!(strip_ansi("10%\r50%\r100%\r\nnext\r\n"), "100%\nnext\n");
+        assert_eq!(strip_ansi("a\rb"), "b");
+        assert_eq!(strip_ansi("unterminated\x1b[12"), "unterminated");
+    }
+
+    #[test]
+    fn base64_utf16le_and_powershell_command() {
+        assert_eq!(base64_utf16le("hi"), "aABpAA==");
+        assert_eq!(base64_utf16le(""), "");
+        let enc = ps_encoded_command("Get-Location");
+        assert!(!enc.is_empty());
+        assert_eq!(enc.len() % 4, 0);
+        #[cfg(windows)]
+        {
+            let c = shell_command("Get-Location", "powershell").unwrap();
+            assert_eq!(c.get_program(), "powershell.exe");
+            let args: Vec<_> = c.get_args().collect();
+            assert_eq!(args[0], "-NoProfile");
+            assert_eq!(args[1], "-NonInteractive");
+            assert_eq!(args[2], "-ExecutionPolicy");
+            assert_eq!(args[3], "Bypass");
+            assert_eq!(args[4], "-EncodedCommand");
+            assert_eq!(args[5], enc.as_str());
+        }
+        let mut msg = "'ls' is not recognized as an internal or external command".to_string();
+        append_posix_hint_if_needed("ls -la", "cmd", true, &mut msg);
+        assert!(msg.contains("[hint: use built-in read/grep/ls/glob tools or pass shell=\"powershell\"]"), "{msg}");
+    }
+
+    #[test]
+    fn glob_match_and_run_glob() {
+        assert!(glob_match("*.rs", "main.rs"));
+        assert!(!glob_match("*.rs", "src/main.rs"));
+        assert!(glob_match("**/*.rs", "main.rs"));
+        assert!(glob_match("**/*.rs", "src/main.rs"));
+        assert!(glob_match("**/*.rs", "src/sub/main.rs"));
+        assert!(glob_match("src/**/mod.rs", "src/mod.rs"));
+        assert!(glob_match("src/**/mod.rs", "src/a/b/mod.rs"));
+        assert!(glob_match("a?c.txt", "abc.txt"));
+        assert!(!glob_match("a?c.txt", "a/c.txt"));
+
+        assert_eq!(canonical_name("glob"), "glob");
+        assert_eq!(canonical_name("find_files"), "glob");
+        assert_eq!(canonical_name("search_files_glob"), "glob");
+        assert!(is_builtin("glob"));
+
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_glob"));
+        fs::create_dir_all(dir.join("src/sub")).unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::create_dir_all(dir.join(".damask")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join("src/a.rs"), "").unwrap();
+        fs::write(dir.join("src/sub/b.rs"), "").unwrap();
+        fs::write(dir.join("src/c.txt"), "").unwrap();
+        fs::write(dir.join("target/debug/d.rs"), "").unwrap();
+        fs::write(dir.join(".damask/cmd.md"), "").unwrap();
+        fs::write(dir.join(".hidden/e.rs"), "").unwrap();
+
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("glob", &json!({"pattern": "**/*.rs"}), &ctx);
+        assert!(r.contains("src/a.rs") && r.contains("src/sub/b.rs"), "{r}");
+        assert!(!r.contains("target") && !r.contains(".hidden") && !r.contains("c.txt"), "{r}");
+
+        let r = run("glob", &json!({"pattern": ".damask/*"}), &ctx);
+        assert!(r.contains(".damask/cmd.md"), "{r}");
+
+        let r = run("glob", &json!({"pattern": "*.rs", "path": "src"}), &ctx);
+        assert!(r.contains("src/a.rs") && !r.contains("src/sub/b.rs"), "{r}");
+
+        let r = run("glob", &json!({"pattern": "**/*.rs", "limit": 1}), &ctx);
+        assert!(r.contains("src/a.rs") && r.contains("showing 1 of 2"), "{r}");
+
+        let r = run("glob", &json!({"pattern": "*.nope"}), &ctx);
+        assert!(r.contains("no files matched"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn grep_context_and_glob_filter() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_grep_ctx"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), "line1\nneedle\nline3\n").unwrap();
+        fs::write(dir.join("src/b.txt"), "line1\nneedle\nline3\n").unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("grep", &json!({"pattern": "needle", "context": 1, "glob": "*.rs"}), &ctx);
+        assert!(r.contains("src/a.rs:2") && r.contains("line1") && r.contains("line3"), "{r}");
+        assert!(!r.contains("b.txt"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_edit_returns_context_snippet() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_edit_ctx"));
+        fs::write(dir.join("f.txt"), "l1\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("edit", &json!({"path": "f.txt", "old_text": "l3", "new_text": "L3"}), &ctx);
+        assert!(r.starts_with("edited f.txt:"), "{r}");
+        assert!(r.contains("2| l2") && r.contains("3| L3") && r.contains("4| l4"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn show_image_validates_file_and_extension() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_show_img"));
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let png = dir.join("demo.png");
+        fs::write(&png, [0x89u8, b'P', b'N', b'G']).unwrap();
+        let txt = dir.join("note.txt");
+        fs::write(&txt, "hi").unwrap();
+
+        let ok = run("show_image", &json!({"path": "demo.png"}), &ctx);
+        assert!(ok.starts_with("[MEDIA:"), "{ok}");
+        assert!(ok.contains("Showing image in chat: demo.png"), "{ok}");
+
+        let bad_ext = run("show_image", &json!({"path": "note.txt"}), &ctx);
+        assert!(bad_ext.starts_with("ERROR:"), "{bad_ext}");
+
+        let missing = run("show_image", &json!({"path": "missing.jpg"}), &ctx);
+        assert!(missing.starts_with("ERROR:"), "{missing}");
+
+        for t in ["glob", "screenshot", "show_image", "read", "ls", "grep"] {
+            assert!(!needs_approval(t), "{t} should not need approval");
+            assert!(is_builtin(t), "{t} should be builtin");
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 }

@@ -6,9 +6,11 @@ use crate::agent::{todos_done, TodoStatus};
 use crate::config::{Permission, ThinkingLevel};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 
-fn slash() -> [(&'static str, &'static str); 9] {
+fn slash() -> [(&'static str, &'static str); 11] {
     [
         ("/compact", l!("compact the context now", "стиснути контекст зараз")),
+        ("/context", l!("inspect context window usage", "інспектор вікна контексту")),
+        ("/orchestra", l!("multi-agent Orchestra mode (DAG & workers)", "мультиагентний режим Оркестратора (DAG і воркери)")),
         ("/clear", l!("clear the session history", "очистити історію сесії")),
         ("/retry", l!("retry the last request", "повторити останній запит")),
         ("/undo", l!("undo file changes from the last request", "відкотити зміни файлів останнього запиту")),
@@ -129,20 +131,60 @@ pub fn top_bar(app: &mut DamaskApp, ctx: &egui::Context) {
                             ui.label(RichText::new(fmt_dur(r.started.elapsed().as_secs())).color(GREEN).size(12.0));
                         }
                     }
-                    // контекст: лише тонка смужка, цифри — за наведенням
+                    // контекст: клікабельна компактна пігулка з прогрес-баром
                     let id = app.active().id;
                     let (used, tps) = app.usage.get(&id).copied().unwrap_or((app.active().approx_tokens(), 0.0));
-                    if used > 0 {
-                        let ctxw = app.cfg.api.ctx_tokens.max(1);
-                        let frac = used as f32 / ctxw as f32;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 14.0), Sense::hover());
-                        let bar_r = egui::Rect::from_center_size(rect.center(), Vec2::new(46.0, 4.0));
-                        ui.painter().rect_filled(bar_r, 2.0, LINE);
-                        let mut f = bar_r;
-                        f.set_width(bar_r.width() * frac.clamp(0.0, 1.0));
-                        ui.painter().rect_filled(f, 2.0, load_color(frac * 100.0));
-                        let speed = if tps > 0.0 { lf!("\nspeed: {tps:.0} tok/s", "\nшвидкість: {tps:.0} ток/с") } else { String::new() };
-                        resp.on_hover_text(lf!("Context: {} / {} tokens ({:.0}%){speed}\nAt 75% old tool outputs are compacted automatically.", "Контекст: {} / {} токенів ({:.0}%){speed}\nНа 75% старі виводи тулів стискаються автоматично.", fmt_tokens(used), fmt_tokens(ctxw), frac * 100.0));
+                    let ctxw = app.cfg.api.ctx_tokens.max(1);
+                    let frac = used as f32 / ctxw as f32;
+                    let pct = (frac * 100.0).clamp(0.0, 999.0);
+                    let col = if used == 0 { FAINT } else { load_color(pct) };
+                    let pill_resp = egui::Frame::none()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .rounding(9.0)
+                        .inner_margin(Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 12.0), Sense::hover());
+                                let bar_r = egui::Rect::from_center_size(rect.center(), Vec2::new(38.0, 4.0));
+                                ui.painter().rect_filled(bar_r, 2.0, LINE);
+                                if used > 0 {
+                                    let mut f = bar_r;
+                                    f.set_width(bar_r.width() * frac.clamp(0.0, 1.0));
+                                    ui.painter().rect_filled(f, 2.0, col);
+                                }
+                                if !narrow {
+                                    ui.label(RichText::new(format!("{pct:.0}%")).size(11.0).color(if used == 0 { FAINT } else { DIM }));
+                                }
+                            });
+                        })
+                        .response
+                        .interact(Sense::click());
+                    let speed = if tps > 0.0 { lf!("\nspeed: {tps:.0} tok/s", "\nшвидкість: {tps:.0} ток/с") } else { String::new() };
+                    let ctx_tip = lf!(
+                        "Context: {} / {} tokens ({:.0}%){speed}\nAt 75% old tool outputs are compacted automatically.\nClick for Context Inspector (/context)",
+                        "Контекст: {} / {} токенів ({:.0}%){speed}\nНа 75% старі виводи тулів стискаються автоматично.\nКлік — Інспектор контексту (/context)",
+                        fmt_tokens(used),
+                        fmt_tokens(ctxw),
+                        pct
+                    );
+                    if pill_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if pill_resp.on_hover_text(ctx_tip).clicked() {
+                        app.ui.context_modal = true;
+                    }
+                    // кнопка Оркестратора
+                    let orch_busy = app.orch.running || app.orch.planning;
+                    let orch_label = if narrow { "🎼".to_string() } else if orch_busy { l!("🎼 Running…", "🎼 Працює…").to_string() } else { l!("🎼 Orchestra", "🎼 Оркестратор").to_string() };
+                    let orch_btn = if orch_busy {
+                        paint_btn(ui, RichText::new(orch_label).size(12.0).color(BLUE), BLUE, Some(Color32::from_rgb(0x18, 0x24, 0x3a)), Color32::from_rgb(0x1e, 0x2d, 0x48), Stroke::new(1.0, Color32::from_rgb(0x2f, 0x4a, 0x7a)), 8.0, 0.0)
+                    } else {
+                        chip(ui, orch_label, app.ui.orchestra)
+                    };
+                    if orch_btn.on_hover_text(l!("Multi-agent Orchestra: DAG planning, parallel workers & auto-verify (/orchestra)", "Мультиагентний Оркестратор: DAG-планування, паралельні воркери й автоперевірка (/orchestra)")).clicked() {
+                        app.ui.orchestra = true;
                     }
                 });
             });
@@ -186,8 +228,16 @@ pub fn status_bar(app: &mut DamaskApp, ctx: &egui::Context) {
                     }
                     if !app.cfg.mcp_servers.is_empty() {
                         let ok = app.mcp_status.iter().filter(|m| m.tools > 0).count();
-                        let tip: Vec<String> = app.mcp_status.iter().map(|m| format!("{}: {}", m.name, if m.tools > 0 { lf!("{} tools", "{} тулів", m.tools) } else if let Some(e) = &m.error { short(e, 60) } else { l!("pending", "очікує").into() })).collect();
-                        ui.label(faint(format!("MCP {ok}/{}", app.cfg.mcp_servers.len()))).on_hover_text(tip.join("\n"));
+                        let mut tip: Vec<String> = app.mcp_status.iter().map(|m| format!("{}: {}", m.name, if m.tools > 0 { lf!("{} tools", "{} тулів", m.tools) } else if let Some(e) = &m.error { short(e, 60) } else { l!("pending", "очікує").into() })).collect();
+                        tip.push(l!("Click to manage MCP servers", "Клік — керувати MCP-серверами").into());
+                        let r = ui.add(egui::Label::new(faint(format!("MCP {ok}/{}", app.cfg.mcp_servers.len()))).sense(Sense::click()));
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.on_hover_text(tip.join("\n")).clicked() {
+                            app.ui.settings = true;
+                            app.ui.settings_page = 2;
+                        }
                     }
                 });
             });

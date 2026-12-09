@@ -1,12 +1,13 @@
-//! MCP stdio-клієнт + пул постійних з'єднань (сервери живуть між ходами
+//! MCP-клієнт (stdio + Streamable HTTP) та пул постійних з'єднань (сервери живуть між ходами
 //! і вбиваються при закритті/вимкненні — без витоку процесів).
-use crate::config::McpServer;
+use crate::config::{parse_cli_args, strip_bom, McpServer};
 use crate::openai::ToolDef;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Тайм-аут handshake і tools/list.
@@ -15,6 +16,8 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Помилка скасування («Стоп»); йде моделі, тому англійською.
 const CANCELLED: &str = "cancelled by user";
+/// Максимум рядків stderr/HTTP-логів на один сервер.
+const MAX_LOG_LINES: usize = 50;
 
 /// Одне повідомлення JSON-RPC, прочитане зі стандартного виводу сервера.
 #[derive(Debug)]
@@ -48,12 +51,35 @@ pub struct McpToolInfo {
     pub schema: Value,
 }
 
+enum Transport {
+    Stdio {
+        child: Option<Child>,
+        stdin: Box<dyn Write + Send>,
+        /// Повідомлення від окремого потоку-читача (None — сервер закрив stdout).
+        rx: mpsc::Receiver<Option<Value>>,
+        next_id: i64,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+        session_id: Option<String>,
+        next_id: i64,
+    },
+}
+
 pub struct McpConnection {
-    child: Option<Child>,
-    stdin: Box<dyn Write + Send>,
-    /// Повідомлення від окремого потоку-читача (None — сервер закрив stdout).
-    rx: mpsc::Receiver<Option<Value>>,
-    next_id: i64,
+    transport: Transport,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    tools_changed: Arc<AtomicBool>,
+}
+
+fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    if let Ok(mut q) = logs.lock() {
+        if q.len() >= MAX_LOG_LINES {
+            q.pop_front();
+        }
+        q.push_back(line);
+    }
 }
 
 /// Знайти команду в PATH з розширеннями PATHEXT (як cmd.exe, але без поточної теки).
@@ -78,72 +104,136 @@ fn find_on_path(cmd: &str, path: &std::ffi::OsStr, pathext: &str) -> Option<std:
 /// для .cmd/.bat std сам безпечно екранує аргументи (`&`, `|`, `%VAR%` у args не інтерпретуються cmd).
 /// Інакше (не знайдено, .js/.vbs…) — як раніше через cmd /c.
 fn server_command(server: &McpServer) -> Command {
-    #[cfg(windows)]
-    {
-        let c = server.command.to_ascii_lowercase();
-        if !c.ends_with(".exe") && !c.contains('\\') && !c.contains('/') && c != "cmd" {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-            if let Some(p) = find_on_path(&server.command, &path, &pathext) {
-                let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-                if ["exe", "com", "bat", "cmd"].contains(&ext.as_str()) {
-                    let mut cmd = Command::new(p);
-                    cmd.args(&server.args);
-                    return cmd;
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let c = server.command.to_ascii_lowercase();
+            if !c.ends_with(".exe") && !c.contains('\\') && !c.contains('/') && c != "cmd" {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+                if let Some(p) = find_on_path(&server.command, &path, &pathext) {
+                    let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                    if ["exe", "com", "bat", "cmd"].contains(&ext.as_str()) {
+                        let mut c2 = Command::new(p);
+                        c2.args(&server.args);
+                        c2
+                    } else {
+                        let mut c2 = Command::new("cmd.exe");
+                        c2.arg("/D").arg("/C").arg(&server.command).args(&server.args);
+                        c2
+                    }
+                } else {
+                    let mut c2 = Command::new("cmd.exe");
+                    c2.arg("/D").arg("/C").arg(&server.command).args(&server.args);
+                    c2
                 }
+            } else {
+                let mut c2 = Command::new(&server.command);
+                c2.args(&server.args);
+                c2
             }
-            let mut cmd = Command::new("cmd.exe");
-            cmd.arg("/D").arg("/C").arg(&server.command).args(&server.args);
-            return cmd;
         }
+        #[cfg(not(windows))]
+        {
+            let mut c2 = Command::new(&server.command);
+            c2.args(&server.args);
+            c2
+        }
+    };
+    if !server.env.is_empty() {
+        cmd.envs(&server.env);
     }
-    let mut cmd = Command::new(&server.command);
-    cmd.args(&server.args);
+    if let Some(cwd) = server.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        cmd.current_dir(cwd);
+    }
     cmd
 }
 
 impl McpConnection {
-    /// Запустити сервер (без вікна консолі) і зробити handshake `initialize`.
+    /// Запустити сервер (stdio без вікна консолі або HTTP) і зробити handshake `initialize`.
     pub fn spawn(server: &McpServer) -> Result<McpConnection, String> {
-        let mut cmd = server_command(server);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(crate::tools::CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| lf!("failed to start '{}': {e}", "не вдалося запустити '{}': {e}", server.command))?;
-        let stdin = child.stdin.take().ok_or(l!("no stdin", "немає stdin"))?;
-        let stdout = child.stdout.take().ok_or(l!("no stdout", "немає stdout"))?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("mcp-reader".into())
-            .spawn(move || {
-                let mut r = BufReader::new(stdout);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match r.read_line(&mut line) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(None);
-                            break;
+        let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)));
+        Self::spawn_with_logs(server, logs)
+    }
+
+    fn spawn_with_logs(server: &McpServer, logs: Arc<Mutex<VecDeque<String>>>) -> Result<McpConnection, String> {
+        let tools_changed = Arc::new(AtomicBool::new(false));
+        let transport = if !server.url.trim().is_empty() {
+            Transport::Http {
+                url: server.url.trim().to_string(),
+                headers: server.headers.clone(),
+                session_id: None,
+                next_id: 1,
+            }
+        } else {
+            if server.command.trim().is_empty() {
+                return Err(l!("MCP server has neither command nor url", "MCP-сервер не має ні команди, ні URL").into());
+            }
+            let mut cmd = server_command(server);
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(crate::tools::CREATE_NO_WINDOW);
+            }
+            let mut child = cmd.spawn().map_err(|e| lf!("failed to start '{}': {e}", "не вдалося запустити '{}': {e}", server.command))?;
+            let stdin = child.stdin.take().ok_or(l!("no stdin", "немає stdin"))?;
+            let stdout = child.stdout.take().ok_or(l!("no stdout", "немає stdout"))?;
+            if let Some(stderr) = child.stderr.take() {
+                let err_logs = Arc::clone(&logs);
+                let _ = std::thread::Builder::new().name("mcp-stderr".into()).spawn(move || {
+                    let mut r = BufReader::new(stderr);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match r.read_until(b'\n', &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let line = String::from_utf8_lossy(&buf).trim_end_matches(&['\r', '\n'][..]).to_string();
+                                push_log(&err_logs, line);
+                            }
                         }
-                        Ok(_) => {
-                            if let Some(RpcMessage(v)) = decode(&line) {
-                                if tx.send(Some(v)).is_err() {
-                                    break;
+                    }
+                });
+            }
+            let (tx, rx) = mpsc::channel();
+            let tc_flag = Arc::clone(&tools_changed);
+            std::thread::Builder::new()
+                .name("mcp-reader".into())
+                .spawn(move || {
+                    let mut r = BufReader::new(stdout);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match r.read_line(&mut line) {
+                            Ok(0) | Err(_) => {
+                                let _ = tx.send(None);
+                                break;
+                            }
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                    if v.get("method").and_then(|m| m.as_str()) == Some("notifications/tools/list_changed") && v.get("id").is_none() {
+                                        tc_flag.store(true, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                }
+                                if let Some(RpcMessage(v)) = decode(&line) {
+                                    if tx.send(Some(v)).is_err() {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        let mut conn = McpConnection { child: Some(child), stdin: Box::new(stdin), rx, next_id: 1 };
+                })
+                .map_err(|e| e.to_string())?;
+            Transport::Stdio { child: Some(child), stdin: Box::new(stdin), rx, next_id: 1 }
+        };
+        let mut conn = McpConnection { transport, logs, tools_changed };
         let init = conn.request_with(
             INIT_TIMEOUT,
             None,
-            
             "initialize",
             json!({
                 "protocolVersion": "2024-11-05",
@@ -158,22 +248,37 @@ impl McpConnection {
         Ok(conn)
     }
 
-    /// Чекати відповідь з потрібним id: з тайм-аутом і перевіркою «Стоп».
-    fn read_message(&mut self, id: i64, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Value, String> {
+    pub fn logs(&self) -> Vec<String> {
+        self.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    pub fn take_tools_changed(&self) -> bool {
+        self.tools_changed.swap(false, Ordering::Relaxed)
+    }
+
+    /// Чекати відповідь з потрібним id (stdio): з тайм-аутом і перевіркою «Стоп».
+    fn read_stdio_message(
+        stdin: &mut Box<dyn Write + Send>,
+        rx: &mpsc::Receiver<Option<Value>>,
+        id: i64,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, String> {
         let start = Instant::now();
         loop {
             if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                 // з'єднання лишається робочим: сервер дізнається про скасування, а його пізню відповідь пропустимо за id
-                let _ = self.notify("notifications/cancelled", json!({"requestId": id, "reason": "cancelled by user"}));
+                let msg = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId": id, "reason": "cancelled by user"}});
+                let _ = stdin.write_all(encode(&msg).as_bytes()).and_then(|_| stdin.flush());
                 return Err(CANCELLED.into());
             }
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err(format!("тайм-аут {} с — сервер не відповів", timeout.as_secs()));
             }
-            match self.rx.recv_timeout(left.min(Duration::from_millis(200))) {
+            match rx.recv_timeout(left.min(Duration::from_millis(200))) {
                 // запит сервера до клієнта (має `method`) — не відповідь, навіть якщо id збігся
-                Ok(Some(v)) if v.get("method").is_some() => self.answer_server_request(&v),
+                Ok(Some(v)) if v.get("method").is_some() => Self::answer_stdio_request(stdin, &v),
                 Ok(Some(v)) if v.get("id").and_then(|i| i.as_i64()) == Some(id) => return Ok(v),
                 // чужі (запізнілі) відповіді пропускаємо
                 Ok(Some(_)) => {}
@@ -184,14 +289,14 @@ impl McpConnection {
     }
 
     /// Відповісти на запит сервера: `ping` → `{}`, решта (sampling, roots…) не підтримується.
-    fn answer_server_request(&mut self, req: &Value) {
+    fn answer_stdio_request(stdin: &mut Box<dyn Write + Send>, req: &Value) {
         let Some(id) = req.get("id").cloned() else { return };
         let msg = if req["method"] == "ping" {
             json!({"jsonrpc":"2.0","id":id,"result":{}})
         } else {
             json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
         };
-        let _ = self.stdin.write_all(encode(&msg).as_bytes()).and_then(|_| self.stdin.flush());
+        let _ = stdin.write_all(encode(&msg).as_bytes()).and_then(|_| stdin.flush());
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -199,14 +304,25 @@ impl McpConnection {
     }
 
     fn request_with(&mut self, timeout: Duration, cancel: Option<&AtomicBool>, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        self.stdin
-            .write_all(encode(&msg).as_bytes())
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("запис у stdin сервера: {e}"))?;
-        let resp = self.read_message(id, timeout, cancel)?;
+        let resp = match &mut self.transport {
+            Transport::Stdio { stdin, rx, next_id, .. } => {
+                let id = *next_id;
+                *next_id += 1;
+                let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+                stdin
+                    .write_all(encode(&msg).as_bytes())
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| format!("запис у stdin сервера: {e}"))?;
+                Self::read_stdio_message(stdin, rx, id, timeout, cancel)?
+            }
+            Transport::Http { url, headers, session_id, next_id } => {
+                let id = *next_id;
+                *next_id += 1;
+                let body = serde_json::to_string(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).map_err(|e| e.to_string())?;
+                http_post(url, headers, session_id, body, Some(id), timeout, cancel, &self.logs, &self.tools_changed)?
+                    .unwrap_or(Value::Null)
+            }
+        };
         if let Some(err) = resp.get("error") {
             return Err(format!("MCP-помилка: {err}"));
         }
@@ -215,10 +331,17 @@ impl McpConnection {
 
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         let msg = json!({"jsonrpc":"2.0","method":method,"params":params});
-        self.stdin
-            .write_all(encode(&msg).as_bytes())
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("запис у stdin сервера: {e}"))
+        match &mut self.transport {
+            Transport::Stdio { stdin, .. } => stdin
+                .write_all(encode(&msg).as_bytes())
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("запис у stdin сервера: {e}")),
+            Transport::Http { url, headers, session_id, .. } => {
+                let body = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+                http_post(url, headers, session_id, body, None, INIT_TIMEOUT, None, &self.logs, &self.tools_changed)?;
+                Ok(())
+            }
+        }
     }
 
     pub fn list_tools(&mut self) -> Result<Vec<McpToolInfo>, String> {
@@ -260,27 +383,272 @@ impl McpConnection {
 
 impl Drop for McpConnection {
     fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            // через cmd /c сервер — онук, тож вбиваємо все дерево
-            crate::tools::kill_tree(c.id());
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Transport::Stdio { child, .. } = &mut self.transport {
+            if let Some(mut c) = child.take() {
+                // через cmd /c сервер — онук, тож вбиваємо все дерево
+                crate::tools::kill_tree(c.id());
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 }
 
+fn http_post(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    session_id: &mut Option<String>,
+    body: String,
+    expected_id: Option<i64>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    logs: &Arc<Mutex<VecDeque<String>>>,
+    tools_changed: &AtomicBool,
+) -> Result<Option<Value>, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(CANCELLED.into());
+    }
+    let (res_body, content_type, new_sid) = if let Some(cancel_flag) = cancel {
+        let url_s = url.to_string();
+        let hdrs = headers.clone();
+        let sid_s = session_id.clone();
+        let logs_c = Arc::clone(logs);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("mcp-http".into())
+            .spawn(move || {
+                let r = http_post_sync(&url_s, &hdrs, sid_s.as_deref(), &body, timeout, &logs_c);
+                let _ = tx.send(r);
+            })
+            .map_err(|e| e.to_string())?;
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => break r?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("MCP HTTP thread terminated".into()),
+            }
+        }
+    } else {
+        http_post_sync(url, headers, session_id.as_deref(), &body, timeout, logs)?
+    };
+    if let Some(sid) = new_sid {
+        *session_id = Some(sid);
+    }
+    match expected_id {
+        None => Ok(None),
+        Some(id) => parse_http_rpc_body(&res_body, &content_type, id, tools_changed).map(Some),
+    }
+}
+
+fn http_post_sync(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    session_id: Option<&str>,
+    body: &str,
+    timeout: Duration,
+    logs: &Arc<Mutex<VecDeque<String>>>,
+) -> Result<(String, String, Option<String>), String> {
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let mut req = agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream");
+    if let Some(sid) = session_id {
+        req = req.set("Mcp-Session-Id", sid);
+    }
+    for (k, v) in headers {
+        if !k.trim().is_empty() {
+            req = req.set(k.trim(), v);
+        }
+    }
+    match req.send_string(body) {
+        Ok(resp) => {
+            let new_sid = resp.header("Mcp-Session-Id").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+            let ct = resp.content_type().to_ascii_lowercase();
+            let mut text = String::new();
+            resp.into_reader()
+                .take(16 << 20)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("MCP HTTP read error: {e}"))?;
+            Ok((text, ct, new_sid))
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let mut text = String::new();
+            let _ = r.into_reader().take(2000).read_to_string(&mut text);
+            let msg = format!("MCP HTTP {code}: {}", text.trim());
+            push_log(logs, msg.clone());
+            Err(msg)
+        }
+        Err(e) => {
+            let msg = format!("MCP HTTP error: {e}");
+            push_log(logs, msg.clone());
+            Err(msg)
+        }
+    }
+}
+
+fn handle_rpc_value(v: Value, expected_id: i64, tools_changed: &AtomicBool) -> Option<Value> {
+    if v.get("method").and_then(|m| m.as_str()) == Some("notifications/tools/list_changed") && v.get("id").is_none() {
+        tools_changed.store(true, Ordering::Relaxed);
+        return None;
+    }
+    if v.get("method").is_some() && v.get("id").is_none() {
+        return None;
+    }
+    let id_ok = v.get("id").and_then(|i| i.as_i64()) == Some(expected_id)
+        || v.get("id").and_then(|i| i.as_str()).and_then(|s| s.parse::<i64>().ok()) == Some(expected_id);
+    if id_ok {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn parse_http_rpc_body(body: &str, content_type: &str, expected_id: i64, tools_changed: &AtomicBool) -> Result<Value, String> {
+    let trimmed = body.trim();
+    if !content_type.contains("text/event-stream") {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(arr) = v.as_array() {
+                for item in arr {
+                    if let Some(hit) = handle_rpc_value(item.clone(), expected_id, tools_changed) {
+                        return Ok(hit);
+                    }
+                }
+                return Err(format!("MCP HTTP batch response had no result for id {expected_id}"));
+            }
+            if let Some(hit) = handle_rpc_value(v.clone(), expected_id, tools_changed) {
+                return Ok(hit);
+            }
+            if v.get("result").is_some() || v.get("error").is_some() {
+                return Ok(v);
+            }
+        }
+    }
+    // SSE fallback or explicit text/event-stream
+    let mut data_buf = String::new();
+    let flush_event = |buf: &mut String| -> Option<Value> {
+        if buf.is_empty() {
+            return None;
+        }
+        let chunk = std::mem::take(buf);
+        let Ok(v) = serde_json::from_str::<Value>(chunk.trim()) else {
+            return None;
+        };
+        handle_rpc_value(v, expected_id, tools_changed)
+    };
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(hit) = flush_event(&mut data_buf) {
+                return Ok(hit);
+            }
+            continue;
+        }
+        if let Some(d) = line.strip_prefix("data:") {
+            let d = d.trim_start();
+            if d == "[DONE]" {
+                continue;
+            }
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(d);
+        }
+    }
+    if let Some(hit) = flush_event(&mut data_buf) {
+        return Ok(hit);
+    }
+    Err(format!("MCP HTTP response had no JSON-RPC result for id {expected_id}"))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn save_mcp_image(data: &str, mime: Option<&str>, idx: usize) -> Option<String> {
+    let bytes = decode_base64(data).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let dir = std::env::temp_dir().join("damask-screenshots");
+    std::fs::create_dir_all(&dir).ok()?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let ext = match mime {
+        Some(m) if m.eq_ignore_ascii_case("image/jpeg") || m.eq_ignore_ascii_case("image/jpg") => "jpg",
+        _ => "png",
+    };
+    let name = if idx == 0 {
+        format!("mcp_{ms}.{ext}")
+    } else {
+        format!("mcp_{ms}_{idx}.{ext}")
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes).ok()?;
+    Some(path.display().to_string())
+}
+
 fn text_of(result: &Value) -> String {
     let mut out = String::new();
+    let mut media_lines = Vec::new();
     if let Some(items) = result.get("content").and_then(|c| c.as_array()) {
-        for item in items {
-            if let Some(t) = item["text"].as_str() {
+        for (idx, item) in items.iter().enumerate() {
+            if item.get("type").and_then(|t| t.as_str()) == Some("image") {
+                if let Some(data) = item.get("data").and_then(|d| d.as_str()) {
+                    let mime = item.get("mimeType").and_then(|m| m.as_str());
+                    if let Some(full_path) = save_mcp_image(data, mime, idx) {
+                        media_lines.push(format!("[MEDIA:{full_path}]"));
+                    }
+                }
+            } else if let Some(t) = item["text"].as_str() {
                 out.push_str(t);
                 out.push('\n');
             }
         }
     }
-    let s = if out.trim().is_empty() { serde_json::to_string(result).unwrap_or_default() } else { out };
-    crate::tools::cap_head_tail(s)
+    let mut s = if out.trim().is_empty() {
+        if media_lines.is_empty() {
+            serde_json::to_string(result).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        crate::tools::cap_head_tail(out)
+    };
+    for ml in media_lines {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str(&ml);
+    }
+    s
 }
 
 /// Ім'я тула для API: лише [A-Za-z0-9_-], ≤64.
@@ -296,12 +664,33 @@ fn fnv1a(s: &str) -> u32 {
     s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
+fn tool_approx_tokens(name: &str, desc: &str, schema: &Value) -> u32 {
+    ((name.len() + desc.len() + schema.to_string().len() + 20) / 3) as u32
+}
+
+fn same_connection_cfg(a: &McpServer, b: &McpServer) -> bool {
+    a.name == b.name
+        && a.command == b.command
+        && a.args == b.args
+        && a.url == b.url
+        && a.env == b.env
+        && a.cwd == b.cwd
+        && a.headers == b.headers
+}
+
 struct Entry {
     cfg: McpServer,
     conn: Option<McpConnection>,
     tools: Vec<McpToolInfo>,
     error: Option<String>,
     failed_at: Option<Instant>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Entry {
+    fn logs_snapshot(&self) -> Vec<String> {
+        self.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default()
+    }
 }
 
 /// Стан сервера для GUI.
@@ -310,6 +699,10 @@ pub struct McpStatus {
     pub name: String,
     pub enabled: bool,
     pub tools: usize,
+    pub enabled_tools: usize,
+    pub approx_tokens: u32,
+    pub tool_names: Vec<(String, String, u32)>,
+    pub logs: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -320,21 +713,78 @@ pub struct McpPool {
 }
 
 impl McpPool {
-    /// Привести пул у відповідність до конфігу: запустити нові/увімкнені, зупинити вимкнені.
+    /// Привести пул у відповідність до конфігу: запустити нові/увімкнені паралельно, зупинити вимкнені, зберегти порядок.
     pub fn sync(&mut self, servers: &[McpServer]) {
-        self.entries.retain(|e| servers.iter().any(|s| s.enabled && *s == e.cfg));
+        let mut old = std::mem::take(&mut self.entries);
+        let mut next: Vec<Entry> = Vec::with_capacity(servers.len());
         for s in servers.iter().filter(|s| s.enabled) {
-            let idx = match self.entries.iter().position(|e| e.cfg == *s) {
-                Some(i) => i,
-                None => {
-                    self.entries.push(Entry { cfg: s.clone(), conn: None, tools: vec![], error: None, failed_at: None });
-                    self.entries.len() - 1
+            if let Some(pos) = old.iter().position(|e| same_connection_cfg(&e.cfg, s)) {
+                let mut e = old.remove(pos);
+                e.cfg = s.clone();
+                next.push(e);
+            } else {
+                next.push(Entry {
+                    cfg: s.clone(),
+                    conn: None,
+                    tools: vec![],
+                    error: None,
+                    failed_at: None,
+                    logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
+                });
+            }
+        }
+        drop(old);
+
+        // Оновити список тулів, якщо сервер надіслав notifications/tools/list_changed
+        for e in &mut next {
+            if e.conn.as_ref().is_some_and(|c| c.take_tools_changed()) {
+                if let Some(conn) = e.conn.as_mut() {
+                    match conn.list_tools() {
+                        Ok(tools) => {
+                            e.tools = tools;
+                            e.error = None;
+                        }
+                        Err(err) => {
+                            e.conn = None;
+                            e.error = Some(err);
+                            e.failed_at = Some(Instant::now());
+                        }
+                    }
                 }
-            };
-            let e = &mut self.entries[idx];
-            let retry = e.failed_at.map(|t| t.elapsed() > Duration::from_secs(30)).unwrap_or(true);
-            if e.conn.is_none() && retry {
-                match McpConnection::spawn(s).and_then(|mut c| c.list_tools().map(|t| (c, t))) {
+            }
+        }
+
+        // Паралельно запустити непідключені увімкнені сервери (окрім тих, що на 30с паузі після збою)
+        let to_start: Vec<(usize, McpServer, Arc<Mutex<VecDeque<String>>>)> = next
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let retry = e.failed_at.map(|t| t.elapsed() > Duration::from_secs(30)).unwrap_or(true);
+                e.conn.is_none() && retry
+            })
+            .map(|(idx, e)| (idx, e.cfg.clone(), Arc::clone(&e.logs)))
+            .collect();
+
+        if !to_start.is_empty() {
+            let results: Vec<(usize, Result<(McpConnection, Vec<McpToolInfo>), String>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = to_start
+                    .into_iter()
+                    .map(|(idx, cfg, logs)| {
+                        let h = scope.spawn(move || McpConnection::spawn_with_logs(&cfg, logs).and_then(|mut c| c.list_tools().map(|t| (c, t))));
+                        (idx, h)
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(idx, h)| {
+                        let res = h.join().unwrap_or_else(|_| Err("MCP spawn thread panicked".into()));
+                        (idx, res)
+                    })
+                    .collect()
+            });
+            for (idx, res) in results {
+                let e = &mut next[idx];
+                match res {
                     Ok((c, tools)) => {
                         e.conn = Some(c);
                         e.tools = tools;
@@ -345,6 +795,22 @@ impl McpPool {
                         e.error = Some(err);
                         e.failed_at = Some(Instant::now());
                     }
+                }
+            }
+        }
+        self.entries = next;
+    }
+
+    /// Скинути з'єднання і помилку/таймер сервера, щоб наступний `sync()` перепідключив його одразу.
+    pub fn restart(&mut self, name: &str) {
+        for e in &mut self.entries {
+            if e.cfg.name == name {
+                e.conn = None;
+                e.tools.clear();
+                e.error = None;
+                e.failed_at = None;
+                if let Ok(mut q) = e.logs.lock() {
+                    q.clear();
                 }
             }
         }
@@ -374,7 +840,10 @@ impl McpPool {
     pub fn defs(&self) -> Vec<ToolDef> {
         self.api_names()
             .into_iter()
-            .filter(|(ei, _, _)| self.entries[*ei].conn.is_some())
+            .filter(|(ei, ti, _)| {
+                let e = &self.entries[*ei];
+                e.conn.is_some() && !e.cfg.disabled_tools.iter().any(|d| d == &e.tools[*ti].name)
+            })
             .map(|(ei, ti, api)| {
                 let (e, t) = (&self.entries[ei], &self.entries[ei].tools[ti]);
                 let desc = if t.description.is_empty() { format!("MCP tool of {}", e.cfg.name) } else { t.description.clone() };
@@ -393,10 +862,13 @@ impl McpPool {
         let (ei, ti, _) = self.api_names().into_iter().find(|(_, _, n)| n == api)?;
         let e = &mut self.entries[ei];
         let tool = e.tools[ti].name.clone();
+        if e.cfg.disabled_tools.iter().any(|d| d == &tool) {
+            return Some(format!("ERROR: MCP tool '{tool}' on server '{}' is disabled", e.cfg.name));
+        }
         let Some(conn) = e.conn.as_mut() else {
             return Some(format!("ERROR: MCP server '{}' is down", e.cfg.name));
         };
-        Some(match conn.call_tool_with(&tool, args, cancel) {
+        let out = match conn.call_tool_with(&tool, args, cancel) {
             Ok(t) => t,
             // «Стоп» — не збій сервера: з'єднання лишаємо
             Err(err) if err == CANCELLED => format!("ERROR: {err}"),
@@ -404,25 +876,239 @@ impl McpPool {
                 e.conn = None;
                 e.error = Some(err.clone());
                 e.failed_at = Some(Instant::now());
-                format!("ERROR: {err}")
+                return Some(format!("ERROR: {err}"));
             }
-        })
+        };
+        if let Some(conn) = e.conn.as_mut() {
+            if conn.take_tools_changed() {
+                if let Ok(tools) = conn.list_tools() {
+                    e.tools = tools;
+                }
+            }
+        }
+        Some(out)
     }
 
     pub fn status(&self, servers: &[McpServer]) -> Vec<McpStatus> {
         servers
             .iter()
             .map(|s| {
-                let e = self.entries.iter().find(|e| e.cfg == *s);
+                let e = self.entries.iter().find(|e| same_connection_cfg(&e.cfg, s));
+                let connected = e.filter(|e| e.conn.is_some());
+                let (tools, enabled_tools, approx_tokens, tool_names) = if let Some(entry) = connected {
+                    let mut names = Vec::with_capacity(entry.tools.len());
+                    let mut en_count = 0usize;
+                    let mut en_tokens = 0u32;
+                    for t in &entry.tools {
+                        let tok = tool_approx_tokens(&t.name, &t.description, &t.schema);
+                        if !s.disabled_tools.iter().any(|d| d == &t.name) {
+                            en_count += 1;
+                            en_tokens = en_tokens.saturating_add(tok);
+                        }
+                        names.push((t.name.clone(), t.description.clone(), tok));
+                    }
+                    (entry.tools.len(), en_count, en_tokens, names)
+                } else {
+                    (0, 0, 0, Vec::new())
+                };
                 McpStatus {
                     name: s.name.clone(),
                     enabled: s.enabled,
-                    tools: e.filter(|e| e.conn.is_some()).map(|e| e.tools.len()).unwrap_or(0),
+                    tools,
+                    enabled_tools,
+                    approx_tokens,
+                    tool_names,
+                    logs: e.map(|e| e.logs_snapshot()).unwrap_or_default(),
                     error: e.and_then(|e| e.error.clone()),
                 }
             })
             .collect()
     }
+}
+
+fn parse_string_map(v: Option<&Value>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(obj) = v.and_then(|x| x.as_object()) else {
+        return map;
+    };
+    for (k, val) in obj {
+        let s = match val {
+            Value::String(s) => s.clone(),
+            Value::Number(_) | Value::Bool(_) => val.to_string(),
+            _ => continue,
+        };
+        map.insert(k.clone(), s);
+    }
+    map
+}
+
+fn parse_imported_server(fallback_name: Option<&str>, v: &Value) -> Result<McpServer, String> {
+    let obj = v.as_object().ok_or_else(|| "MCP server entry must be a JSON object".to_string())?;
+    let command = obj.get("command").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let url = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let explicit_name = obj.get("name").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let name = match (explicit_name, fallback_name.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(n), _) | (None, Some(n)) => n.to_string(),
+        (None, None) => {
+            if !command.is_empty() {
+                std::path::Path::new(&command)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "mcp-server".into())
+            } else if !url.is_empty() {
+                "mcp-http".into()
+            } else {
+                return Err("MCP server entry is missing 'name'".into());
+            }
+        }
+    };
+    if command.is_empty() && url.is_empty() {
+        return Err(format!("MCP server '{name}' needs 'command' or 'url'"));
+    }
+    let args = match obj.get("args") {
+        Some(Value::Array(arr)) => arr.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        Some(Value::String(s)) => parse_cli_args(s),
+        _ => Vec::new(),
+    };
+    let env = parse_string_map(obj.get("env"));
+    let cwd = obj.get("cwd").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let headers = parse_string_map(obj.get("headers"));
+    let enabled = if obj.get("disabled").and_then(|x| x.as_bool()) == Some(true) {
+        false
+    } else if let Some(en) = obj.get("enabled").and_then(|x| x.as_bool()) {
+        en
+    } else {
+        true
+    };
+    let disabled_tools = obj
+        .get("disabled_tools")
+        .or_else(|| obj.get("disabledTools"))
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    Ok(McpServer { name, command, args, enabled, url, env, cwd, headers, disabled_tools })
+}
+
+fn parse_server_collection(v: &Value) -> Result<Vec<McpServer>, String> {
+    let mut out = Vec::new();
+    match v {
+        Value::Object(map) => {
+            for (name, val) in map {
+                out.push(parse_imported_server(Some(name), val)?);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                out.push(parse_imported_server(None, val)?);
+            }
+        }
+        _ => return Err("Expected an object map or array of MCP servers".into()),
+    }
+    Ok(out)
+}
+
+/// Імпортувати MCP-сервери з JSON (`{"mcpServers": {...}}`, `{"servers": ...}`, масив або один об'єкт).
+pub fn import_mcp_json(raw: &str) -> Result<Vec<McpServer>, String> {
+    let v: Value = serde_json::from_str(strip_bom(raw).trim()).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let list = match &v {
+        Value::Array(_) => parse_server_collection(&v)?,
+        Value::Object(obj) => {
+            if let Some(m) = obj.get("mcpServers") {
+                parse_server_collection(m)?
+            } else if let Some(m) = obj.get("servers") {
+                parse_server_collection(m)?
+            } else if obj.contains_key("command") || obj.contains_key("url") || obj.contains_key("serverUrl") || obj.contains_key("name") {
+                vec![parse_imported_server(None, &v)?]
+            } else {
+                parse_server_collection(&v)?
+            }
+        }
+        _ => return Err("JSON root must be an object or array".into()),
+    };
+    if list.is_empty() {
+        return Err("No MCP servers found in JSON".into());
+    }
+    Ok(list)
+}
+
+/// Готові пресети популярних MCP-серверів: (назва, опис, конфіг).
+pub fn default_mcp_presets() -> Vec<(&'static str, &'static str, McpServer)> {
+    vec![
+        (
+            "Playwright",
+            "Browser automation & web testing (@playwright/mcp)",
+            McpServer {
+                name: "playwright".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@playwright/mcp@latest".into()],
+                enabled: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "Context7",
+            "Up-to-date library docs & code examples (@upstash/context7-mcp)",
+            McpServer {
+                name: "context7".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@upstash/context7-mcp@latest".into()],
+                enabled: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "Filesystem",
+            "Sandboxed file operations (@modelcontextprotocol/server-filesystem)",
+            McpServer {
+                name: "filesystem".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into(), ".".into()],
+                enabled: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "GitHub",
+            "GitHub repos, issues & PRs (@modelcontextprotocol/server-github)",
+            McpServer {
+                name: "github".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                enabled: true,
+                env: [("GITHUB_PERSONAL_ACCESS_TOKEN".into(), String::new())].into_iter().collect(),
+                ..Default::default()
+            },
+        ),
+        (
+            "SQLite",
+            "Query & inspect SQLite databases (uvx mcp-server-sqlite)",
+            McpServer {
+                name: "sqlite".into(),
+                command: "uvx".into(),
+                args: vec!["mcp-server-sqlite".into(), "--db-path".into(), "data.db".into()],
+                enabled: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "Fetch",
+            "Fetch web pages as markdown (uvx mcp-server-fetch)",
+            McpServer {
+                name: "fetch".into(),
+                command: "uvx".into(),
+                args: vec!["mcp-server-fetch".into()],
+                enabled: true,
+                ..Default::default()
+            },
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -453,7 +1139,14 @@ mod tests {
 
     fn entry(server: &str, tools: &[&str]) -> Entry {
         let info = |n: &&str| McpToolInfo { name: n.to_string(), description: String::new(), schema: json!({"type":"object"}) };
-        Entry { cfg: McpServer { name: server.into(), command: "x".into(), args: vec![], enabled: true }, conn: None, tools: tools.iter().map(info).collect(), error: None, failed_at: None }
+        Entry {
+            cfg: McpServer { name: server.into(), command: "x".into(), args: vec![], enabled: true, ..Default::default() },
+            conn: None,
+            tools: tools.iter().map(info).collect(),
+            error: None,
+            failed_at: None,
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+        }
     }
 
     #[test]
@@ -485,5 +1178,118 @@ mod tests {
         assert!(find_on_path("tool2", &path, ".EXE;.CMD").is_none());
         assert!(find_on_path("tool1.CMD", &path, ".EXE").is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn import_mcp_json_supports_all_shapes() {
+        let claude = r#"{
+            "mcpServers": {
+                "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."], "env": {"FOO": "bar"}, "cwd": "C:\\proj"},
+                "remote": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer tok"}, "disabled": true}
+            }
+        }"#;
+        let list = import_mcp_json(claude).unwrap();
+        assert_eq!(list.len(), 2);
+        let fs_s = list.iter().find(|s| s.name == "fs").unwrap();
+        assert_eq!(fs_s.command, "npx");
+        assert_eq!(fs_s.env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(fs_s.cwd.as_deref(), Some("C:\\proj"));
+        assert!(fs_s.enabled);
+        let rem = list.iter().find(|s| s.name == "remote").unwrap();
+        assert_eq!(rem.url, "https://mcp.example.com/mcp");
+        assert_eq!(rem.headers.get("Authorization").map(String::as_str), Some("Bearer tok"));
+        assert!(!rem.enabled);
+
+        let vscode = r#"{"servers": {"c7": {"command": "npx", "args": "-y @upstash/context7-mcp"}}}"#;
+        let vlist = import_mcp_json(vscode).unwrap();
+        assert_eq!(vlist[0].name, "c7");
+        assert_eq!(vlist[0].args, vec!["-y", "@upstash/context7-mcp"]);
+
+        let single = r#"{"name": "one", "url": "http://127.0.0.1:9000/mcp", "enabled": false}"#;
+        let slist = import_mcp_json(single).unwrap();
+        assert_eq!(slist.len(), 1);
+        assert!(!slist[0].enabled);
+
+        let arr = r#"[{"name": "a", "command": "uvx", "args": ["mcp-server-fetch"]}]"#;
+        assert_eq!(import_mcp_json(arr).unwrap()[0].name, "a");
+    }
+
+    #[test]
+    fn disabled_tools_are_filtered_and_rejected() {
+        let mut e = entry("srv", &["keep", "drop"]);
+        e.cfg.disabled_tools = vec!["drop".into()];
+        // Fake an active-like check via Transport::Http so defs() and call_with() test filtering without spawning
+        e.conn = Some(McpConnection {
+            transport: Transport::Http { url: "http://127.0.0.1:1".into(), headers: BTreeMap::new(), session_id: None, next_id: 1 },
+            logs: Arc::clone(&e.logs),
+            tools_changed: Arc::new(AtomicBool::new(false)),
+        });
+        let cfg = e.cfg.clone();
+        let mut pool = McpPool { entries: vec![e] };
+        let defs = pool.defs();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].function.name, "srv__keep");
+        let st = pool.status(&[cfg]);
+        assert_eq!(st[0].tools, 2);
+        assert_eq!(st[0].enabled_tools, 1);
+        assert_eq!(st[0].tool_names.len(), 2);
+        assert!(st[0].approx_tokens > 0);
+        let err = pool.call_with("srv__drop", json!({}), None).unwrap();
+        assert!(err.starts_with("ERROR:") && err.contains("disabled"), "{err}");
+    }
+
+    #[test]
+    fn restart_clears_connection_error_and_cooldown() {
+        let mut e = entry("srv", &["t"]);
+        e.error = Some("boom".into());
+        e.failed_at = Some(Instant::now());
+        push_log(&e.logs, "stderr line".into());
+        let cfg = e.cfg.clone();
+        let mut pool = McpPool { entries: vec![e] };
+        assert!(pool.status(&[cfg.clone()])[0].error.is_some());
+        assert_eq!(pool.status(&[cfg.clone()])[0].logs, vec!["stderr line"]);
+        pool.restart("srv");
+        assert!(pool.entries[0].conn.is_none());
+        assert!(pool.entries[0].error.is_none());
+        assert!(pool.entries[0].failed_at.is_none());
+        assert!(pool.entries[0].tools.is_empty());
+        assert!(pool.status(&[cfg])[0].logs.is_empty());
+    }
+
+    #[test]
+    fn http_sse_parsing_and_list_changed() {
+        let tc = AtomicBool::new(false);
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[]}}\n\n";
+        let v = parse_http_rpc_body(sse, "text/event-stream", 7, &tc).unwrap();
+        assert_eq!(v["id"], 7);
+        assert!(tc.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn default_presets_include_expected_servers() {
+        let presets = default_mcp_presets();
+        let labels: Vec<&str> = presets.iter().map(|(l, _, _)| *l).collect();
+        assert_eq!(labels, vec!["Playwright", "Context7", "Filesystem", "GitHub", "SQLite", "Fetch"]);
+    }
+
+    #[test]
+    fn mcp_image_content_is_saved_and_emits_media_tag() {
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        // base64 of png_bytes = "iVBORw0KGgo="
+        let res = json!({
+            "content": [
+                {"type": "text", "text": "Captured page"},
+                {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+            ]
+        });
+        let out = text_of(&res);
+        assert!(out.contains("Captured page"), "{out}");
+        let start = out.find("[MEDIA:").expect("missing [MEDIA:] tag");
+        let end = out[start..].find(']').expect("unclosed [MEDIA:] tag") + start;
+        let path_str = &out[start + "[MEDIA:".len()..end];
+        let p = std::path::Path::new(path_str);
+        assert!(p.is_file(), "saved image should exist at {path_str}");
+        assert_eq!(std::fs::read(p).unwrap(), png_bytes);
+        let _ = std::fs::remove_file(p);
     }
 }

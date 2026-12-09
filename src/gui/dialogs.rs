@@ -3,8 +3,9 @@ use super::panels::short;
 use super::theme::*;
 use super::{Conn, Job, DamaskApp, Tab};
 use crate::agent::Approval;
-use crate::config::{BackendKind, McpServer, Permission};
+use crate::config::{BackendKind, McpServer, Permission, ProviderProfile};
 use eframe::egui::{self, Align, Align2, Color32, Id, Layout, Margin, Order, RichText, Sense, Stroke, Vec2};
+use std::collections::BTreeMap;
 
 /// Модалка для інших модулів GUI.
 pub fn modal_pub(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -59,6 +60,12 @@ pub fn show_all(app: &mut DamaskApp, ctx: &egui::Context) {
     }
     if app.ui.connect {
         connect(app, ctx);
+    }
+    if app.ui.context_modal {
+        context_inspector(app, ctx);
+    }
+    if app.ui.orchestra {
+        super::orchestra_ui::show(app, ctx);
     }
     if app.ask.is_some() {
         ask(app, ctx);
@@ -285,6 +292,7 @@ fn page_general(app: &mut DamaskApp, ui: &mut egui::Ui) {
     changed |= ui.checkbox(&mut app.cfg.ui.status_monitor, l!("Show VRAM in the status bar (details on hover)", "Показувати VRAM у рядку стану (деталі — за наведенням)")).changed();
     changed |= ui.checkbox(&mut app.cfg.ui.auto_panel, l!("Open the “Plan” panel when the agent makes a plan", "Відкривати панель «План», коли агент складає план")).changed();
     changed |= ui.checkbox(&mut app.cfg.ui.show_thinking, l!("Show the model's thinking (collapsed)", "Показувати хід міркувань моделі (згорнуто)")).changed();
+    changed |= ui.checkbox(&mut app.cfg.ui.show_speed, l!("Show speed (prefill & decode tok/s)", "Показувати швидкість (prefill і decode т/с)")).changed();
     section(ui, l!("Startup", "Запуск"), "");
     changed |= ui.checkbox(&mut app.cfg.ui.auto_connect, l!("Find and connect a local AI at startup if the current one does not respond", "Шукати й підключати локальний ШІ при старті, якщо поточний не відповідає")).changed();
     if changed {
@@ -306,8 +314,164 @@ fn page_general(app: &mut DamaskApp, ui: &mut egui::Ui) {
     }
 }
 
+fn norm_url(u: &str) -> String {
+    u.trim().trim_end_matches('/').replace("://localhost", "://127.0.0.1")
+}
+
+/// Застосувати профіль або пресет провайдера (URL, ключ якщо непорожній, контекст, модель) і завантажити /models.
+fn apply_provider_profile(app: &mut DamaskApp, p: &ProviderProfile, apply_key: bool) {
+    app.cfg.api.base_url = p.base_url.clone();
+    if apply_key {
+        app.cfg.api.api_key = p.api_key.clone();
+    }
+    if p.ctx_tokens > 0 {
+        app.cfg.api.ctx_tokens = p.ctx_tokens;
+    }
+    if !p.model.trim().is_empty() {
+        app.active_mut().model = p.model.clone();
+    }
+    app.save_cfg();
+    app.fetch_models();
+    app.toast(lf!("Provider: {}", "Провайдер: {}", p.name));
+}
+
+/// Знайти рекомендовані моделі для поточного base_url (з пресетів або збережених профілів).
+fn curated_models_for_current(app: &DamaskApp) -> Vec<String> {
+    let cur = norm_url(&app.cfg.api.base_url);
+    for p in &app.cfg.providers {
+        if norm_url(&p.base_url) == cur && !p.curated_models.is_empty() {
+            return p.curated_models.clone();
+        }
+    }
+    for p in crate::config::default_provider_presets() {
+        if norm_url(&p.base_url) == cur && !p.curated_models.is_empty() {
+            return p.curated_models;
+        }
+    }
+    Vec::new()
+}
+
+/// Секція пресетів провайдерів + швидкого вибору моделей + збережених профілів.
+fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact_mode: bool) {
+    let presets = crate::config::default_provider_presets();
+    let cur_url = norm_url(&app.cfg.api.base_url);
+    if !compact_mode {
+        section(ui, l!("Provider presets", "Пресети провайдерів"), l!("1-click fill for popular cloud and local OpenAI-compatible APIs.", "Швидке заповнення для популярних хмарних і локальних OpenAI-сумісних API."));
+    } else {
+        ui.label(faint(l!("Cloud & local provider presets", "Пресети хмарних і локальних провайдерів")));
+        ui.add_space(2.0);
+    }
+    let mut picked_preset: Option<ProviderProfile> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        for p in &presets {
+            let active = norm_url(&p.base_url) == cur_url;
+            if chip(ui, &p.name, active).on_hover_text(format!("{}\nctx: {}", p.base_url, fmt_tokens(p.ctx_tokens))).clicked() {
+                picked_preset = Some(p.clone());
+            }
+        }
+    });
+    if let Some(p) = picked_preset {
+        apply_provider_profile(app, &p, false);
+    }
+
+    let curated = curated_models_for_current(app);
+    if !curated.is_empty() {
+        ui.add_space(6.0);
+        ui.label(faint(l!("Quick-pick models", "Швидкий вибір моделі")));
+        let cur_model = app.active().model.clone();
+        let mut pick_model: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            for m in &curated {
+                let on = *m == cur_model;
+                if chip(ui, m, on).clicked() {
+                    pick_model = Some(m.clone());
+                }
+            }
+        });
+        if let Some(m) = pick_model {
+            app.active_mut().model = m.clone();
+            app.save_cfg();
+            app.toast(lf!("Model: {m}", "Модель: {m}"));
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(bold(l!("Saved profiles", "Збережені профілі"), 12.5));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if chip(ui, l!("+ Save current as profile", "+ Зберегти поточний як профіль"), false).clicked() {
+                let name = if !app.ui.profile_name.trim().is_empty() {
+                    app.ui.profile_name.trim().to_string()
+                } else {
+                    let s = app.server_name();
+                    if s.is_empty() { "Custom".into() } else { s }
+                };
+                let prof = ProviderProfile {
+                    name: name.clone(),
+                    base_url: app.cfg.api.base_url.clone(),
+                    api_key: app.cfg.api.api_key.clone(),
+                    model: app.active().model.clone(),
+                    ctx_tokens: app.cfg.api.ctx_tokens,
+                    curated_models: curated_models_for_current(app),
+                };
+                if let Some(existing) = app.cfg.providers.iter_mut().find(|x| x.name == name) {
+                    *existing = prof;
+                } else {
+                    app.cfg.providers.push(prof);
+                }
+                app.ui.profile_name.clear();
+                app.save_cfg();
+                app.toast(lf!("Profile saved: {name}", "Профіль збережено: {name}"));
+            }
+            ui.add(egui::TextEdit::singleline(&mut app.ui.profile_name).desired_width(130.0).hint_text(l!("profile name", "назва профілю")));
+        });
+    });
+    if !app.cfg.providers.is_empty() {
+        ui.add_space(4.0);
+        let mut use_idx: Option<usize> = None;
+        let mut del_idx: Option<usize> = None;
+        for (i, p) in app.cfg.providers.iter().enumerate() {
+            let active = norm_url(&p.base_url) == cur_url && (p.model.is_empty() || p.model == app.active().model);
+            egui::Frame::none()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, if active { ACC } else { LINE_SOFT }))
+                .rounding(9.0)
+                .inner_margin(Margin::symmetric(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(bold(&p.name, 12.5));
+                        if !p.model.is_empty() {
+                            ui.label(dim(short(&p.model, 28)));
+                        }
+                        ui.label(faint(short(&p.base_url, 32)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, "✕", l!("Delete profile", "Видалити профіль")).clicked() {
+                                del_idx = Some(i);
+                            }
+                            if chip(ui, l!("Use", "Обрати"), active).clicked() {
+                                use_idx = Some(i);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(3.0);
+        }
+        if let Some(i) = use_idx {
+            let prof = app.cfg.providers[i].clone();
+            apply_provider_profile(app, &prof, true);
+        }
+        if let Some(i) = del_idx {
+            app.cfg.providers.remove(i);
+            app.save_cfg();
+        }
+    }
+}
+
 fn page_connection(app: &mut DamaskApp, ui: &mut egui::Ui) {
-    section(ui, l!("Model", "Модель"), l!("The harness works with any OpenAI-compatible server: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM.", "Харнес працює з будь-яким OpenAI-сумісним сервером: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM."));
+    section(ui, l!("Model", "Модель"), l!("The harness works with any OpenAI-compatible server: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM, or cloud providers.", "Харнес працює з будь-яким OpenAI-сумісним сервером: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM або хмарними провайдерами."));
     egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE)).rounding(10.0).inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -329,6 +493,7 @@ fn page_connection(app: &mut DamaskApp, ui: &mut egui::Ui) {
             });
         });
     });
+    provider_presets_and_profiles(app, ui, false);
     expert(ui, "exp_conn", |ui| {
         egui::Grid::new("api").num_columns(2).spacing(Vec2::new(12.0, 8.0)).show(ui, |ui| {
             ui.label(dim(l!("API address", "Адреса API")));
@@ -355,7 +520,7 @@ fn page_connection(app: &mut DamaskApp, ui: &mut egui::Ui) {
         ui.separator();
         row(ui, l!("Context window", "Вікно контексту"), l!("Must match the server's -c. Compaction starts at 75%.", "Має збігатися з -c сервера. Стиснення починається на 75%."), |ui| {
             ui.add(egui::DragValue::new(&mut app.cfg.api.ctx_tokens).range(2048..=1_048_576).speed(256));
-            for (l, v) in [("128k", 131072), ("64k", 65536), ("32k", 32768), ("16k", 16384)] {
+            for (l, v) in [("256k", 262144), ("128k", 131072), ("64k", 65536), ("32k", 32768), ("16k", 16384)] {
                 if chip(ui, l, app.cfg.api.ctx_tokens == v).clicked() {
                     app.cfg.api.ctx_tokens = v;
                 }
@@ -370,43 +535,369 @@ fn page_connection(app: &mut DamaskApp, ui: &mut egui::Ui) {
     });
 }
 
+fn parse_kv_lines(raw: &str, sep: char) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(sep) {
+            let k = k.trim();
+            if !k.is_empty() {
+                map.insert(k.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn format_kv_lines(map: &BTreeMap<String, String>, sep: &str) -> String {
+    map.iter().map(|(k, v)| format!("{k}{sep}{v}")).collect::<Vec<_>>().join("\n")
+}
+
+fn format_cli_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.contains(char::is_whitespace) || a.contains('"') {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clear_mcp_form(ui_state: &mut super::UiState) {
+    ui_state.mcp_edit = None;
+    ui_state.new_mcp = Default::default();
+    ui_state.mcp_url.clear();
+    ui_state.mcp_env.clear();
+    ui_state.mcp_cwd.clear();
+    ui_state.mcp_headers.clear();
+    ui_state.mcp_http_mode = false;
+}
+
+fn import_mcp_from_path(app: &mut DamaskApp, path: &std::path::Path) {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match crate::mcp::import_mcp_json(&raw) {
+            Ok(list) => {
+                let mut added = 0usize;
+                for srv in list {
+                    if let Some(existing) = app.cfg.mcp_servers.iter_mut().find(|s| s.name == srv.name) {
+                        *existing = srv;
+                    } else {
+                        app.cfg.mcp_servers.push(srv);
+                    }
+                    added += 1;
+                }
+                app.save_cfg();
+                app.sync_mcp();
+                app.toast(lf!("Imported {added} MCP server(s)", "Імпортовано {added} MCP-сервер(ів)"));
+            }
+            Err(e) => app.toast(lf!("Import error: {e}", "Помилка імпорту: {e}")),
+        },
+        Err(e) => app.toast(lf!("Failed to read file: {e}", "Не вдалося прочитати файл: {e}")),
+    }
+}
+
 fn page_agent(app: &mut DamaskApp, ui: &mut egui::Ui) {
-    section(ui, l!("Tools", "Інструменти"), l!("Always built in: bash, read, write, edit, ls, grep, todo.", "Вбудовані завжди: bash, read, write, edit, ls, grep, todo."));
+    section(ui, l!("Tools", "Інструменти"), l!("Always built in: bash, read, write, edit, ls, grep, glob, todo, screenshot, show_image.", "Вбудовані завжди: bash, read, write, edit, ls, grep, glob, todo, screenshot, show_image."));
     if ui.checkbox(&mut app.cfg.web_tool, l!("🌐 Read web pages (fetch)", "🌐 Читання веб-сторінок (fetch)")).on_hover_text(l!("Adds ~60 schema tokens; pages are expensive for the context", "Додає ~60 токенів схеми; сторінки дорогі для контексту")).changed() {
         app.save_cfg();
     }
-    section(ui, l!("MCP servers", "MCP-сервери"), l!("External tools over stdio. Connected once and kept alive between requests.", "Зовнішні інструменти через stdio. Підключаються один раз і живуть між запитами."));
-    let mut remove = None;
-    for (i, s) in app.cfg.mcp_servers.iter_mut().enumerate() {
-        let st = app.mcp_status.iter().find(|m| m.name == s.name);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut s.enabled, "");
-            led(ui, s.enabled && st.map(|m| m.tools > 0).unwrap_or(false));
-            ui.label(bold(&s.name, 12.5)).on_hover_text(format!("{} {}", s.command, s.args.join(" ")));
-            if let Some(m) = st {
-                ui.label(faint(if m.tools > 0 { lf!("{} tools", "{} тулів", m.tools) } else if m.error.is_some() { l!("error", "помилка").into() } else { String::new() })).on_hover_text(m.error.clone().unwrap_or_default());
+
+    section(ui, l!("MCP servers", "MCP-сервери"), l!("External tools over stdio or Streamable HTTP. Connected once and kept alive between requests.", "Зовнішні інструменти через stdio або Streamable HTTP. Підключаються один раз і живуть між запитами."));
+
+    // Пресети MCP в 1 клік
+    ui.label(faint(l!("Quick presets (click to add)", "Швидкі пресети (клік — додати)")));
+    let mut preset_add: Option<McpServer> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        for (label, desc, srv) in crate::mcp::default_mcp_presets() {
+            let exists = app.cfg.mcp_servers.iter().any(|s| s.name == srv.name);
+            if chip(ui, format!("+ {label}"), exists).on_hover_text(desc).clicked() {
+                preset_add = Some(srv);
             }
+        }
+    });
+    if let Some(srv) = preset_add {
+        let name = srv.name.clone();
+        if !app.cfg.mcp_servers.iter().any(|s| s.name == name) {
+            app.cfg.mcp_servers.push(srv);
+            app.save_cfg();
+            app.sync_mcp();
+            app.toast(lf!("Added MCP preset: {name}", "Додано MCP-пресет: {name}"));
+        } else {
+            app.toast(lf!("MCP server '{name}' already exists", "MCP-сервер '{name}' уже існує"));
+        }
+    }
+
+    // Імпорт JSON
+    ui.add_space(4.0);
+    let gemini_cfg = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| std::path::PathBuf::from(h).join(".gemini").join("config").join("mcp_config.json"))
+        .filter(|p| p.is_file());
+    ui.horizontal_wrapped(|ui| {
+        if let Some(gp) = &gemini_cfg {
+            if chip(ui, l!("📥 Import ~/.gemini/config/mcp_config.json", "📥 Імпорт ~/.gemini/config/mcp_config.json"), false)
+                .on_hover_text(gp.display().to_string())
+                .clicked()
+            {
+                import_mcp_from_path(app, gp);
+            }
+        }
+        if chip(ui, l!("📂 Import MCP JSON…", "📂 Імпорт MCP JSON…"), false)
+            .on_hover_text(l!("Import Claude / VS Code / Cursor / Gemini mcpServers JSON", "Імпорт JSON у форматі Claude / VS Code / Cursor / Gemini mcpServers"))
+            .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                import_mcp_from_path(app, &path);
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    // Картки серверів
+    let mut remove: Option<usize> = None;
+    let mut edit_idx: Option<usize> = None;
+    let mut restart_name: Option<String> = None;
+    let mut mcp_changed = false;
+
+    for (i, s) in app.cfg.mcp_servers.iter_mut().enumerate() {
+        let st = app.mcp_status.iter().find(|m| m.name == s.name).cloned();
+        let is_http = !s.url.trim().is_empty();
+        let connected = s.enabled && st.as_ref().map(|m| m.tools > 0 && m.error.is_none()).unwrap_or(false);
+        let has_err = s.enabled && st.as_ref().and_then(|m| m.error.as_ref()).is_some();
+        let dot_col = if !s.enabled {
+            FAINT
+        } else if connected {
+            GREEN
+        } else if has_err {
+            RED
+        } else {
+            YELLOW
+        };
+
+        egui::Frame::none()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, if app.ui.mcp_edit == Some(i) { ACC } else { LINE_SOFT }))
+            .rounding(10.0)
+            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut s.enabled, "").changed() {
+                        mcp_changed = true;
+                    }
+                    led_color(ui, dot_col);
+                    let tip = if is_http { s.url.clone() } else { format!("{} {}", s.command, s.args.join(" ")) };
+                    ui.label(bold(&s.name, 12.5)).on_hover_text(tip);
+                    let badge = if is_http { "http" } else { "stdio" };
+                    ui.label(RichText::new(badge).monospace().size(10.5).color(if is_http { BLUE } else { DIM }));
+                    if let Some(m) = &st {
+                        if m.tools > 0 {
+                            ui.label(faint(lf!(
+                                "{}/{} tools · ~{} tok",
+                                "{}/{} тулів · ~{} ток",
+                                m.enabled_tools,
+                                m.tools,
+                                fmt_tokens(m.approx_tokens)
+                            )));
+                        } else if let Some(err) = &m.error {
+                            ui.label(RichText::new(short(err, 42)).size(11.0).color(RED)).on_hover_text(err);
+                        } else if s.enabled {
+                            ui.label(faint(l!("connecting…", "підключення…")));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon(ui, "🗑", l!("Delete", "Видалити")).clicked() {
+                            remove = Some(i);
+                        }
+                        if icon(ui, "✎", l!("Edit", "Редагувати")).clicked() {
+                            edit_idx = Some(i);
+                        }
+                        if icon(ui, "⟳", l!("Restart server", "Перезапустити сервер")).clicked() {
+                            restart_name = Some(s.name.clone());
+                        }
+                    });
+                });
+
+                if let Some(m) = &st {
+                    if !m.tool_names.is_empty() {
+                        egui::CollapsingHeader::new(RichText::new(lf!("Tools ({}/{})", "Інструменти ({}/{})", m.enabled_tools, m.tools)).size(11.5).color(DIM))
+                            .id_salt(("mcp_tools", i, &s.name))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                for (tname, tdesc, ttok) in &m.tool_names {
+                                    let mut on = !s.disabled_tools.iter().any(|d| d == tname);
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            if on {
+                                                s.disabled_tools.retain(|d| d != tname);
+                                            } else if !s.disabled_tools.iter().any(|d| d == tname) {
+                                                s.disabled_tools.push(tname.clone());
+                                            }
+                                            mcp_changed = true;
+                                        }
+                                        let r = ui.label(RichText::new(tname).monospace().size(11.5).color(if on { TX } else { FAINT }));
+                                        if !tdesc.is_empty() {
+                                            r.on_hover_text(tdesc);
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(faint(format!("~{ttok} tok")));
+                                        });
+                                    });
+                                }
+                            });
+                    }
+                    if !m.logs.is_empty() {
+                        egui::CollapsingHeader::new(RichText::new(lf!("Logs ({})", "Логи ({})", m.logs.len())).size(11.5).color(DIM))
+                            .id_salt(("mcp_logs", i, &s.name))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                egui::Frame::none().fill(CODE_BG).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
+                                    egui::ScrollArea::vertical().id_salt(("mcp_log_sc", i)).max_height(140.0).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let joined = m.logs.join("\n");
+                                        ui.add(egui::Label::new(RichText::new(joined).monospace().size(11.0).color(DIM)).selectable(true).wrap());
+                                    });
+                                });
+                            });
+                    }
+                }
+            });
+        ui.add_space(4.0);
+    }
+
+    if let Some(i) = edit_idx {
+        if let Some(s) = app.cfg.mcp_servers.get(i).cloned() {
+            app.ui.mcp_edit = Some(i);
+            app.ui.mcp_http_mode = !s.url.trim().is_empty();
+            app.ui.new_mcp = (s.name, s.command, format_cli_args(&s.args));
+            app.ui.mcp_url = s.url;
+            app.ui.mcp_cwd = s.cwd.unwrap_or_default();
+            app.ui.mcp_env = format_kv_lines(&s.env, "=");
+            app.ui.mcp_headers = format_kv_lines(&s.headers, ": ");
+        }
+    }
+    if let Some(i) = remove {
+        if app.ui.mcp_edit == Some(i) {
+            clear_mcp_form(&mut app.ui);
+        } else if let Some(ed) = app.ui.mcp_edit {
+            if ed > i {
+                app.ui.mcp_edit = Some(ed - 1);
+            }
+        }
+        app.cfg.mcp_servers.remove(i);
+        mcp_changed = true;
+    }
+    if let Some(name) = restart_name {
+        app.restart_mcp(name);
+    }
+    if mcp_changed {
+        app.save_cfg();
+        app.sync_mcp();
+    }
+
+    // Форма додавання / редагування MCP-сервера
+    ui.add_space(4.0);
+    egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE)).rounding(10.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let editing = app.ui.mcp_edit.is_some();
+        ui.horizontal(|ui| {
+            ui.label(bold(
+                if editing { l!("Edit MCP server", "Редагувати MCP-сервер") } else { l!("Add MCP server", "Додати MCP-сервер") },
+                12.5,
+            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon(ui, "🗑", l!("Delete", "Видалити")).clicked() {
-                    remove = Some(i);
+                if chip(ui, "HTTP", app.ui.mcp_http_mode).clicked() {
+                    app.ui.mcp_http_mode = true;
+                }
+                if chip(ui, "stdio", !app.ui.mcp_http_mode).clicked() {
+                    app.ui.mcp_http_mode = false;
                 }
             });
         });
-    }
-    if let Some(i) = remove {
-        app.cfg.mcp_servers.remove(i);
-    }
-    ui.horizontal(|ui| {
-        let (n, c, a) = &mut app.ui.new_mcp;
-        ui.add(egui::TextEdit::singleline(n).desired_width(80.0).hint_text(l!("name", "ім'я")));
-        ui.add(egui::TextEdit::singleline(c).desired_width(150.0).hint_text(l!("command (npx…)", "команда (npx…)")));
-        ui.add(egui::TextEdit::singleline(a).desired_width(140.0).hint_text(l!("arguments", "аргументи")));
-        if chip(ui, l!("+ Add", "+ Додати"), false).clicked() && !n.trim().is_empty() && !c.trim().is_empty() {
-            let srv = McpServer { name: n.trim().into(), command: c.trim().into(), args: a.split_whitespace().map(String::from).collect(), enabled: true };
-            app.cfg.mcp_servers.push(srv);
-            app.ui.new_mcp = Default::default();
-        }
+        ui.add_space(4.0);
+        egui::Grid::new("mcp_form").num_columns(2).spacing(Vec2::new(10.0, 6.0)).show(ui, |ui| {
+            ui.label(dim(l!("Name", "Ім'я")));
+            ui.add(egui::TextEdit::singleline(&mut app.ui.new_mcp.0).desired_width(340.0).hint_text("playwright"));
+            ui.end_row();
+            if app.ui.mcp_http_mode {
+                ui.label(dim("URL"));
+                ui.add(egui::TextEdit::singleline(&mut app.ui.mcp_url).desired_width(340.0).hint_text("https://mcp.example.com/mcp"));
+                ui.end_row();
+                ui.label(dim(l!("Headers", "Заголовки")));
+                ui.add(egui::TextEdit::multiline(&mut app.ui.mcp_headers).desired_rows(2).desired_width(340.0).hint_text("Authorization: Bearer ..."));
+                ui.end_row();
+            } else {
+                ui.label(dim(l!("Command", "Команда")));
+                ui.add(egui::TextEdit::singleline(&mut app.ui.new_mcp.1).desired_width(340.0).hint_text("npx"));
+                ui.end_row();
+                ui.label(dim(l!("Arguments", "Аргументи")));
+                ui.add(egui::TextEdit::singleline(&mut app.ui.new_mcp.2).desired_width(340.0).hint_text("-y @playwright/mcp@latest"));
+                ui.end_row();
+                ui.label(dim(l!("Working dir", "Робоча папка")));
+                ui.add(egui::TextEdit::singleline(&mut app.ui.mcp_cwd).desired_width(340.0).hint_text(l!("optional", "необов'язково")));
+                ui.end_row();
+                ui.label(dim(l!("Env (KEY=VAL)", "Env (KEY=VAL)")));
+                ui.add(egui::TextEdit::multiline(&mut app.ui.mcp_env).desired_rows(2).desired_width(340.0).hint_text("API_KEY=..."));
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let valid = !app.ui.new_mcp.0.trim().is_empty()
+                && if app.ui.mcp_http_mode {
+                    !app.ui.mcp_url.trim().is_empty()
+                } else {
+                    !app.ui.new_mcp.1.trim().is_empty()
+                };
+            let btn_lbl = if editing { l!("✓ Save server", "✓ Зберегти сервер") } else { l!("+ Add server", "+ Додати сервер") };
+            if ui.add_enabled(valid, egui::Button::new(RichText::new(btn_lbl).size(12.5).color(TX)).fill(CARD2).stroke(Stroke::new(1.0, LINE)).rounding(8.0)).clicked() {
+                let disabled_tools = app.ui.mcp_edit.and_then(|i| app.cfg.mcp_servers.get(i)).map(|s| s.disabled_tools.clone()).unwrap_or_default();
+                let enabled = app.ui.mcp_edit.and_then(|i| app.cfg.mcp_servers.get(i)).map(|s| s.enabled).unwrap_or(true);
+                let srv = if app.ui.mcp_http_mode {
+                    McpServer {
+                        name: app.ui.new_mcp.0.trim().into(),
+                        url: app.ui.mcp_url.trim().into(),
+                        headers: parse_kv_lines(&app.ui.mcp_headers, ':'),
+                        enabled,
+                        disabled_tools,
+                        ..Default::default()
+                    }
+                } else {
+                    McpServer {
+                        name: app.ui.new_mcp.0.trim().into(),
+                        command: app.ui.new_mcp.1.trim().into(),
+                        args: crate::config::parse_cli_args(&app.ui.new_mcp.2),
+                        cwd: Some(app.ui.mcp_cwd.trim().to_string()).filter(|c| !c.is_empty()),
+                        env: parse_kv_lines(&app.ui.mcp_env, '='),
+                        enabled,
+                        disabled_tools,
+                        ..Default::default()
+                    }
+                };
+                if let Some(idx) = app.ui.mcp_edit {
+                    if idx < app.cfg.mcp_servers.len() {
+                        app.cfg.mcp_servers[idx] = srv;
+                    }
+                } else {
+                    app.cfg.mcp_servers.push(srv);
+                }
+                clear_mcp_form(&mut app.ui);
+                app.save_cfg();
+                app.sync_mcp();
+            }
+            if editing && chip(ui, l!("Cancel", "Скасувати"), false).clicked() {
+                clear_mcp_form(&mut app.ui);
+            }
+        });
     });
+
     section(ui, l!("Skills and project instructions", "Скіли та інструкції проєкту"), l!("AGENTS.md and .damask/skills/*/SKILL.md are picked up automatically (“Project” panel).", "AGENTS.md і .damask/skills/*/SKILL.md підхоплюються автоматично (панель «Проєкт»)."));
     expert(ui, "exp_agent", |ui| {
         row(ui, l!("Steps per turn", "Ліміт кроків за хід"), l!("How many tool calls the agent may make before answering", "Скільки викликів тулів агент може зробити до відповіді"), |ui| {
@@ -502,7 +993,7 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
     if just_opened {
         app.discover(false);
     }
-    close |= modal(ctx, "connect", l!("Connect to AI", "Підключення до ШІ"), 520.0, |ui| {
+    close |= modal(ctx, "connect", l!("Connect to AI", "Підключення до ШІ"), 580.0, |ui| {
         ui.horizontal(|ui| {
             ui.label(faint(if app.scanning { l!("Searching this PC…", "Шукаю на цьому ПК…") } else { l!("Found on this PC", "Знайдено на цьому ПК") }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -516,7 +1007,7 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
         ui.add_space(4.0);
         let cur_base = app.cfg.api.base_url.trim_end_matches('/').replace("://localhost", "://127.0.0.1");
         let cur_model = app.active().model.clone();
-        egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.55).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("connect_scroll").max_height(ctx.screen_rect().height() * 0.65).show(ui, |ui| {
             for (fi, f) in app.found.iter().enumerate() {
                 let here = f.base == cur_base;
                 egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, if here { GREEN.linear_multiply(0.6) } else { LINE })).rounding(12.0).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
@@ -555,7 +1046,7 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
                 egui::Frame::none().fill(CARD).rounding(12.0).inner_margin(Margin::same(14.0)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(bold(l!("Nothing found", "Нічого не знайдено"), 13.5));
-                    ui.label(faint(l!("No local server is responding. Start a model — it is one click in the “System” panel.", "Жоден локальний сервер не відповідає. Запусти модель — це один клік у панелі «Система».")));
+                    ui.label(faint(l!("No local server is responding. Start a model or pick a cloud provider preset below.", "Жоден локальний сервер не відповідає. Запусти модель або вибери хмарний пресет нижче.")));
                     ui.add_space(6.0);
                     if primary(ui, l!("▶ Start a local model", "▶ Запустити локальну модель")).clicked() {
                         app.cfg.show_right = true;
@@ -564,16 +1055,21 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
                     }
                 });
             }
-        });
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new(RichText::new(l!("Enter address manually", "Ввести адресу вручну")).size(12.0).color(DIM)).id_salt("manual_conn").show(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut app.cfg.api.base_url).desired_width(f32::INFINITY).hint_text("http://127.0.0.1:8080/v1"));
-            ui.add(egui::TextEdit::singleline(&mut app.cfg.api.api_key).password(true).desired_width(f32::INFINITY).hint_text(l!("API key (if required)", "API-ключ (якщо потрібен)")));
-            if chip(ui, l!("Connect", "Підключити"), false).clicked() {
-                app.save_cfg();
-                app.fetch_models();
-                app.ui.connect = false;
-            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            provider_presets_and_profiles(app, ui, true);
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(RichText::new(l!("Enter address / key manually", "Ввести адресу / ключ вручну")).size(12.0).color(DIM)).id_salt("manual_conn").show(ui, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut app.cfg.api.base_url).desired_width(f32::INFINITY).hint_text("http://127.0.0.1:8080/v1"));
+                ui.add(egui::TextEdit::singleline(&mut app.cfg.api.api_key).password(true).desired_width(f32::INFINITY).hint_text(l!("API key (if required)", "API-ключ (якщо потрібен)")));
+                ui.add(egui::TextEdit::singleline(&mut app.active_mut().model).desired_width(f32::INFINITY).hint_text(l!("Model name", "Назва моделі")));
+                if chip(ui, l!("Connect", "Підключити"), false).clicked() {
+                    app.save_cfg();
+                    app.fetch_models();
+                    app.ui.connect = false;
+                }
+            });
         });
     });
     if let Some((fi, m)) = pick {
@@ -707,6 +1203,8 @@ enum PalItem {
     Settings,
     Folder,
     Compact,
+    Context,
+    Orchestra,
     Export,
     Clear,
     Tab(Tab),
@@ -727,6 +1225,8 @@ fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
         (l!("📁 Project: AGENTS.md and skills", "📁 Проєкт: AGENTS.md і скіли").into(), l!("panel", "панель").into(), PalItem::Tab(Tab::Project)),
         (l!("📂 Choose project folder", "📂 Вибрати папку проєкту").into(), "/cwd".into(), PalItem::Folder),
         (l!("🗜 Compact context", "🗜 Стиснути контекст").into(), "/compact".into(), PalItem::Compact),
+        (l!("📊 Context Window Inspector", "📊 Інспектор вікна контексту").into(), "/context".into(), PalItem::Context),
+        (l!("🎼 Multi-agent Orchestra", "🎼 Мультиагентний Оркестратор").into(), "/orchestra".into(), PalItem::Orchestra),
         (l!("⬇ Export to Markdown", "⬇ Експорт у Markdown").into(), "/export".into(), PalItem::Export),
         (l!("⌫ Clear session", "⌫ Очистити сесію").into(), "/clear".into(), PalItem::Clear),
         (l!("◧ Show/hide right panel", "◧ Показати/сховати праву панель").into(), "".into(), PalItem::TogglePanel),
@@ -799,6 +1299,8 @@ fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
             PalItem::Models => super::model_manager::open(app),
             PalItem::Folder => app.pick_folder(),
             PalItem::Compact => app.start(Job::Compact, ctx),
+            PalItem::Context => app.ui.context_modal = true,
+            PalItem::Orchestra => app.ui.orchestra = true,
             PalItem::Export => app.export(),
             PalItem::Clear => app.clear_session(),
             PalItem::Tab(t) => {
@@ -809,6 +1311,156 @@ fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
         }
     } else if close {
         app.ui.palette = false;
+    }
+}
+
+fn context_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
+    let mcp_tools = app.mcp.try_lock().map(|p| p.defs()).unwrap_or_default();
+    let builtin_tools = crate::tools::defs(app.cfg.web_tool);
+    let bd = crate::agent::context_breakdown(&app.active().history, app.cfg.api.ctx_tokens, &builtin_tools, &mcp_tools, &app.project);
+    let limit = bd.ctx_limit.max(1) as f32;
+    let pct = (bd.total_used as f32 / limit) * 100.0;
+
+    let col_sys = Color32::from_rgb(0x9b, 0x87, 0xf5);
+    let col_agents = Color32::from_rgb(0xc0, 0x84, 0xfc);
+    let col_tools = BLUE;
+    let col_mcp = Color32::from_rgb(0x38, 0xbd, 0xf8);
+    let col_user = GREEN;
+    let col_asst = ACC;
+    let col_tout = YELLOW;
+    let col_img = RED;
+    let col_free = Color32::from_rgb(0x28, 0x2f, 0x3d);
+
+    let segments: [(&str, u32, Color32); 8] = [
+        (l!("System Prompt", "Системний промпт"), bd.system_prompt, col_sys),
+        (l!("AGENTS.md & Skills", "AGENTS.md і Скіли"), bd.agents_and_skills, col_agents),
+        (l!("Built-in Tools", "Вбудовані тули"), bd.builtin_tools, col_tools),
+        (l!("MCP Tools", "MCP-тули"), bd.mcp_tools, col_mcp),
+        (l!("User Messages", "Повідомлення користувача"), bd.user_messages, col_user),
+        (l!("Assistant Messages", "Відповіді асистента"), bd.assistant_messages, col_asst),
+        (l!("Tool Outputs", "Виводи тулів"), bd.tool_outputs, col_tout),
+        (l!("Images", "Зображення"), bd.images, col_img),
+    ];
+
+    let mut do_compact = false;
+    let mut do_mask = false;
+    let busy = app.is_running();
+
+    let close = modal(ctx, "context_inspector", l!("Context Window Inspector", "Інспектор вікна контексту"), 580.0, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(bold(
+                format!("{} / {} ({:.1}%)", fmt_tokens(bd.total_used), fmt_tokens(bd.ctx_limit), pct),
+                14.0,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(faint(lf!("free: {}", "вільно: {}", fmt_tokens(bd.free))));
+            });
+        });
+        ui.add_space(6.0);
+
+        // Сегментований горизонтальний бар + вертикальна лінія порогу 75%
+        let bar_w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 22.0), Sense::hover());
+        let bar_rect = egui::Rect::from_min_size(rect.min, Vec2::new(bar_w, 14.0));
+        let p = ui.painter();
+        p.rect_filled(bar_rect, 5.0, col_free);
+        let mut cursor_x = bar_rect.left();
+        for (_, tok, col) in &segments {
+            if *tok == 0 {
+                continue;
+            }
+            let w = (bar_rect.width() * (*tok as f32 / limit)).min(bar_rect.right() - cursor_x);
+            if w > 0.5 {
+                let seg = egui::Rect::from_min_size(egui::pos2(cursor_x, bar_rect.top()), Vec2::new(w, bar_rect.height()));
+                p.rect_filled(seg, 2.0, *col);
+                cursor_x += w;
+            }
+        }
+        // 75% auto-compact threshold line
+        let thresh_x = bar_rect.left() + bar_rect.width() * 0.75;
+        p.line_segment(
+            [egui::pos2(thresh_x, bar_rect.top() - 2.0), egui::pos2(thresh_x, bar_rect.bottom() + 2.0)],
+            Stroke::new(1.5, YELLOW),
+        );
+        p.text(
+            egui::pos2(thresh_x, bar_rect.bottom() + 3.0),
+            Align2::CENTER_TOP,
+            "75%",
+            egui::FontId::proportional(10.0),
+            YELLOW,
+        );
+
+        ui.add_space(10.0);
+        // Таблиця категорій
+        egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (label, tok, col) in &segments {
+                let p_cat = (*tok as f32 / limit) * 100.0;
+                ui.horizontal(|ui| {
+                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 4.0, *col);
+                    ui.label(RichText::new(*label).size(12.5).color(if *tok > 0 { TX } else { FAINT }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(faint(format!("{p_cat:4.1}%")));
+                        ui.label(RichText::new(fmt_tokens(*tok)).monospace().size(12.0).color(if *tok > 0 { DIM } else { FAINT }));
+                    });
+                });
+            }
+            ui.separator();
+            let p_free = (bd.free as f32 / limit) * 100.0;
+            ui.horizontal(|ui| {
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 4.0, col_free);
+                ui.label(RichText::new(l!("Free", "Вільно")).size(12.5).color(DIM));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(faint(format!("{p_free:4.1}%")));
+                    ui.label(RichText::new(fmt_tokens(bd.free)).monospace().size(12.0).color(GREEN));
+                });
+            });
+        });
+
+        // Топ-5 найважчих елементів
+        if !bd.top_items.is_empty() {
+            ui.add_space(8.0);
+            ui.label(bold(l!("Top-5 heaviest items", "Топ-5 найважчих елементів"), 12.5));
+            ui.add_space(3.0);
+            egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for item in &bd.top_items {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(item.category).monospace().size(10.5).color(BLUE));
+                        ui.label(RichText::new(short(&item.label, 52)).size(12.0).color(TX));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(fmt_tokens(item.tokens)).monospace().size(11.5).color(DIM));
+                        });
+                    });
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if primary(ui, l!("⚡ Compact (/compact)", "⚡ Стиснути (/compact)")).clicked() {
+                    do_compact = true;
+                }
+                if chip(ui, l!("🧹 Mask old tool outputs", "🧹 Замаскувати старі виводи тулів"), false).clicked() {
+                    do_mask = true;
+                }
+            });
+        });
+    });
+
+    if do_mask {
+        let n = crate::agent::mask_tool_outputs_now(&mut app.active_mut().history, 6);
+        app.save_active();
+        app.toast(lf!("Masked {n} old tool outputs", "Замасковано {n} старих виводів тулів"));
+    }
+    if do_compact {
+        app.ui.context_modal = false;
+        app.start(Job::Compact, ctx);
+    } else if close {
+        app.ui.context_modal = false;
     }
 }
 
