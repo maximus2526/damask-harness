@@ -2,7 +2,7 @@
 
 **English** · [Українська](README.uk.md)
 
-**A coding agent that runs entirely on your own computer.** Describe a task in plain words. Damask reads your project, runs commands, edits files and checks the result. No cloud, no subscription, and your code never leaves your machine: the model runs locally.
+**A coding agent that runs on your own computer.** Describe a task in plain words. Damask reads your project, runs commands, edits files and checks the result. With a local model there is no cloud and no subscription, and your code stays on your machine. Cloud APIs are optional: you add them yourself if you want them.
 
 It works best with **[Damask Engine](https://github.com/maximus2526/Damask)**, an engine that runs Qwen4‑35B on an ordinary 12 GB graphics card at 134–159 tokens per second. Ollama, LM Studio, llama.cpp, vLLM, PolyStrata and any other OpenAI-compatible server work too.
 
@@ -50,12 +50,19 @@ Damask shows which files it read and what it changed. Under every answer you see
 | `bash` | Runs any command in the project folder (build, tests, git, scripts). Has a timeout and can be stopped at any moment |
 | `read` | Reads a file, or a range of lines in a large one |
 | `write` | Creates or overwrites a file |
-| `edit` | Replaces a fragment of a file, even when indentation differs. `edits=[…]` applies several changes at once: all or nothing |
+| `edit` | Replaces a fragment of a file, even when indentation differs |
+| `multi_edit` | Applies several replacements to one file at once: all or nothing |
 | `ls` | Lists a folder, optionally recursively |
-| `grep` | Searches the code by pattern, by file extension, case-insensitive if needed |
+| `grep` | Searches the code by pattern, by file extension or glob, case-insensitive if needed |
+| `glob` | Finds files by name pattern (`*`, `?`, `**`) |
 | `todo` | Keeps the task plan, shown in the Plan panel |
-| `fetch` | Downloads a web page (off by default, turn it on in Settings) |
-| MCP | Any external tools via MCP servers (stdio). Connected once, kept alive between requests |
+| `subagent` | Hands a read-only search of the code to a child agent with its own context and gets back only a short summary, so the main context stays small |
+| `screenshot`, `show_image` | Takes a screenshot of the screen or a window, or shows a local image in the chat |
+| `web_search` | Searches the web through DuckDuckGo and returns a few short results (off by default) |
+| `fetch` | Downloads a web page as clean Markdown (off by default) |
+| MCP | Any external tools via MCP servers, over stdio or Streamable HTTP. Connected once, kept alive between requests |
+
+`bash` runs through `cmd` by default; the model can ask for PowerShell instead. The two web tools are turned on together in Settings.
 
 Small local models often get tool calls wrong. Damask understands calls written as text (`<tool_call>`), broken JSON, and other tool and argument names (`read_file`, `file_path`, `old_string`…).
 
@@ -65,6 +72,14 @@ Small local models often get tool calls wrong. Damask understands calls written 
 - **Flexible plan.** Steps can be added, edited (double-click), reordered and ticked off. The plan also works in a normal chat, without autonomous mode.
 - **Timed mode.** After the plan is done, the agent keeps improving the result until the time you gave it runs out.
 - **Taskbar notification.** If the window is in the background when a long job finishes, its taskbar button flashes.
+
+### Orchestra: several agents on one task
+
+Open it with `/orchestra` or from the command palette. It works in three steps:
+
+1. **Team.** Pick an orchestrator model and workers. Each worker has a role (coder, researcher, verifier or reviewer) and can use its own server and model, local or cloud.
+2. **Plan.** The orchestrator splits the goal into tasks that depend on each other.
+3. **Run.** Tasks that don't depend on each other run in parallel, wave by wave. Each worker can get its own git worktree, so workers don't overwrite each other's files. A finished task can be verified automatically and retried if the check fails. At the end the orchestrator writes a summary.
 
 ### Safety and control
 
@@ -76,21 +91,44 @@ Small local models often get tool calls wrong. Damask understands calls written 
 
 - **Message queue.** You can keep typing while the agent works. New messages appear in the chat and are sent together as soon as it is free.
 - **Mention files with `@`.** Type `@` and pick a file: its content is added to the request.
-- **Images.** Attach screenshots (📎 or drag and drop) if the model supports vision.
+- **Images.** Attach screenshots (📎, drag and drop, or paste with Ctrl+V) if the model supports vision.
 - **Thinking level** (none, low, medium, high) for models that can reason, and a collapsible view of their reasoning.
 - **Edit and regenerate.** Edit your message and send it again, or regenerate the last answer.
 - **Sessions like in chat apps:** history grouped by day, auto-naming from the first request, search, rename, export to Markdown.
+- **Search in the chat** with Ctrl+F.
+- **Fork a session** with `/fork`: you get a copy of the conversation and can try another direction without losing the first one.
+- **See what changed** with `/diff`: the project's git diff opens in a window.
+- **Context inspector** (`/context`): shows what fills the context window: system prompt, project rules, tools, MCP tools, messages, tool outputs and images.
 
 ### Project context
 
 - `AGENTS.md` or `CLAUDE.md` in the project root (build commands, rules) is read automatically.
 - Skills: `.damask/skills/<name>/SKILL.md`.
 - Custom commands: `.damask/commands/<name>.md` (or `%APPDATA%\Damask Harness\commands`) becomes `/<name>`. Arguments go into `$ARGUMENTS` and `$1…$9`.
-- Small context footprint: a ~900-token first request (system prompt + tool definitions), against ~1,300 for Pi and ~7,100 for OpenCode on the same task ([how it was measured](docs/CONTEXT.md)). At 75% of the context window, old tool outputs are masked first; a summary is made only when needed.
+- Hooks: `.damask/hooks.json` runs your own commands before or after a tool call (details below).
+- Small context footprint. In v1.0 the first request (system prompt + tool definitions) was ~900 tokens, against ~1,300 for Pi and ~7,100 for OpenCode on the same task ([how it was measured](docs/CONTEXT.md)). Later versions added tools, so the number is now higher; it has not been measured again. The context inspector shows the current split. At 75% of the context window, old tool outputs are masked first; a summary is made only when needed.
+
+### Hooks
+
+```json
+{
+  "pre_tool":  [{ "tool": "bash",  "command": "python scripts/check_cmd.py" }],
+  "post_tool": [{ "tool": "write", "command": "cargo fmt -- {path}" }]
+}
+```
+
+- `tool` is a tool name, or `*` for every tool. `{tool}`, `{path}` and `{cwd}` are replaced with the tool name, the file the call is about, and the project folder.
+- **`pre_tool`** runs just before the tool. If the command exits with an error, the tool call is blocked and the model sees the command's output.
+- **`post_tool`** runs after a successful `write`, `edit`, `multi_edit` or `bash`. Its output is added to the tool result, so the model sees, for example, linter messages.
+- A hook has 120 seconds; after that, or when you press Stop, it is killed.
+- **You are asked before hooks run** in a project for the first time, even in Auto mode, and again whenever `hooks.json` changes. So a cloned repository can't run commands on your PC without you seeing them.
+- Commands run through `cmd`. Use `{path}`, not `%DAMASK_PATH%`, and avoid `!` in the command.
 
 ### Models and your PC
 
 - **Model manager:** installs Damask Engine and downloads the Qwen4 variants it supports, from the engine's own `models.json` list. Resumes after a dropped connection.
+- **Context presets for Damask Engine:** 64k, 128k and 256k.
+- **Cloud providers (optional):** presets for OpenCode Go, OpenRouter, OpenAI, DeepSeek, Google Gemini, Groq and xAI, next to the local ones. Add your API key in **Settings → Connection** and switch between providers in one click.
 - **Auto-connect:** finds local servers on the usual ports at startup. Switching server or model is one click on the status button in the top bar.
 - **Monitoring:** CPU, RAM, GPU, VRAM and disk through NVML, without extra processes. Start and stop local models with your own scripts. Damask won't start a model when the GPU is busy.
 - **Shared port:** if two engines are set to the same port, only the one that actually listens on it shows as online.
@@ -114,6 +152,8 @@ An anvil with lively eyes. It follows your cursor, blinks now and then, and its 
 | Esc | close a window or stop the agent |
 | Ctrl+K | command palette |
 | Ctrl+T | new session |
+| Ctrl+F | search in the chat |
+| Ctrl+V | paste an image from the clipboard |
 | Ctrl+, | settings |
 
 ## Slash commands
@@ -123,6 +163,10 @@ An anvil with lively eyes. It follows your cursor, blinks now and then, and its 
 | `/undo` | rewind the last change |
 | `/retry` | regenerate the last answer |
 | `/compact` | compress the context now |
+| `/context` | open the context inspector |
+| `/orchestra` | open the multi-agent Orchestra |
+| `/diff [file]` | show the project's git diff |
+| `/fork` | copy the session into a new one |
 | `/clear` | clear the session history |
 | `/model <name>` | switch the model |
 | `/think none\|low\|medium\|high` | thinking level |
@@ -139,10 +183,13 @@ An anvil with lively eyes. It follows your cursor, blinks now and then, and its 
 Damask Engine needs an NVIDIA card with 12 GB of VRAM and 24–32 GB of RAM. Smaller models through Ollama or LM Studio also run on weaker PCs.
 
 **Does my code go anywhere?**
-No. Everything runs on your computer. The internet is only needed to download models, and for `fetch` if you turn it on.
+With a local model, no: everything runs on your computer, and the internet is only needed to download models. Two things send data out, and both are off until you turn them on: a cloud provider (your requests, with the code the agent reads, go to that provider) and the web tools. `web_search` sends the search query to DuckDuckGo. `fetch` contacts the page's own site; when a public page comes back empty or blocked, its address is also sent to the `r.jina.ai` reader service. Addresses on your own machine or local network are never sent there.
 
 **Where are settings and history stored?**
 In `%APPDATA%\Damask Harness\`: `config.json` and `sessions\<id>.json`. Set `DAMASK_HOME` for a portable setup. Saving is atomic. A damaged file is never silently overwritten: a `*.bak-<time>` copy is kept and a warning is shown.
+
+**Where are API keys stored?**
+In `config.json` in the data folder, as plain text, without encryption. Session files and Markdown exports don't contain keys. Keep that in mind before you share or back up the folder.
 
 **How do I give the agent project rules?**
 Put an `AGENTS.md` (or `CLAUDE.md`) file with build commands and rules in the project root. Damask reads it automatically.
@@ -168,6 +215,8 @@ Code layout:
 | `src/agent.rs` | agent loop, plan, context compression |
 | `src/openai.rs` | streaming model responses |
 | `src/tools.rs`, `src/mcp.rs` | agent tools and MCP |
+| `src/orchestra.rs` | multi-agent Orchestra |
+| `src/project.rs` | project context: rules, skills, commands, hooks |
 | `src/models.rs` | model manager and downloads |
 | `src/discover.rs`, `src/backends.rs` | finding and controlling servers |
 | `src/sysmon.rs` | PC monitoring |

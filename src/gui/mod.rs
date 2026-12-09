@@ -1318,6 +1318,26 @@ impl DamaskApp {
         // запізнілі відповіді попередніх перевірок/автопошуку не мають перебити цей вибір
         self.models_rx = None;
         self.auto_connect_pending = false;
+        // ключ належить своєму серверу: не слати хмарний ключ на знайдений локальний сервер
+        let same = |x: &str, y: &str| x.trim().trim_end_matches('/').eq_ignore_ascii_case(y.trim().trim_end_matches('/'));
+        if !same(&self.cfg.api.base_url, &f.base) {
+            let (old_base, old_key) = (self.cfg.api.base_url.clone(), self.cfg.api.api_key.clone());
+            if !old_key.trim().is_empty() {
+                // зберегти старий ключ у його провайдері, щоб не загубити
+                match self.cfg.providers.iter_mut().find(|p| same(&p.base_url, &old_base)) {
+                    Some(p) => p.api_key = old_key,
+                    None => self.cfg.providers.push(config::ProviderProfile {
+                        name: old_base.clone(),
+                        base_url: old_base,
+                        api_key: old_key,
+                        model: self.active().model.clone(),
+                        ctx_tokens: self.cfg.api.ctx_tokens,
+                        curated_models: Vec::new(),
+                    }),
+                }
+            }
+            self.cfg.api.api_key = self.cfg.providers.iter().find(|p| same(&p.base_url, &f.base)).map(|p| p.api_key.clone()).unwrap_or_default();
+        }
         self.cfg.api.base_url = f.base.clone();
         let cur = self.active().model.clone();
         let m = model.or_else(|| discover::pick_model(&f, &cur));

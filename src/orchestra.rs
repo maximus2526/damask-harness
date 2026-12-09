@@ -371,9 +371,8 @@ fn orchestrator_api(cfg: &Config, orch: &OrchestraConfig) -> (ApiSettings, Strin
     if !orch.orchestrator_base_url.trim().is_empty() {
         api.base_url = orch.orchestrator_base_url.trim().to_string();
         api.api_key = orch.orchestrator_api_key.clone();
-    } else if !orch.orchestrator_api_key.trim().is_empty() {
-        api.api_key = orch.orchestrator_api_key.clone();
     }
+    // ключ без власної адреси ігнорується: його не можна слати на основний сервер (це може бути інший провайдер)
     if orch.orchestrator_ctx > 0 {
         api.ctx_tokens = orch.orchestrator_ctx;
     }
@@ -775,8 +774,6 @@ fn worker_config(cfg: &Config, worker: &OrchestraWorker) -> (Config, String) {
     if !worker.base_url.trim().is_empty() {
         wcfg.api.base_url = worker.base_url.trim().to_string();
         wcfg.api.api_key = worker.api_key.clone();
-    } else if !worker.api_key.trim().is_empty() {
-        wcfg.api.api_key = worker.api_key.clone();
     }
     if worker.ctx_tokens > 0 {
         wcfg.api.ctx_tokens = worker.ctx_tokens;
@@ -857,8 +854,11 @@ fn run_single_task(
         AgentEvent::Error(e) => {
             let _ = tx.send(OrchEvent::WorkerLog { id: task_id.clone(), line: format!("ERROR: {e}") });
         }
-        AgentEvent::Ask { reply, .. } => {
-            let _ = reply.send(Approval::Always);
+        // Воркер працює без людини. Запит дозволу тут виникає лише для примусових випадків
+        // (небезпечна команда, bash у ролі «лише читання») — їх ніхто не бачить, тож відмовляємо.
+        AgentEvent::Ask { tool, detail, reply } => {
+            let _ = tx.send(OrchEvent::WorkerLog { id: task_id.clone(), line: format!("⛔ denied {tool}: {}", truncate_line(&detail, 100)) });
+            let _ = reply.send(Approval::No);
         }
         _ => {}
     };
