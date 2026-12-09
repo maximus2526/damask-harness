@@ -355,11 +355,11 @@ pub fn is_dangerous_bash(cmd: &str) -> Option<&'static str> {
     None
 }
 
+/// Маркер `[MEDIA:шлях]` — лише на першому рядку виводу (так його пишуть read/screenshot/show_image).
+/// Наступні рядки можуть містити текст від моделі (напр. шлях з `\n` у повідомленні про помилку).
 fn extract_media_url(out: &str) -> Option<String> {
-    out.lines()
-        .find_map(|l| l.strip_prefix("[MEDIA:"))
-        .and_then(|rest| rest.split(']').next())
-        .and_then(openai::image_data_url)
+    let first = out.lines().next()?.strip_prefix("[MEDIA:")?;
+    first.rfind(']').map(|i| &first[..i]).and_then(openai::image_data_url)
 }
 
 /// Агент одного запуску.
@@ -381,7 +381,110 @@ pub struct Agent<'a> {
     pub checkpoints: Option<PathBuf>,
     cp_dir: Option<PathBuf>,
     pub hooks: crate::project::HooksConfig,
+    /// Файл довіри до хуків (None — `project::hooks_trust_file()`, обчислюється лише коли хуки є).
+    pub hooks_trust_store: Option<PathBuf>,
+    /// Рішення щодо хуків у цьому запуску (None — ще не питали).
+    hooks_ok: Option<bool>,
     pub depth: u8,
+}
+
+/// Найдовше очікування одного хука; далі процес (з дочірніми) вбивається.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
+/// Найбільший вивід хука, що потрапляє моделі.
+const HOOK_OUTPUT_CAP: usize = 2000;
+
+/// Підставити плейсхолдери хука. Значення від моделі ({path}) не вставляються в командний рядок:
+/// туди йде посилання на змінну середовища з відкладеним розгортанням (cmd `/V:ON`, `!VAR!`),
+/// яке відбувається після розбору рядка, тож `&`, `|`, `"` чи `%` у шляху не стають командою.
+fn hook_command_line(template: &str, vars: &[(&str, &str, &str)]) -> String {
+    let mut cmd = template.to_string();
+    for (ph, var, value) in vars {
+        // порожня змінна в cmd лишається буквальним `!VAR!` — порожнє значення безпечне й так
+        let r = if value.is_empty() {
+            String::new()
+        } else if cfg!(windows) {
+            format!("!{var}!")
+        } else {
+            format!("${{{var}}}")
+        };
+        cmd = cmd.replace(ph, &r);
+    }
+    cmd
+}
+
+/// Запустити команду хука з таймаутом і скасуванням. Ok((успіх, вивід)) або Err(причина).
+fn run_hook_process(cmd: &str, cwd: &std::path::Path, env: &[(&str, &str, &str)], cancel: &AtomicBool) -> Result<(bool, String), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/D").arg("/V:ON").arg("/S").arg("/C").raw_arg(format!("\"{cmd}\"")).creation_flags(tools::CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (_, var, value) in env {
+        c.env(var, value);
+    }
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(1 << 20).read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if cancel.load(Ordering::Relaxed) || start.elapsed() > HOOK_TIMEOUT {
+            tools::kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if cancel.load(Ordering::Relaxed) {
+                "cancelled by user".into()
+            } else {
+                format!("timed out after {}s, killed", HOOK_TIMEOUT.as_secs())
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // онук, що тримає пайп, не має заблокувати агента: читачів не чекаємо, якщо вони не закінчили
+    let grab = |h: std::thread::JoinHandle<Vec<u8>>| {
+        let t = Instant::now();
+        while !h.is_finished() && t.elapsed() < Duration::from_millis(1500) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if h.is_finished() { h.join().unwrap_or_default() } else { Vec::new() }
+    };
+    let stdout = tools::decode_console(&grab(out));
+    let stderr = tools::decode_console(&grab(err));
+    let mut combined = stdout.trim().to_string();
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr.trim());
+    }
+    if combined.len() > HOOK_OUTPUT_CAP {
+        combined = format!("{}…[hook output truncated]", &combined[..floor(&combined, HOOK_OUTPUT_CAP)]);
+    }
+    Ok((status.success(), combined))
 }
 
 impl<'a> Agent<'a> {
@@ -401,6 +504,8 @@ impl<'a> Agent<'a> {
             checkpoints: None,
             cp_dir: None,
             hooks: Default::default(),
+            hooks_trust_store: None,
+            hooks_ok: None,
             depth: 0,
         }
     }
@@ -703,8 +808,8 @@ impl<'a> Agent<'a> {
             if (tools::needs_approval(&call.name) || force) && !self.approve(&call.name, &detail, force) {
                 return "DENIED: the user rejected this action. Ask or choose another way.".into();
             }
-            if let Err(blocked) = self.run_hooks(&self.hooks.pre_tool, &call.name, &args) {
-                return blocked;
+            if let Err(e) = self.run_hooks(false, &call.name, &args) {
+                return format!("BLOCKED BY HOOK {e}");
             }
             let ctx = ToolCtx { cwd: &self.cwd, cancel: self.cancel, snap: self.cp_dir.as_deref() };
             let mut out = tools::run(&call.name, &args, &ctx);
@@ -713,9 +818,10 @@ impl<'a> Agent<'a> {
                 && !out.starts_with("DENIED")
                 && !out.starts_with("BLOCKED")
             {
-                match self.run_hooks(&self.hooks.post_tool, &call.name, &args) {
+                // дія вже виконана: збій post-хука — інформація для моделі, а не блокування
+                match self.run_hooks(true, &call.name, &args) {
                     Ok(h) if !h.is_empty() => out.push_str(&format!("\n[hook]: {h}")),
-                    Err(e) => out.push_str(&format!("\n[hook]: {e}")),
+                    Err(e) => out.push_str(&format!("\n[hook failed] {e}")),
                     Ok(_) => {}
                 }
             }
@@ -730,8 +836,8 @@ impl<'a> Agent<'a> {
                 if !self.approve(&call.name, &detail, false) {
                     return "DENIED: the user rejected this action.".into();
                 }
-                if let Err(blocked) = self.run_hooks(&self.hooks.pre_tool, &call.name, &args) {
-                    return blocked;
+                if let Err(e) = self.run_hooks(false, &call.name, &args) {
+                    return format!("BLOCKED BY HOOK {e}");
                 }
                 if let Some(out) = pool.lock().ok().and_then(|mut p| p.call_with(&call.name, args, Some(self.cancel))) {
                     return out;
@@ -741,65 +847,62 @@ impl<'a> Agent<'a> {
         format!("ERROR: unknown tool '{}'", call.name)
     }
 
-    fn run_hooks(&self, rules: &[crate::project::HookRule], tool: &str, args: &Value) -> Result<String, String> {
+    /// Хуки з `.damask/hooks.json` (pre_tool, якщо `post == false`). Ok — вивід успішних хуків;
+    /// Err — «(команда): вивід» першого хука, що впав (ненульовий код, таймаут, скасування).
+    fn run_hooks(&mut self, post: bool, tool: &str, args: &Value) -> Result<String, String> {
+        let rules: Vec<crate::project::HookRule> = if post { &self.hooks.post_tool } else { &self.hooks.pre_tool }
+            .iter()
+            .filter(|r| r.tool == "*" || r.tool == tool)
+            .cloned()
+            .collect();
+        if rules.is_empty() || !self.hooks_allowed() {
+            return Ok(String::new());
+        }
         let path = args
             .get("path")
             .or_else(|| args.get("file_path"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let cwd_str = self.cwd.display().to_string();
+        let vars = [("{tool}", "DAMASK_TOOL", tool), ("{path}", "DAMASK_PATH", path), ("{cwd}", "DAMASK_CWD", cwd_str.as_str())];
         let mut outputs = Vec::new();
         for rule in rules {
-            if rule.tool != "*" && rule.tool != tool {
-                continue;
-            }
-            let cmd = rule
-                .command
-                .replace("{tool}", tool)
-                .replace("{path}", path)
-                .replace("{cwd}", &cwd_str);
-            #[cfg(windows)]
-            let output = {
-                use std::os::windows::process::CommandExt;
-                let mut c = std::process::Command::new("cmd");
-                c.arg("/D")
-                    .arg("/S")
-                    .arg("/C")
-                    .raw_arg(format!("\"{cmd}\""))
-                    .current_dir(&self.cwd)
-                    .creation_flags(0x0800_0000);
-                c.output()
-            };
-            #[cfg(not(windows))]
-            let output = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&cmd)
-                .current_dir(&self.cwd)
-                .output();
-            let output = match output {
-                Ok(o) => o,
-                Err(e) => return Err(format!("BLOCKED BY HOOK ({}): {e}", rule.command)),
-            };
-            let stdout = tools::decode_console(&output.stdout);
-            let stderr = tools::decode_console(&output.stderr);
-            let mut combined = String::new();
-            if !stdout.trim().is_empty() {
-                combined.push_str(stdout.trim());
-            }
-            if !stderr.trim().is_empty() {
-                if !combined.is_empty() {
-                    combined.push('\n');
-                }
-                combined.push_str(stderr.trim());
-            }
-            if !output.status.success() {
-                return Err(format!("BLOCKED BY HOOK ({}): {}", rule.command, combined));
-            }
-            if !combined.is_empty() {
-                outputs.push(combined);
+            let cmd = hook_command_line(&rule.command, &vars);
+            match run_hook_process(&cmd, &self.cwd, &vars, self.cancel) {
+                Ok((true, out)) if out.is_empty() => {}
+                Ok((true, out)) => outputs.push(out),
+                Ok((false, out)) => return Err(format!("({}): {out}", rule.command)),
+                Err(e) => return Err(format!("({}): {e}", rule.command)),
             }
         }
         Ok(outputs.join("\n"))
+    }
+
+    /// Хуки — довільні команди з репозиторію: перед першим запуском користувач має їх схвалити
+    /// (навіть у режимі Auto). Схвалення запам'ятовується для цієї теки і саме цього вмісту hooks.json.
+    fn hooks_allowed(&mut self) -> bool {
+        if let Some(ok) = self.hooks_ok {
+            return ok;
+        }
+        let store = self.hooks_trust_store.clone().unwrap_or_else(crate::project::hooks_trust_file);
+        let ok = crate::project::hooks_trusted(&store, &self.cwd, &self.hooks) || {
+            let mut detail = String::from(l!(
+                "This project's .damask/hooks.json wants to run shell commands around tool calls:",
+                "Файл .damask/hooks.json цього проєкту хоче запускати команди навколо викликів тулів:"
+            ));
+            for (kind, rules) in [("pre_tool", &self.hooks.pre_tool), ("post_tool", &self.hooks.post_tool)] {
+                for r in rules {
+                    detail.push_str(&format!("\n{kind} [{}]: {}", r.tool, r.command));
+                }
+            }
+            let yes = matches!(self.ask_user("hooks", &detail), Some(Approval::Yes | Approval::Always));
+            if yes {
+                let _ = crate::project::trust_hooks(&store, &self.cwd, &self.hooks);
+            }
+            yes
+        };
+        self.hooks_ok = Some(ok);
+        ok
     }
 
     fn run_subagent(&mut self, args: &Value) -> String {
@@ -819,6 +922,8 @@ impl<'a> Agent<'a> {
         let preview: String = task.chars().take(60).collect();
         self.emit(AgentEvent::Status(format!("🔎 subagent: {preview}")));
 
+        // дочірній агент не має GUI для запитів: довіру до хуків вирішує батько
+        let child_hooks = if !self.hooks.pre_tool.is_empty() && self.hooks_allowed() { self.hooks.clone() } else { Default::default() };
         let mut sub_cfg = self.cfg.clone();
         sub_cfg.max_steps = self.cfg.max_steps.min(8);
         let mut sub_on = |_e: AgentEvent| {};
@@ -826,8 +931,10 @@ impl<'a> Agent<'a> {
         child.depth = 1;
         child.plan_only = true;
         child.checkpoints = None;
-        child.mcp = self.mcp;
-        child.hooks = self.hooks.clone();
+        // MCP у режимі планування однаково заборонені — не витрачаємо контекст дитини на їхні схеми
+        child.mcp = None;
+        child.hooks = child_hooks;
+        child.hooks_ok = Some(true);
 
         let mut sub_hist = vec![Message::system(
             "You are an isolated read-only explorer subagent on Windows. Inspect files using glob/grep/read/ls and return a concise factual summary with file paths and symbols. Do not modify files.",
@@ -868,21 +975,28 @@ impl<'a> Agent<'a> {
         if (self.cfg.permission == Permission::Auto && !force) || self.always {
             return true;
         }
+        match self.ask_user(tool, detail) {
+            Some(Approval::Yes) => true,
+            Some(Approval::Always) => {
+                self.always = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Спитати користувача; None — скасовано або GUI не відповідає.
+    fn ask_user(&mut self, tool: &str, detail: &str) -> Option<Approval> {
         let (tx, rx) = mpsc::channel();
         self.emit(AgentEvent::Ask { tool: tool.into(), detail: detail.into(), reply: tx });
         loop {
             if self.cancelled() {
-                return false;
+                return None;
             }
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(Approval::Yes) => return true,
-                Ok(Approval::Always) => {
-                    self.always = true;
-                    return true;
-                }
-                Ok(Approval::No) => return false,
+                Ok(a) => return Some(a),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             }
         }
     }
@@ -1886,8 +2000,16 @@ mod tests {
             ChatResult::text("done"),
         ]);
         let cancel = AtomicBool::new(false);
-        let mut on = |_e: AgentEvent| {};
+        let mut asked = Vec::new();
+        let mut on = |e: AgentEvent| {
+            if let AgentEvent::Ask { tool, reply, .. } = e {
+                asked.push(tool);
+                reply.send(Approval::Yes).unwrap();
+            }
+        };
+        let store = dir.join("_trust").join("trusted_hooks.json");
         let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        a.hooks_trust_store = Some(store.clone());
         a.hooks = crate::project::HooksConfig {
             pre_tool: vec![crate::project::HookRule {
                 tool: "write".into(),
@@ -1902,14 +2024,180 @@ mod tests {
                 command: "echo hook_ran:{tool}:{path}".into(),
             }],
         };
+        let hooks = a.hooks.clone();
         let mut h = Vec::new();
         a.run_turn(&mut h, "run", &[], false).unwrap();
         drop(a);
+        assert_eq!(asked, vec!["hooks".to_string()], "хуки схвалюються один раз, навіть у режимі Auto");
+        assert!(crate::project::hooks_trusted(&store, &dir, &hooks), "схвалення запам'ятовано");
         assert!(!dir.join("blocked.txt").exists());
         assert!(dir.join("allowed.txt").exists());
         let tools: Vec<String> = h.iter().filter(|m| m.role == "tool").map(|m| m.content.as_text()).collect();
         assert!(tools[0].starts_with("BLOCKED BY HOOK"), "{:?}", tools[0]);
         assert!(tools[1].contains("\n[hook]: hook_ran:write:allowed.txt"), "{:?}", tools[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn trusted(a: &mut Agent, dir: &std::path::Path, hooks: crate::project::HooksConfig) {
+        let store = dir.join("_trust.json");
+        crate::project::trust_hooks(&store, dir, &hooks).unwrap();
+        a.hooks_trust_store = Some(store);
+        a.hooks = hooks;
+    }
+
+    fn rule(tool: &str, command: &str) -> crate::project::HookRule {
+        crate::project::HookRule { tool: tool.into(), command: command.into() }
+    }
+
+    #[test]
+    fn hook_path_from_model_is_not_a_command() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_hook_inject");
+        // `&`, `%VAR%`, `$VAR` у шляху — легальне ім'я файлу, але не команда й не розгортання
+        let name = "a&b%PATH%$HOME.txt";
+        let evil = if cfg!(windows) { "x.txt & echo pwned> pwned.txt" } else { "x.txt; echo pwned > pwned.txt" };
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("e", "write", &serde_json::to_string(&json!({"path": evil, "content": "c"})).unwrap())]),
+            ChatResult::tools(vec![call("w", "write", &serde_json::to_string(&json!({"path": name, "content": "c"})).unwrap())]),
+            ChatResult::text("done"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        trusted(&mut a, &dir, crate::project::HooksConfig { pre_tool: vec![rule("write", "echo {path}")], post_tool: vec![rule("write", "echo [{path}]")] });
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "run", &[], false).unwrap();
+        drop(a);
+        assert!(!dir.join("pwned.txt").exists(), "шлях від моделі виконано як команду");
+        let tools: Vec<String> = h.iter().filter(|m| m.role == "tool").map(|m| m.content.as_text()).collect();
+        assert!(tools[1].contains(&format!("\n[hook]: [{name}]")), "{:?}", tools[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn untrusted_hooks_ask_once_and_are_skipped_when_declined() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_hook_untrusted");
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("w1", "write", r#"{"path":"a.txt","content":"1"}"#)]),
+            ChatResult::tools(vec![call("w2", "write", r#"{"path":"b.txt","content":"2"}"#)]),
+            ChatResult::text("done"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut asked = Vec::new();
+        let mut on = |e: AgentEvent| {
+            if let AgentEvent::Ask { tool, detail, reply } = e {
+                asked.push((tool, detail));
+                reply.send(Approval::No).unwrap();
+            }
+        };
+        let store = dir.join("_trust.json");
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        a.hooks_trust_store = Some(store.clone());
+        a.hooks = crate::project::HooksConfig { pre_tool: vec![rule("*", "echo made> hook_ran.txt")], post_tool: vec![] };
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "run", &[], false).unwrap();
+        drop(a);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "hooks");
+        assert!(asked[0].1.contains("echo made> hook_ran.txt"), "користувач бачить команди: {}", asked[0].1);
+        assert!(!dir.join("hook_ran.txt").exists(), "відхилені хуки не запускаються");
+        assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists(), "тули працюють без хуків");
+        assert!(!store.exists(), "відмова не запам'ятовується як довіра");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hook_is_killed_on_cancel_and_blocks_tool() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_hook_cancel");
+        let chat = scripted(vec![]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let slow = if cfg!(windows) { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" };
+        trusted(&mut a, &dir, crate::project::HooksConfig { pre_tool: vec![rule("write", slow)], post_tool: vec![] });
+        let t0 = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            a.run_hooks(false, "write", &json!({"path": "x.txt"}))
+        });
+        drop(a);
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        assert!(r.as_ref().is_err_and(|e| e.contains("cancelled")), "{r:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_post_hook_is_reported_not_blocked() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_hook_postfail");
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("w", "write", r#"{"path":"a.txt","content":"1"}"#)]),
+            ChatResult::text("done"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        trusted(&mut a, &dir, crate::project::HooksConfig { pre_tool: vec![], post_tool: vec![rule("write", "echo lint failed&& exit 3")] });
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "run", &[], false).unwrap();
+        drop(a);
+        let out = h.iter().find(|m| m.role == "tool").unwrap().content.as_text();
+        assert!(dir.join("a.txt").exists());
+        assert!(!out.contains("BLOCKED") && out.contains("\n[hook failed] (echo lint failed&& exit 3): lint failed"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn subagent_runs_trusted_hooks_without_its_own_prompt() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_sub_hooks");
+        std::fs::write(dir.join("f.txt"), "data").unwrap();
+        let child_out = RefCell::new(String::new());
+        let chat = |msgs: &[Message], _t: Option<&[ToolDef]>, _on: &mut dyn FnMut(StreamEvent)| -> Result<ChatResult, String> {
+            let is_child = msgs.first().is_some_and(|m| m.content.as_text().contains("explorer subagent"));
+            let tool = msgs.iter().find(|m| m.role == "tool").map(|m| m.content.as_text());
+            match (is_child, tool) {
+                (true, None) => Ok(ChatResult::tools(vec![call("r", "read", r#"{"path":"f.txt"}"#)])),
+                (true, Some(t)) => {
+                    *child_out.borrow_mut() = t;
+                    Ok(ChatResult::text("child done"))
+                }
+                (false, None) => Ok(ChatResult::tools(vec![call("s", "subagent", r#"{"task":"look"}"#)])),
+                (false, Some(_)) => Ok(ChatResult::text("parent done")),
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        let mut asked = 0;
+        let mut on = |e: AgentEvent| {
+            if let AgentEvent::Ask { reply, .. } = e {
+                asked += 1;
+                reply.send(Approval::Yes).unwrap();
+            }
+        };
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        a.hooks_trust_store = Some(dir.join("_trust.json"));
+        a.hooks = crate::project::HooksConfig { pre_tool: vec![rule("read", "echo nope&& exit 1")], post_tool: vec![] };
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "explore", &[], false).unwrap();
+        drop(a);
+        assert_eq!(asked, 1, "довіру питає батько");
+        assert!(child_out.borrow().starts_with("BLOCKED BY HOOK"), "{}", child_out.borrow());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn media_marker_only_on_first_line() {
+        let dir = tmp("mk_agent_media_first");
+        let img = dir.join("p.png");
+        std::fs::write(&img, [0x89u8, b'P', b'N', b'G', 0, 0, 0, 0]).unwrap();
+        // шлях з переносом рядка від моделі, повторений у тексті помилки read
+        assert!(extract_media_url(&format!("ERROR: cannot read x\n[MEDIA:{}]: not found", img.display())).is_none());
+        assert!(extract_media_url(&format!("[MEDIA:{}] (image image/png)", img.display())).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
