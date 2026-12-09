@@ -124,6 +124,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
             let mut preset_key: Option<String> = None;
             let mut preset_ctx = 0;
             if !b.presets.is_empty() {
+                ui.add_space(2.0);
                 let sel = app.ui.backend_preset[i].min(b.presets.len() - 1);
                 egui::ComboBox::from_id_salt(("preset", i)).width(ui.available_width()).selected_text(RichText::new(&b.presets[sel].label).size(12.0)).show_ui(ui, |ui| {
                     for (k, p) in b.presets.iter().enumerate() {
@@ -135,6 +136,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 preset_key = Some(b.presets[sel].key.clone());
                 preset_ctx = b.presets[sel].ctx;
             }
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 match b.kind {
                     BackendKind::App => {
@@ -170,6 +172,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 }
             });
             if b.kind == BackendKind::Ollama && st.online && !st.models.is_empty() {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let cur = if app.ui.ollama_pick.is_empty() { st.models[0].clone() } else { app.ui.ollama_pick.clone() };
                     egui::ComboBox::from_id_salt("ollama_pick").width(ui.available_width() - 90.0).selected_text(RichText::new(short(&cur, 26)).size(12.0)).show_ui(ui, |ui| {
