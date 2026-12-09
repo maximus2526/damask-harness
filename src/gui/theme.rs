@@ -12,10 +12,10 @@ pub const LINE_SOFT: Color32 = Color32::from_rgb(0x1e, 0x24, 0x33);
 pub const TX: Color32 = Color32::from_rgb(0xeb, 0xee, 0xf5);
 pub const DIM: Color32 = Color32::from_rgb(0x93, 0x9c, 0xb2);
 pub const FAINT: Color32 = Color32::from_rgb(0x60, 0x68, 0x7c);
-/// Акцентний колір Damask: Electric Indigo.
-pub const ACC: Color32 = Color32::from_rgb(0x63, 0x66, 0xf1);
-pub const ACC_STROKE: Color32 = Color32::from_rgb(0x8b, 0x8f, 0xf9);
-pub const ACC_SOFT: Color32 = Color32::from_rgb(0x1c, 0x21, 0x40);
+/// Акцентний колір Damask: прохолодний платиновий графіт / Frosted Glass.
+pub const ACC: Color32 = Color32::from_rgb(0xa8, 0xb8, 0xd4);
+pub const ACC_STROKE: Color32 = Color32::from_rgba_premultiplied(58, 58, 58, 58);
+pub const ACC_SOFT: Color32 = Color32::from_rgb(0x21, 0x27, 0x36);
 pub const BLUE: Color32 = Color32::from_rgb(0x6e, 0xa8, 0xfe);
 pub const GREEN: Color32 = Color32::from_rgb(0x7f, 0xd8, 0x8f);
 pub const RED: Color32 = Color32::from_rgb(0xf2, 0x70, 0x8a);
@@ -88,7 +88,7 @@ pub fn setup(ctx: &egui::Context) {
     v.faint_bg_color = CARD2;
     v.code_bg_color = CODE_BG;
     v.hyperlink_color = BLUE;
-    v.selection.bg_fill = ACC.linear_multiply(0.32);
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(168, 184, 212, 65);
     v.selection.stroke = Stroke::new(1.0, ACC_HI);
     v.window_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 12.0), blur: 40.0, spread: 0.0, color: Color32::from_black_alpha(140) };
     v.popup_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(120) };
@@ -134,7 +134,7 @@ pub fn faint(s: impl Into<String>) -> RichText {
 
 pub const HOVER: Color32 = Color32::from_rgb(0x22, 0x28, 0x37);
 pub const HOVER2: Color32 = Color32::from_rgb(0x2a, 0x32, 0x45);
-pub const ACC_HI: Color32 = Color32::from_rgb(0x7c, 0x80, 0xf8);
+pub const ACC_HI: Color32 = Color32::from_rgb(0xd4, 0xde, 0xee);
 /// Стандартна висота всіх кнопок — ховер ніколи не змінює розмір.
 pub const BTN_H: f32 = 30.0;
 
@@ -184,39 +184,58 @@ fn paint_btn_ex(ui: &mut egui::Ui, text: RichText, fallback: Color32, fill: Opti
     resp
 }
 
-/// Сучасна акцентна кнопка (Electric Indigo зі світлою верхньою гранню та чіткою обводкою).
+/// Сучасна кнопка «Темне скло» у стилі Apple / Raycast: графіт, скляна грань, верхній блік і білий текст.
 pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let fg = Color32::from_rgb(0xfb, 0xfc, 0xff);
+    let fg = Color32::from_rgb(0xf6, 0xf8, 0xfc);
     let galley = egui::WidgetText::from(RichText::new(text).family(bold_family()).color(fg).size(13.0))
         .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
-    let h = 32.0;
-    let size = Vec2::new((galley.size().x + 28.0).max(h), h);
+    let h = 34.0;
+    let size = Vec2::new((galley.size().x + 30.0).max(h), h);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
         let hov = enabled && (resp.hovered() || resp.has_focus());
+        let pressed = enabled && resp.is_pointer_button_down_on();
+        let p = ui.painter();
+        if enabled {
+            p.rect_filled(rect.translate(Vec2::new(0.0, 2.5)), 11.0, Color32::from_black_alpha(65));
+            p.rect_filled(rect.translate(Vec2::new(0.0, 1.0)), 10.5, Color32::from_black_alpha(45));
+        }
         let bg = if !enabled {
             CARD2
+        } else if pressed {
+            Color32::from_rgba_unmultiplied(36, 41, 55, 242)
         } else if hov {
-            ACC_HI
+            Color32::from_rgba_unmultiplied(58, 66, 86, 246)
         } else {
-            ACC
+            Color32::from_rgba_unmultiplied(44, 50, 66, 238)
         };
-        let stroke = if enabled {
-            Stroke::new(1.0, ACC_STROKE)
-        } else {
-            Stroke::new(1.0, LINE)
-        };
-        let p = ui.painter();
-        p.rect(rect, 10.0, bg, stroke);
+        p.rect_filled(rect, 10.0, bg);
         if enabled {
-            // Тонкий верхній блік для об'єму без старого плоского вигляду
-            p.line_segment(
-                [egui::pos2(rect.left() + 8.0, rect.top() + 1.2), egui::pos2(rect.right() - 8.0, rect.top() + 1.2)],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, if hov { 75 } else { 50 })),
+            let mut top_half = rect.shrink(1.0);
+            top_half.set_bottom(rect.center().y);
+            p.rect_filled(
+                top_half,
+                Rounding { nw: 9.0, ne: 9.0, sw: 2.0, se: 2.0 },
+                Color32::from_rgba_unmultiplied(255, 255, 255, if pressed { 9 } else if hov { 24 } else { 15 }),
             );
         }
-        let text_pos = rect.center() - galley.size() / 2.0;
+        let border = if !enabled {
+            LINE
+        } else if hov {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 76)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 46)
+        };
+        p.rect_stroke(rect, 10.0, Stroke::new(1.0, border));
+        if enabled {
+            p.line_segment(
+                [egui::pos2(rect.left() + 10.0, rect.top() + 1.0), egui::pos2(rect.right() - 10.0, rect.top() + 1.0)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, if pressed { 60 } else if hov { 130 } else { 92 })),
+            );
+        }
+        let shift = if pressed { Vec2::new(0.0, 0.5) } else { Vec2::ZERO };
+        let text_pos = rect.center() - galley.size() / 2.0 + shift;
         p.galley(text_pos, galley, if enabled { fg } else { FAINT });
     }
     if resp.hovered() && ui.is_enabled() {
@@ -225,15 +244,19 @@ pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp
 }
 
-/// Вторинна кнопка-«чип».
+/// Вторинна кнопка-«чип» у стилі темного скла.
 pub fn chip(ui: &mut egui::Ui, text: impl Into<RichText>, active: bool) -> egui::Response {
     let rt: RichText = text.into();
     let (fill, stroke, col) = if active {
-        (ACC_SOFT, Color32::from_rgb(0x4f, 0x56, 0xa8), Color32::from_rgb(0xf0, 0xf2, 0xff))
+        (ACC_SOFT, ACC_STROKE, Color32::from_rgb(0xf4, 0xf6, 0xfc))
     } else {
-        (CARD2, LINE, DIM)
+        (
+            Color32::from_rgba_unmultiplied(27, 32, 44, 220),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            DIM,
+        )
     };
-    paint_btn(ui, rt.size(12.5), col, Some(fill), HOVER2, Stroke::new(1.0, stroke), 8.0, 0.0)
+    paint_btn(ui, rt.size(12.5), col, Some(fill), Color32::from_rgba_unmultiplied(44, 51, 68, 240), Stroke::new(1.0, stroke), 8.0, 0.0)
 }
 
 /// Пігулка клавіатурного скорочення (сучасний keycap badge).
@@ -398,6 +421,7 @@ pub fn spinner(ui: &mut egui::Ui) {
 }
 
 /// Кругла кнопка «надіслати»: намальована стрілка вгору; неактивна — приглушена.
+/// Кругла кнопка «надіслати» (темне скло): м'яка тінь, скляна обводка й біла стрілка.
 pub fn send_button(ui: &mut egui::Ui, ready: bool) -> egui::Response {
     let d = 34.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d), egui::Sense::click());
@@ -405,16 +429,24 @@ pub fn send_button(ui: &mut egui::Ui, ready: bool) -> egui::Response {
     let c = rect.center();
     let hov = resp.hovered();
     let (fill, fg) = if ready {
-        (if hov { ACC_HI } else { ACC }, Color32::WHITE)
+        (if hov { Color32::from_rgb(64, 73, 95) } else { Color32::from_rgb(48, 55, 72) }, Color32::WHITE)
     } else {
         (if hov { HOVER2 } else { CARD2 }, FAINT)
     };
     if ready {
-        p.circle_filled(c, d / 2.0 + 2.5, ACC.linear_multiply(if hov { 0.30 } else { 0.18 }));
+        p.circle_filled(c + Vec2::new(0.0, 2.0), d / 2.0, Color32::from_black_alpha(70));
     }
     p.circle_filled(c, d / 2.0, fill);
     if ready {
-        p.circle_stroke(c, d / 2.0 - 0.5, Stroke::new(1.0, ACC_STROKE));
+        p.circle_stroke(
+            c,
+            d / 2.0 - 0.5,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, if hov { 110 } else { 70 })),
+        );
+        p.line_segment(
+            [egui::pos2(c.x - 7.0, c.y - d / 2.0 + 1.5), egui::pos2(c.x + 7.0, c.y - d / 2.0 + 1.5)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, if hov { 100 } else { 70 })),
+        );
     } else {
         p.circle_stroke(c, d / 2.0 - 0.5, Stroke::new(1.0, LINE));
     }

@@ -1010,7 +1010,8 @@ fn plan_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 let (br, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
                 let p = ui.painter();
                 if ready {
-                    p.rect_filled(br, 7.0, if resp.hovered() { ACC_HI } else { ACC });
+                    let fill = if resp.hovered() { Color32::from_rgb(0x3e, 0x47, 0x5d) } else { Color32::from_rgb(0x30, 0x37, 0x48) };
+                    p.rect(br, 7.0, fill, Stroke::new(1.0, ACC_STROKE));
                 } else if resp.hovered() {
                     p.rect_filled(br, 7.0, HOVER);
                 }
