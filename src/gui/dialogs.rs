@@ -315,17 +315,17 @@ fn page_general(app: &mut DamaskApp, ui: &mut egui::Ui) {
                         ui.set_width(ui.available_width());
                         ui.set_min_height(84.0);
                         ui.horizontal(|ui| {
+                            ui.set_min_height(22.0);
                             ui.label(bold(title, 13.5));
                             if on {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::Frame::none()
-                                        .fill(Color32::from_rgb(0x1b, 0x2d, 0x24))
-                                        .stroke(Stroke::new(1.0, GREEN.linear_multiply(0.55)))
-                                        .rounding(99.0)
-                                        .inner_margin(Margin::symmetric(7.0, 1.0))
-                                        .show(ui, |ui| {
-                                            ui.label(RichText::new("✓").size(11.0).color(GREEN));
-                                        });
+                                    let (badge, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                    if ui.is_rect_visible(badge) {
+                                        let p = ui.painter();
+                                        p.circle_filled(badge.center(), 10.0, Color32::from_rgb(0x1b, 0x2d, 0x24));
+                                        p.circle_stroke(badge.center(), 9.5, Stroke::new(1.0, GREEN.linear_multiply(0.6)));
+                                        p.text(badge.center(), Align2::CENTER_CENTER, "✓", egui::FontId::proportional(11.5), GREEN);
+                                    }
                                 });
                             }
                         });
