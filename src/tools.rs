@@ -863,6 +863,7 @@ pub fn canonical_name(name: &str) -> &str {
         "screenshot" | "take_screenshot" | "capture_screen" => "screenshot",
         "show_image" | "display_image" | "send_image" => "show_image",
         "fetch" | "web_fetch" | "http_get" | "curl" => "fetch",
+        "web_search" | "search_web" | "websearch" | "ddg_search" => "web_search",
         "todo" | "todos" | "todo_write" | "todowrite" | "plan" | "update_plan" => "todo",
         _ => name,
     }
@@ -1527,40 +1528,257 @@ fn run_show_image(args: &Value, ctx: &ToolCtx) -> String {
     format!("[MEDIA:{}]\nShowing image in chat: {filename}", abs.display())
 }
 
-// --- fetch (опційно) ----------------------------------------------------
+// --- fetch & web_search (опційно) ---------------------------------------
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn url_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+pub fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(b[i]);
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_local_host(url: &str) -> bool {
+    let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = after_scheme.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    };
+    let h = host.to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h.starts_with("192.168.") || h.starts_with("10.")
+}
+
+fn read_response_body(resp: ureq::Response, url: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    if let Err(e) = resp.into_reader().take(2_000_000).read_to_end(&mut bytes) {
+        if bytes.is_empty() {
+            return Err(format!("ERROR: fetch {url}: {e}"));
+        }
+    }
+    Ok(bytes)
+}
+
+fn fetch_direct(url: &str) -> Result<String, (Option<u16>, String)> {
+    let resp = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .get(url)
+        .set("Accept", "text/markdown, text/plain;q=0.8, text/html;q=0.7")
+        .set("User-Agent", "damask-harness/1.1")
+        .call();
+    match resp {
+        Err(ureq::Error::Status(code, r)) => Err((
+            Some(code),
+            format!("ERROR: fetch {url}: HTTP {code} {}", r.status_text()),
+        )),
+        Err(e) => Err((None, format!("ERROR: fetch {url}: {e}"))),
+        Ok(r) => {
+            let ct = r.content_type().to_ascii_lowercase();
+            let is_raw = ct.contains("markdown") || ct.contains("plain") || ct.contains("json");
+            let bytes = read_response_body(r, url).map_err(|e| (None, e))?;
+            // не-UTF-8 сторінки й обрізання посеред символу не дають порожнього тексту
+            let body = String::from_utf8_lossy(&bytes);
+            if is_raw {
+                Ok(body.into_owned())
+            } else {
+                Ok(html_to_text(&body))
+            }
+        }
+    }
+}
+
+fn fetch_via_jina(url: &str) -> Result<String, String> {
+    let jina_url = format!("https://r.jina.ai/{url}");
+    let resp = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .get(&jina_url)
+        .set("Accept", "text/markdown")
+        .set("X-Retain-Images", "none")
+        .set("User-Agent", "damask-harness/1.1")
+        .call()
+        .map_err(|e| format!("ERROR: jina fetch {url}: {e}"))?;
+    let bytes = read_response_body(resp, &jina_url)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn run_fetch(args: &Value) -> String {
     let url = match str_arg(args, "url") {
         Ok(u) if u.starts_with("http://") || u.starts_with("https://") => u,
         Ok(_) => return "ERROR: url must start with http:// or https://".into(),
         Err(e) => return e,
     };
-    let resp = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .user_agent("damask-harness/1.0")
-        .build()
-        .get(url)
-        .call();
-    match resp {
-        Err(e) => format!("ERROR: fetch {url}: {e}"),
-        Ok(r) => {
-            let mut bytes = Vec::new();
-            if let Err(e) = r.into_reader().take(2_000_000).read_to_end(&mut bytes) {
-                if bytes.is_empty() {
-                    return format!("ERROR: fetch {url}: {e}");
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jina = args.get("jina").and_then(|v| v.as_bool()).unwrap_or(false);
+    let default_max = if query.is_some() { 3600 } else { 8000 };
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_max)
+        .clamp(500, 16000) as usize;
+
+    let can_jina = !is_local_host(url) && !url.contains("r.jina.ai/");
+    let text = if jina && can_jina {
+        match fetch_via_jina(url) {
+            Ok(t) => t,
+            Err(jina_err) => match fetch_direct(url) {
+                Ok(t) => t,
+                Err((_, direct_err)) => return format!("{jina_err}; direct fallback: {direct_err}"),
+            },
+        }
+    } else {
+        match fetch_direct(url) {
+            Ok(t) => {
+                let t_len = t.trim().chars().count();
+                if t_len < 160 && can_jina {
+                    match fetch_via_jina(url) {
+                        Ok(jt) if jt.trim().chars().count() > t_len => jt,
+                        _ => t,
+                    }
+                } else {
+                    t
                 }
             }
-            // не-UTF-8 сторінки й обрізання посеред символу не дають порожнього тексту
-            let body = String::from_utf8_lossy(&bytes);
-            cap_head(html_to_text(&body), "")
+            Err((code, direct_err)) => {
+                if matches!(code, Some(403 | 429)) && can_jina {
+                    match fetch_via_jina(url) {
+                        Ok(jt) => jt,
+                        Err(_) => return direct_err,
+                    }
+                } else {
+                    return direct_err;
+                }
+            }
+        }
+    };
+
+    if let Some(q) = query {
+        filter_by_query(&text, q, max_chars)
+    } else {
+        let total = text.chars().count();
+        if total <= max_chars {
+            text
+        } else {
+            format!("{}\n…[truncated {} chars]", truncate_chars(&text, max_chars), total - max_chars)
         }
     }
 }
 
-/// Грубе HTML → текст (без script/style), стиснення пробілів.
-pub fn html_to_text(html: &str) -> String {
-    if !html.contains('<') {
-        return html.to_string();
+fn is_tag_boundary(bytes: &[u8], pos: usize) -> bool {
+    matches!(
+        bytes.get(pos).copied(),
+        Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')
+    )
+}
+
+fn extract_main_region(html: &str) -> Option<&str> {
+    let lower = html.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    for tag in ["main", "article"] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(&open_pat) {
+            let idx = pos + rel;
+            let after_name = idx + open_pat.len();
+            if matches!(
+                lb.get(after_name).copied(),
+                Some(b' ' | b'>' | b'\t' | b'\n' | b'\r')
+            ) {
+                if let Some(gt_rel) = lower[after_name..].find('>') {
+                    let inner_start = after_name + gt_rel + 1;
+                    if let Some(close_rel) = lower[inner_start..].find(&close_pat) {
+                        return Some(&html[inner_start..inner_start + close_rel]);
+                    }
+                }
+            }
+            pos = after_name;
+        }
     }
+    None
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "--")
+        .replace("&hellip;", "...")
+        .replace("&amp;", "&")
+}
+
+fn strip_html_raw(html: &str) -> String {
+    const NOISE_TAGS: &[&str] = &[
+        "script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form",
+        "iframe", "template",
+    ];
+    const BLOCK_TAGS: &[&str] = &[
+        "p", "/p", "div", "/div", "h1", "/h1", "h2", "/h2", "h3", "/h3", "h4", "/h4", "h5",
+        "/h5", "h6", "/h6", "li", "/li", "tr", "/tr", "br", "section", "/section", "blockquote",
+        "/blockquote", "pre", "/pre",
+    ];
+
     // ASCII-нижній регістр зберігає байтові зсуви (to_lowercase — ні)
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len() / 3);
@@ -1568,33 +1786,405 @@ pub fn html_to_text(html: &str) -> String {
     let b = html.as_bytes();
     while i < b.len() {
         if b[i] == b'<' {
-            for tag in ["script", "style", "noscript", "svg"] {
-                if lower[i + 1..].starts_with(tag) {
+            let rest = &lower[i + 1..];
+            let rest_b = rest.as_bytes();
+            let mut matched_noise = false;
+            for &tag in NOISE_TAGS {
+                if rest.starts_with(tag) && is_tag_boundary(rest_b, tag.len()) {
                     let close = format!("</{tag}");
+                    if tag != "script" && tag != "style" {
+                        if let Some(gt) = html[i..].find('>') {
+                            if gt > 0 && b[i + gt - 1] == b'/' {
+                                i += gt + 1;
+                                matched_noise = true;
+                                break;
+                            }
+                        }
+                    }
                     i = lower[i..].find(&close).map(|j| i + j).unwrap_or(b.len());
+                    if i < b.len() {
+                        i = html[i..].find('>').map(|j| i + j + 1).unwrap_or(b.len());
+                    }
+                    matched_noise = true;
                     break;
                 }
+            }
+            if matched_noise {
+                out.push('\n');
+                continue;
+            }
+            let is_block = BLOCK_TAGS
+                .iter()
+                .any(|&tag| rest.starts_with(tag) && is_tag_boundary(rest_b, tag.len()));
+            // Перевіряємо HTML-коментарі <!-- ... -->
+            if rest.starts_with("!--") {
+                i = html[i..].find("-->").map(|j| i + j + 3).unwrap_or(b.len());
+                continue;
             }
             match html[i..].find('>') {
                 Some(j) => i += j + 1,
                 None => break,
             }
-            out.push(' ');
+            out.push(if is_block { '\n' } else { ' ' });
         } else {
             let next = html[i..].find('<').map(|j| i + j).unwrap_or(b.len());
             out.push_str(&html[i..next]);
             i = next;
         }
     }
-    let text = out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+
+    let decoded = decode_html_entities(&out);
     let mut res = String::new();
-    for line in text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")) {
-        if !line.is_empty() {
+    let mut prev_blank = true;
+    let mut prev_line = String::new();
+    for raw_line in decoded.lines() {
+        let line = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if !prev_blank && !res.is_empty() {
+                res.push('\n');
+                prev_blank = true;
+            }
+        } else {
+            if line == prev_line {
+                continue;
+            }
             res.push_str(&line);
             res.push('\n');
+            prev_line = line;
+            prev_blank = false;
         }
     }
-    res
+    res.trim_end_matches('\n').to_string()
+}
+
+/// Розумне HTML → чистий текст (видаляє nav/footer/script, віддає перевагу <main>/<article>).
+pub fn html_to_text(html: &str) -> String {
+    if !html.contains('<') {
+        return html.to_string();
+    }
+    if let Some(region) = extract_main_region(html) {
+        let cleaned = strip_html_raw(region);
+        if cleaned.chars().count() >= 200 {
+            return cleaned;
+        }
+    }
+    strip_html_raw(html)
+}
+
+/// Відібрати найрелевантніші блоки тексту за запитом у межах `max_chars`.
+pub fn filter_by_query(text: &str, query: &str, max_chars: usize) -> String {
+    let mut terms: Vec<String> = Vec::new();
+    for raw in query.split_whitespace() {
+        let t = raw
+            .trim_matches(|c: char| {
+                matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']')
+            })
+            .to_lowercase();
+        if t.chars().count() >= 2 && !terms.contains(&t) {
+            terms.push(t);
+        }
+    }
+    if terms.is_empty() {
+        return truncate_chars(text, max_chars).to_string();
+    }
+
+    let mut blocks: Vec<&str> = text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .collect();
+    if blocks.len() < 3 {
+        blocks = text.lines().map(str::trim).filter(|b| !b.is_empty()).collect();
+    }
+
+    let mut scored: Vec<(usize, usize)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| {
+            let lower = b.to_lowercase();
+            let mut distinct = 0usize;
+            let mut total = 0usize;
+            for t in &terms {
+                let hits = lower.matches(t.as_str()).count();
+                if hits > 0 {
+                    distinct += 1;
+                    total += hits;
+                }
+            }
+            let score = distinct * 3 + total;
+            (score > 0).then_some((idx, score))
+        })
+        .collect();
+
+    if scored.is_empty() {
+        return format!(
+            "[no exact matches for query; showing page start]\n{}",
+            truncate_chars(text, max_chars)
+        );
+    }
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut selected = vec![false; blocks.len()];
+    let mut used = 0usize;
+    let mut picked_order = Vec::new();
+    for &(idx, _) in &scored {
+        let blen = blocks[idx].chars().count();
+        let sep = if used == 0 { 0 } else { 2 };
+        if used == 0 || used + sep + blen <= max_chars {
+            selected[idx] = true;
+            used += sep + blen;
+            picked_order.push(idx);
+        }
+    }
+    for idx in picked_order {
+        if idx + 1 < blocks.len() && !selected[idx + 1] {
+            let next_len = blocks[idx + 1].chars().count();
+            if used + 2 + next_len <= max_chars {
+                selected[idx + 1] = true;
+                used += 2 + next_len;
+            }
+        }
+    }
+
+    let joined: String = blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| selected[*i])
+        .map(|(_, b)| *b)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    truncate_chars(&joined, max_chars).to_string()
+}
+
+fn unwrap_ddg_url(href: &str) -> String {
+    let trimmed = href.trim();
+    if let Some(pos) = trimmed.find("uddg=") {
+        let rest = &trimmed[pos + 5..];
+        let raw = rest.split('&').next().unwrap_or(rest);
+        let decoded = url_decode(raw);
+        if decoded.starts_with("//") {
+            return format!("https:{decoded}");
+        }
+        return decoded;
+    }
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let pat_eq = format!("{attr}=");
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(&pat_eq) {
+        let idx = pos + rel;
+        let boundary_ok = idx == 0
+            || matches!(
+                lower.as_bytes()[idx - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'<'
+            );
+        if boundary_ok {
+            let after = tag[idx + pat_eq.len()..].trim_start();
+            if let Some(q) = after.bytes().next().filter(|&c| c == b'"' || c == b'\'') {
+                let inner = &after[1..];
+                if let Some(end) = inner.find(q as char) {
+                    return Some(decode_html_entities(&inner[..end]));
+                }
+            }
+        }
+        pos = idx + pat_eq.len();
+    }
+    None
+}
+
+fn strip_inline_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let b = s.as_bytes();
+    while i < b.len() {
+        if b[i] == b'<' {
+            match s[i..].find('>') {
+                Some(j) => i += j + 1,
+                None => break,
+            }
+        } else {
+            let next = s[i..].find('<').map(|j| i + j).unwrap_or(b.len());
+            out.push_str(&s[i..next]);
+            i = next;
+        }
+    }
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_snippet_near(window: &str, marker: &str) -> String {
+    let lower = window.to_ascii_lowercase();
+    let Some(m_pos) = lower.find(marker) else {
+        return String::new();
+    };
+    let Some(tag_start) = lower[..m_pos].rfind('<') else {
+        return String::new();
+    };
+    let tag_name = lower[tag_start + 1..]
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if tag_name.is_empty() {
+        return String::new();
+    }
+    let Some(gt_rel) = window[m_pos..].find('>') else {
+        return String::new();
+    };
+    let content_start = m_pos + gt_rel + 1;
+    let close_pat = format!("</{tag_name}");
+    let content_end = lower[content_start..]
+        .find(&close_pat)
+        .map(|j| content_start + j)
+        .unwrap_or(window.len());
+    strip_inline_html(&window[content_start..content_end])
+}
+
+fn parse_ddg_with_markers(
+    html: &str,
+    limit: usize,
+    link_marker: &str,
+    snippet_marker: &str,
+) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while out.len() < limit {
+        let Some(rel) = lower[pos..].find("<a") else {
+            break;
+        };
+        let a_start = pos + rel;
+        let after_a = a_start + 2;
+        if !matches!(
+            lower.as_bytes().get(after_a).copied(),
+            Some(b' ' | b'\t' | b'\n' | b'\r')
+        ) {
+            pos = after_a;
+            continue;
+        }
+        let Some(gt_rel) = html[a_start..].find('>') else {
+            break;
+        };
+        let open_end = a_start + gt_rel;
+        let open_tag = &html[a_start..=open_end];
+        if !open_tag.to_ascii_lowercase().contains(link_marker) {
+            pos = open_end + 1;
+            continue;
+        }
+        let Some(close_rel) = lower[open_end + 1..].find("</a>") else {
+            pos = open_end + 1;
+            continue;
+        };
+        let title_end = open_end + 1 + close_rel;
+        let title = strip_inline_html(&html[open_end + 1..title_end]);
+        let url = extract_attr(open_tag, "href")
+            .map(|h| unwrap_ddg_url(&h))
+            .unwrap_or_default();
+
+        let next_pos = title_end + 4;
+        if !title.is_empty()
+            && !url.is_empty()
+            && (url.starts_with("http://") || url.starts_with("https://"))
+            && !url.contains("duckduckgo.com/y.js")
+            && !out.iter().any(|(_, u, _)| u == &url)
+        {
+            let window_end = lower[next_pos..]
+                .find(link_marker)
+                .map(|j| next_pos + j)
+                .unwrap_or_else(|| html.len().min(next_pos + 2500));
+            let snippet = extract_snippet_near(&html[next_pos..window_end], snippet_marker);
+            out.push((title, url, snippet));
+        }
+        pos = next_pos;
+    }
+    out
+}
+
+pub fn parse_ddg_html(html: &str, limit: usize) -> Vec<(String, String, String)> {
+    parse_ddg_with_markers(html, limit, "result__a", "result__snippet")
+}
+
+fn parse_ddg_lite(html: &str, limit: usize) -> Vec<(String, String, String)> {
+    parse_ddg_with_markers(html, limit, "result-link", "result-snippet")
+}
+
+fn ddg_get(url: &str) -> Result<String, String> {
+    let resp = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .get(url)
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .set("Accept", "text/html")
+        .call()
+        .map_err(|e| format!("ERROR: web_search: {e}"))?;
+    let bytes = read_response_body(resp, url)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_web_search(args: &Value) -> String {
+    let query = match str_arg(args, "query") {
+        Ok(q) if !q.trim().is_empty() => q.trim(),
+        Ok(_) => return "ERROR: argument 'query' cannot be empty".into(),
+        Err(e) => return e,
+    };
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(6)
+        .clamp(1, 10) as usize;
+    let encoded = url_encode(query);
+
+    let html_url = format!("https://html.duckduckgo.com/html/?q={encoded}");
+    let mut last_err = None;
+    let mut results = match ddg_get(&html_url) {
+        Ok(body) => parse_ddg_html(&body, limit),
+        Err(e) => {
+            last_err = Some(e);
+            Vec::new()
+        }
+    };
+
+    if results.is_empty() {
+        let lite_url = format!("https://lite.duckduckgo.com/lite/?q={encoded}");
+        match ddg_get(&lite_url) {
+            Ok(body) => results = parse_ddg_lite(&body, limit),
+            Err(e) => {
+                if let Some(prev) = last_err {
+                    return format!("{prev}; {e}");
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return last_err.unwrap_or_else(|| "No search results found.".into());
+    }
+
+    let mut out = String::new();
+    for (idx, (title, url, snippet)) in results.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{}. {title}\n   {url}\n", idx + 1));
+        if !snippet.is_empty() {
+            let snip = if snippet.chars().count() > 180 {
+                format!("{}...", truncate_chars(&snippet, 177))
+            } else {
+                snippet
+            };
+            out.push_str(&format!("   {snip}\n"));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Тули, яким у режимі Ask потрібне підтвердження.
@@ -1603,7 +2193,10 @@ pub fn needs_approval(name: &str) -> bool {
 }
 
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "bash" | "read" | "write" | "edit" | "multi_edit" | "ls" | "grep" | "glob" | "screenshot" | "show_image" | "fetch")
+    matches!(
+        name,
+        "bash" | "read" | "write" | "edit" | "multi_edit" | "ls" | "grep" | "glob" | "screenshot" | "show_image" | "fetch" | "web_search"
+    )
 }
 
 /// Виконати вбудований тул. Повертає текст для message role=tool.
@@ -1620,6 +2213,7 @@ pub fn run(name: &str, args: &Value, ctx: &ToolCtx) -> String {
         "screenshot" => run_screenshot(args, ctx),
         "show_image" => run_show_image(args, ctx),
         "fetch" => run_fetch(args),
+        "web_search" => run_web_search(args),
         other => format!("ERROR: unknown tool '{other}'"),
     }
 }
@@ -1637,7 +2231,11 @@ pub fn summarize_args(name: &str, args: &str) -> String {
         }
         "screenshot" => pick("mode").or_else(|| pick("path")),
         "grep" | "glob" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| lf!(" in {x}", " у {x}")).unwrap_or_default())),
-        "fetch" => pick("url"),
+        "fetch" => pick("url").map(|u| match pick("query") {
+            Some(q) => format!("{u} · {q}"),
+            None => u,
+        }),
+        "web_search" => pick("query"),
         "todo" => v.get("todos").and_then(|t| t.as_array()).map(|a| lf!("{} items", "{} пунктів", a.len())),
         _ => None,
     };
@@ -1717,9 +2315,14 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
     ];
     if web {
         v.push(ToolDef::new(
+            "web_search",
+            "Search the web cleanly (returns ~6 compact title/URL/snippet results).",
+            json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}),
+        ));
+        v.push(ToolDef::new(
             "fetch",
-            "HTTP GET a URL and return its text (for checking docs/facts).",
-            json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}),
+            "Fetch a URL as clean Markdown/text (auto query-filter & Jina fallback).",
+            json!({"type":"object","properties":{"url":{"type":"string"},"query":{"type":"string"},"jina":{"type":"boolean"},"max_chars":{"type":"integer"}},"required":["url"]}),
         ));
     }
     v
@@ -1919,10 +2522,92 @@ mod tests {
     #[test]
     fn defs_are_compact_objects() {
         let all = defs(true);
-        assert_eq!(all.len(), 11);
+        assert_eq!(all.len(), 12);
         let total: usize = all.iter().map(|d| serde_json::to_string(d).unwrap().len()).sum();
-        assert!(total < 3200, "схеми тулів мають бути стислими: {total}");
+        assert!(total < 3600, "схеми тулів мають бути стислими: {total}");
         assert_eq!(defs(false).len(), 10);
+    }
+
+    #[test]
+    fn html_to_text_strips_nav_footer_and_prefers_main() {
+        let padding = "Rust async runtime documentation covers spawning tasks, timers, channels, and structured concurrency across multi-threaded executors in production services. ".repeat(2);
+        let html = format!(
+            "<html><head><title>Docs</title><style>.a{{color:red}}</style></head>\
+             <body><header><nav>Menu Home Docs Blog</nav></header>\
+             <aside>Sidebar ads</aside>\
+             <main><h1>Async Guide</h1><p>{padding}</p><p>Key &mdash; details &amp; &#39;tips&#39;&hellip;</p></main>\
+             <footer>Copyright 2026</footer></body></html>"
+        );
+        let text = html_to_text(&html);
+        assert!(text.contains("Async Guide"), "{text}");
+        assert!(text.contains("Key -- details & 'tips'..."), "{text}");
+        assert!(!text.contains("Menu Home Docs Blog"), "{text}");
+        assert!(!text.contains("Sidebar ads"), "{text}");
+        assert!(!text.contains("Copyright 2026"), "{text}");
+        assert!(!text.contains("color:red"), "{text}");
+
+        // Перевірка межі тегу: <navigation> не має вирізатись як <nav>
+        let edge = "<html><body><navigation><p>Keep navigation tag</p></navigation><nav><p>Drop nav</p></nav></body></html>";
+        let edge_text = html_to_text(edge);
+        assert!(edge_text.contains("Keep navigation tag"), "{edge_text}");
+        assert!(!edge_text.contains("Drop nav"), "{edge_text}");
+    }
+
+    #[test]
+    fn filter_by_query_returns_relevant_sections_only() {
+        let doc = [
+            "Introduction to general project layout and license terms.",
+            "Database migrations run automatically on startup when enabled.",
+            "Configuring TLS certificates and mutual authentication for gRPC endpoints.",
+            "Subsequent paragraph explaining certificate rotation intervals.",
+            "Unrelated appendix about logging formats and metrics.",
+        ]
+        .join("\n\n");
+
+        let filtered = filter_by_query(&doc, "TLS certificates", 220);
+        assert!(filtered.contains("Configuring TLS certificates"), "{filtered}");
+        assert!(filtered.contains("certificate rotation"), "{filtered}");
+        assert!(!filtered.contains("license terms"), "{filtered}");
+
+        let miss = filter_by_query(&doc, "quantum flux", 40);
+        assert!(miss.starts_with("[no exact matches for query; showing page start]\n"), "{miss}");
+        assert!(miss.contains("Introduction to general"), "{miss}");
+    }
+
+    #[test]
+    fn parse_ddg_html_extracts_titles_unwrapped_urls_and_snippets() {
+        let html = r##"
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F&amp;rut=abc">The <b>Rust</b> Book</a>
+          <a class="result__snippet" href="#">Learn <b>Rust</b> programming &amp; ownership.</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://duckduckgo.com/y.js?ad_provider=foo">Sponsored Ad</a>
+          <a class="result__snippet" href="#">Buy stuff</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="//example.com/guide">Example &ndash; Guide</a>
+          <div class="result__snippet">Step-by-step &hellip; guide</div>
+        </div>
+        "##;
+        let res = parse_ddg_html(html, 6);
+        assert_eq!(res.len(), 2, "{res:?}");
+        assert_eq!(res[0].0, "The Rust Book");
+        assert_eq!(res[0].1, "https://doc.rust-lang.org/book/");
+        assert_eq!(res[0].2, "Learn Rust programming & ownership.");
+        assert_eq!(res[1].0, "Example - Guide");
+        assert_eq!(res[1].1, "https://example.com/guide");
+        assert_eq!(res[1].2, "Step-by-step ... guide");
+    }
+
+    #[test]
+    fn url_encode_and_decode_roundtrip() {
+        let orig = "rust async/await & tokio: v1.0 (привіт)!";
+        let enc = url_encode(orig);
+        assert!(!enc.contains(' '));
+        assert!(enc.contains('+'));
+        assert_eq!(url_decode(&enc), orig);
+        assert_eq!(url_decode("a+b%20c%2F1"), "a b c/1");
     }
 
     #[test]

@@ -1124,8 +1124,8 @@ fn page_agent(app: &mut DamaskApp, ui: &mut egui::Ui) {
     option_card(ui, |ui| {
         if setting_toggle_row(
             ui,
-            l!("🌐 Read web pages (fetch)", "🌐 Читання веб-сторінок (fetch)"),
-            l!("Adds ~60 schema tokens; web pages consume extra context", "Додає ~60 токенів схеми; сторінки споживають додатковий контекст"),
+            l!("🌐 Web search & smart fetch (web_search, fetch)", "🌐 Веб-пошук і розумний fetch (web_search, fetch)"),
+            l!("Zero API keys: ~300 tok DuckDuckGo search + clean Markdown fetch with query filter & Jina fallback", "Без API-ключів: пошук ~300 ток + чистий Markdown fetch із query-фільтром та Jina fallback"),
             &mut app.cfg.web_tool,
         ) {
             app.save_cfg();

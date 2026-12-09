@@ -22,7 +22,7 @@ fn tool_icon(name: &str) -> &'static str {
         "grep" => "🔍",
         "glob" | "subagent" => "🔎",
         "todo" => "📋",
-        "fetch" => "🌐",
+        "fetch" | "web_search" => "🌐",
         "screenshot" => "📷",
         "show_image" => "🖼",
         _ => "🔌",

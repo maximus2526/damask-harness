@@ -542,7 +542,8 @@ impl<'a> Agent<'a> {
                 && self.hooks.pre_tool.is_empty()
                 && calls.iter().all(|c| {
                     let resolved = self.resolve_name(&c.name);
-                    matches!(resolved.as_str(), "read" | "ls" | "grep" | "glob")
+                    (matches!(resolved.as_str(), "read" | "ls" | "grep" | "glob")
+                        || (self.cfg.web_tool && resolved == "web_search"))
                         && !tools::needs_approval(&resolved)
                 });
             if all_readonly_parallel {
@@ -683,7 +684,7 @@ impl<'a> Agent<'a> {
         if call.name == "subagent" {
             return self.run_subagent(&args);
         }
-        let builtin = tools::is_builtin(&call.name) && (call.name != "fetch" || self.cfg.web_tool);
+        let builtin = tools::is_builtin(&call.name) && (!matches!(call.name.as_str(), "fetch" | "web_search") || self.cfg.web_tool);
         let mut detail = tools::summarize_args(&call.name, &call.arguments);
         if builtin {
             let mut force = self.plan_only && call.name == "bash";
