@@ -201,6 +201,14 @@ pub struct UiState {
     pub chat_search_focus: bool,
 }
 
+/// Стан безвитратного хука візуального QA (`DAMASK_SNAPSHOT_DIR`).
+struct SnapQa {
+    dir: std::path::PathBuf,
+    stage: u8,
+    frames: u8,
+    waiting: bool,
+}
+
 pub struct DamaskApp {
     pub cfg: Config,
     pub input: String,
@@ -250,6 +258,7 @@ pub struct DamaskApp {
     /// Стан git робочої теки проєкту.
     pub git: Option<crate::project::GitSummary>,
     git_rx: Option<mpsc::Receiver<Option<crate::project::GitSummary>>>,
+    snap_qa: Option<SnapQa>,
 }
 
 fn now_hm() -> String {
@@ -391,6 +400,12 @@ impl DamaskApp {
             orch: OrchestraRun::default(),
             git: None,
             git_rx: None,
+            snap_qa: std::env::var_os("DAMASK_SNAPSHOT_DIR").filter(|v| !v.is_empty()).map(|v| SnapQa {
+                dir: std::path::PathBuf::from(v),
+                stage: 0,
+                frames: 0,
+                waiting: false,
+            }),
         };
         cc.egui_ctx.set_zoom_factor(app.cfg.ui.scale);
         if std::env::var_os("MK_MODELS").is_some() {
@@ -1752,6 +1767,81 @@ pub fn new_session_name() -> &'static str {
 }
 
 /// A session still carrying a default name (any language): the first request renames it.
+impl DamaskApp {
+    fn step_snap_qa(&mut self, ctx: &egui::Context) {
+        let Some(qa) = self.snap_qa.as_mut() else {
+            return;
+        };
+        let shots: Vec<Arc<egui::ColorImage>> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                    _ => None,
+                })
+                .collect()
+        });
+        if let Some(image) = shots.into_iter().last() {
+            let name = match qa.stage {
+                0 => "main.png",
+                1 => "connect.png",
+                2 => "settings.png",
+                3 => "system.png",
+                _ => "extra.png",
+            };
+            let _ = std::fs::create_dir_all(&qa.dir);
+            if let Some(rgba) = image::RgbaImage::from_raw(image.width() as u32, image.height() as u32, image.as_raw().to_vec()) {
+                let _ = rgba.save(qa.dir.join(name));
+            }
+            qa.waiting = false;
+            qa.stage = qa.stage.saturating_add(1);
+            qa.frames = 0;
+        }
+        if qa.waiting {
+            ctx.request_repaint();
+            return;
+        }
+        match qa.stage {
+            0 => {
+                self.ui.settings = false;
+                self.ui.complex = false;
+                self.ui.palette = false;
+                self.ui.connect = false;
+                self.ui.models = false;
+                self.ui.context_modal = false;
+                self.ui.orchestra = false;
+                self.ui.diff_modal = None;
+                self.cfg.show_right = true;
+                self.ui.tab = Tab::Plan;
+            }
+            1 => {
+                self.ui.connect = true;
+            }
+            2 => {
+                self.ui.connect = false;
+                self.ui.settings = true;
+                self.ui.settings_page = 0;
+            }
+            3 => {
+                self.ui.settings = false;
+                self.cfg.show_right = true;
+                self.ui.tab = Tab::System;
+            }
+            _ => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
+        if qa.frames >= 6 {
+            qa.waiting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        } else {
+            qa.frames += 1;
+        }
+        ctx.request_repaint();
+    }
+}
+
 pub fn is_untitled(name: &str) -> bool {
     matches!(name, "New session" | "Нова сесія" | "Робоче") || name.starts_with("Сесія ") || name.starts_with("Session ")
 }
@@ -1824,6 +1914,7 @@ impl eframe::App for DamaskApp {
         for a in actions {
             self.do_action(a, ctx);
         }
+        self.step_snap_qa(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

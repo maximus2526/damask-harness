@@ -26,8 +26,8 @@ fn modal(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl FnOn
     egui::Area::new(Id::new(id)).order(Order::Foreground).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         egui::Frame::none()
             .fill(SIDE)
-            .stroke(Stroke::new(1.0, Color32::from_rgb(0x2e, 0x36, 0x48)))
-            .rounding(16.0)
+            .stroke(Stroke::new(1.0, LINE))
+            .rounding(14.0)
             .inner_margin(Margin::same(22.0))
             .shadow(ctx.style().visuals.window_shadow)
             .show(ui, |ui| {
@@ -293,17 +293,18 @@ fn page_general(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 .inner_margin(Margin::same(14.0))
                 .show(col, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_min_height(66.0);
+                    ui.set_min_height(78.0);
                     ui.horizontal(|ui| {
                         ui.label(bold(title, 13.5));
                         if on {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 egui::Frame::none()
-                                    .fill(ACC)
+                                    .fill(Color32::from_rgb(0x1b, 0x2d, 0x24))
+                                    .stroke(Stroke::new(1.0, GREEN.linear_multiply(0.55)))
                                     .rounding(99.0)
-                                    .inner_margin(Margin::symmetric(6.0, 1.0))
+                                    .inner_margin(Margin::symmetric(7.0, 1.0))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new("✓").size(11.0).color(Color32::WHITE));
+                                        ui.label(RichText::new("✓").size(11.0).color(GREEN));
                                     });
                             });
                         }
@@ -491,7 +492,8 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
                 app.save_cfg();
                 app.toast(lf!("Profile saved: {name}", "Профіль збережено: {name}"));
             }
-            ui.add(egui::TextEdit::singleline(&mut app.ui.profile_name).desired_width(130.0).hint_text(l!("profile name", "назва профілю")));
+            ui.add_space(6.0);
+            ui.add(egui::TextEdit::singleline(&mut app.ui.profile_name).desired_width(150.0).vertical_align(Align::Center).hint_text(l!("profile name", "назва профілю")));
         });
     });
     if !app.cfg.providers.is_empty() {
@@ -503,7 +505,7 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
             egui::Frame::none()
                 .fill(CARD)
                 .stroke(Stroke::new(1.0, if active { ACC } else { LINE_SOFT }))
-                .rounding(9.0)
+                .rounding(10.0)
                 .inner_margin(Margin::symmetric(14.0, 10.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -824,7 +826,7 @@ fn page_agent(app: &mut DamaskApp, ui: &mut egui::Ui) {
                             .id_salt(("mcp_logs", i, &s.name))
                             .default_open(false)
                             .show(ui, |ui| {
-                                egui::Frame::none().fill(CODE_BG).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
+                                egui::Frame::none().fill(CODE_BG).rounding(8.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
                                     egui::ScrollArea::vertical().id_salt(("mcp_log_sc", i)).max_height(140.0).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         let joined = m.logs.join("\n");
@@ -1077,7 +1079,7 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
         ui.add_space(6.0);
         let cur_base = app.cfg.api.base_url.trim_end_matches('/').replace("://localhost", "://127.0.0.1");
         let cur_model = app.active().model.clone();
-        let h = (ctx.screen_rect().height() - 190.0).clamp(380.0, 680.0);
+        let h = (ctx.screen_rect().height() - 240.0).clamp(360.0, 470.0);
         egui::ScrollArea::vertical()
             .id_salt("connect_scroll")
             .min_scrolled_height(h)
@@ -1106,7 +1108,7 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
                                 egui::Button::new(RichText::new(format!("{}  {}", if on { "✓" } else { " " }, m)).size(12.5).color(if on { GREEN } else { TX }))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::NONE)
-                                    .rounding(7.0)
+                                    .rounding(8.0)
                                     .min_size(Vec2::new(ui.available_width(), 26.0)),
                             );
                             if r.on_hover_text(l!("Click to connect to this model", "Клік — підключитися до цієї моделі")).clicked() {
@@ -1444,13 +1446,13 @@ fn context_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
     let mut do_mask = false;
     let busy = app.is_running();
 
-    let ctx_h = (ctx.screen_rect().height() - 170.0).clamp(360.0, 680.0);
+    let ctx_h = (ctx.screen_rect().height() - 190.0).clamp(380.0, 560.0);
     let close = modal(ctx, "context_inspector", l!("Context Window Inspector", "Інспектор вікна контексту"), 700.0, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("ctx_insp_scroll")
             .min_scrolled_height(ctx_h)
             .max_height(ctx_h)
-            .auto_shrink([false, true])
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width() - 10.0);
                 ui.horizontal(|ui| {
@@ -1618,7 +1620,7 @@ fn toast(app: &mut DamaskApp, ctx: &egui::Context) {
         egui::Frame::none()
             .fill(CARD2.linear_multiply(alpha))
             .stroke(Stroke::new(1.0, Color32::from_rgb(0x2c, 0x44, 0x32).linear_multiply(alpha)))
-            .rounding(11.0)
+            .rounding(10.0)
             .inner_margin(Margin::symmetric(16.0, 10.0))
             .shadow(ctx.style().visuals.popup_shadow)
             .show(ui, |ui| {

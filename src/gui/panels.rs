@@ -6,6 +6,8 @@ use crate::agent::{todos_done, TodoStatus};
 use crate::config::{Permission, ThinkingLevel};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 
+pub const TOP_BAR_H: f32 = 48.0;
+
 fn slash() -> [(&'static str, &'static str); 13] {
     [
         ("/compact", l!("compact the context now", "стиснути контекст зараз")),
@@ -48,20 +50,34 @@ pub fn conn_button(app: &mut DamaskApp, ui: &mut egui::Ui, narrow: bool) {
         Conn::Offline(e) => lf!("{}\n{}\nclick — find and connect", "{}\n{}\nклік — знайти й підключити", app.cfg.api.base_url, short(e, 120)),
         Conn::Checking => app.cfg.api.base_url.clone(),
     };
-    let r = egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE)).rounding(9.0).inner_margin(Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            if matches!(app.conn, Conn::Checking) || app.scanning {
-                spinner(ui);
-            } else {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, col);
-            }
-            ui.label(RichText::new(text).size(12.5).color(if col == GREEN { TX } else { col }));
-            chevron_slot(ui, FAINT);
-        });
+    let checking = matches!(app.conn, Conn::Checking) || app.scanning;
+    let text_col = if col == GREEN { TX } else { col };
+    let max_text_w = (ui.available_width() - 52.0).clamp(60.0, 320.0);
+    let galley = ui.painter().layout_job({
+        let mut job = egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(12.5), text_col);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+        job
     });
-    let resp = r.response.interact(Sense::click()).on_hover_text(tip);
+    let total_w = 10.0 + 8.0 + 7.0 + galley.size().x + 7.0 + 10.0 + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, BTN_H), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hov = resp.hovered();
+        let bg = if hov { HOVER } else { CARD };
+        let stroke = Stroke::new(1.0, if hov { LINE_HI } else { LINE });
+        ui.painter().rect(rect, 8.0, bg, stroke);
+        let cy = rect.center().y;
+        let dot_cx = rect.left() + 10.0 + 4.0;
+        if checking {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(egui::pos2(dot_cx, cy), Vec2::splat(10.0))));
+            spinner(&mut child);
+        } else {
+            ui.painter().circle_filled(egui::pos2(dot_cx, cy), 3.5, col);
+        }
+        let text_x = rect.left() + 10.0 + 8.0 + 7.0;
+        ui.painter().galley(egui::pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        chevron(ui.painter(), egui::pos2(rect.right() - 15.0, cy), FAINT);
+    }
+    let resp = resp.on_hover_text(tip);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -75,13 +91,14 @@ pub fn conn_button(app: &mut DamaskApp, ui: &mut egui::Ui, narrow: bool) {
 
 pub fn top_bar(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("top")
-        .exact_height(46.0)
+        .exact_height(TOP_BAR_H)
         .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(16.0, 0.0)))
         .show(ctx, |ui| {
+            let r = ui.max_rect();
+            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, LINE_SOFT));
             // прогрес плану — тонка смуга вгорі
             let todos = &app.active().todos;
             if !todos.is_empty() {
-                let r = ui.max_rect();
                 let frac = todos_done(todos) as f32 / todos.len() as f32;
                 let bar = egui::Rect::from_min_size(egui::pos2(r.left() - 16.0, r.top()), Vec2::new((r.width() + 32.0) * frac, 2.0));
                 ui.painter().rect_filled(bar, Rounding::ZERO, if frac >= 1.0 { GREEN } else { ACC });
@@ -140,29 +157,31 @@ pub fn top_bar(app: &mut DamaskApp, ctx: &egui::Context) {
                     let frac = used as f32 / ctxw as f32;
                     let pct = (frac * 100.0).clamp(0.0, 999.0);
                     let col = if used == 0 { FAINT } else { load_color(pct) };
-                    let pill_resp = egui::Frame::none()
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0, LINE))
-                        .rounding(9.0)
-                        .inner_margin(Margin::symmetric(8.0, 4.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 12.0), Sense::hover());
-                                let bar_r = egui::Rect::from_center_size(rect.center(), Vec2::new(38.0, 4.0));
-                                ui.painter().rect_filled(bar_r, 2.0, LINE);
-                                if used > 0 {
-                                    let mut f = bar_r;
-                                    f.set_width(bar_r.width() * frac.clamp(0.0, 1.0));
-                                    ui.painter().rect_filled(f, 2.0, col);
-                                }
-                                if !narrow {
-                                    ui.label(RichText::new(format!("{pct:.0}%")).size(11.0).color(if used == 0 { FAINT } else { DIM }));
-                                }
-                            });
-                        })
-                        .response
-                        .interact(Sense::click());
+                    let text_col = if used == 0 { FAINT } else { DIM };
+                    let galley = if !narrow {
+                        Some(ui.painter().layout_no_wrap(format!("{pct:.0}%"), egui::FontId::proportional(11.0), text_col))
+                    } else {
+                        None
+                    };
+                    let pill_w = 10.0 + 38.0 + galley.as_ref().map(|g| 7.0 + g.size().x).unwrap_or(0.0) + 10.0;
+                    let (rect, pill_resp) = ui.allocate_exact_size(Vec2::new(pill_w, BTN_H), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let hov = pill_resp.hovered();
+                        let bg = if hov { HOVER } else { CARD };
+                        let stroke = Stroke::new(1.0, if hov { LINE_HI } else { LINE });
+                        ui.painter().rect(rect, 8.0, bg, stroke);
+                        let cy = rect.center().y;
+                        let bar_r = egui::Rect::from_min_size(egui::pos2(rect.left() + 10.0, cy - 2.0), Vec2::new(38.0, 4.0));
+                        ui.painter().rect_filled(bar_r, 2.0, LINE);
+                        if used > 0 {
+                            let mut f = bar_r;
+                            f.set_width(bar_r.width() * frac.clamp(0.0, 1.0));
+                            ui.painter().rect_filled(f, 2.0, col);
+                        }
+                        if let Some(g) = galley {
+                            ui.painter().galley(egui::pos2(bar_r.right() + 7.0, cy - g.size().y / 2.0), g, text_col);
+                        }
+                    }
                     let speed = if tps > 0.0 { lf!("\nspeed: {tps:.0} tok/s", "\nшвидкість: {tps:.0} ток/с") } else { String::new() };
                     let ctx_tip = lf!(
                         "Context: {} / {} tokens ({:.0}%){speed}\nAt 75% old tool outputs are compacted automatically.\nClick for Context Inspector (/context)",
@@ -296,7 +315,7 @@ pub fn sidebar(app: &mut DamaskApp, ctx: &egui::Context) {
                     egui::Button::new(RichText::new(l!("✎  New session", "✎  Нова сесія")).size(13.0).color(TX))
                         .fill(CARD)
                         .stroke(Stroke::new(1.0, LINE))
-                        .rounding(10.0)
+                        .rounding(8.0)
                         .min_size(Vec2::new(ui.available_width(), 34.0)),
                 );
                 if r.on_hover_text("Ctrl+T").clicked() {
@@ -308,6 +327,8 @@ pub fn sidebar(app: &mut DamaskApp, ctx: &egui::Context) {
                 }
             });
             egui::TopBottomPanel::bottom("side_foot").frame(egui::Frame::none().inner_margin(Margin::symmetric(10.0, 8.0))).show_separator_line(false).show_inside(ui, |ui| {
+                let r = ui.max_rect();
+                ui.painter().hline(egui::Rangef::new(r.left() - 10.0, r.right() + 10.0), r.top() - 7.5, Stroke::new(1.0, LINE_SOFT));
                 ui.horizontal(|ui| {
                     if side_link(ui, l!("⚙  Settings", "⚙  Налаштування")).clicked() {
                         app.ui.settings = true;
@@ -372,6 +393,9 @@ fn session_list(app: &mut DamaskApp, ui: &mut egui::Ui) {
         let name = app.cfg.sessions[i].name.clone();
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
         let hovered = ui.rect_contains_pointer(rect);
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if on || hovered {
             ui.painter().rect_filled(rect, 8.0, if on { CARD2 } else { CARD });
         }
@@ -736,7 +760,7 @@ click — turn on: the agent will make a plan, then run it to the end on its own
                                     };
                                     let label = if tight { "⟳" } else { l!("⟳ Autonomous", "⟳ Автономно") };
                                     let r = if on {
-                                        paint_btn(ui, RichText::new(label).size(12.5).color(BLUE), BLUE, Some(Color32::from_rgb(0x18, 0x24, 0x3a)), Color32::from_rgb(0x1e, 0x2d, 0x48), Stroke::new(1.0, Color32::from_rgb(0x2f, 0x4a, 0x7a)), 8.0, 0.0)
+                                        paint_btn(ui, RichText::new(label).size(12.5).color(TX), TX, Some(Color32::from_rgb(0x20, 0x27, 0x38)), HOVER2, Stroke::new(1.0, Color32::from_rgb(0x46, 0x52, 0x6e)), 8.0, 0.0)
                                     } else {
                                         ghost(ui, RichText::new(label).color(DIM), "")
                                     };
@@ -764,14 +788,26 @@ pub fn right_panel(app: &mut DamaskApp, ctx: &egui::Context) {
                 let has_new_err = app.events.back().map(|e| e.kind == EvKind::Error).unwrap_or(false);
                 for (tab, label) in [(Tab::Plan, l!("📋 Plan", "📋 План")), (Tab::Events, l!("📡 Events", "📡 Події")), (Tab::System, l!("🖥 System", "🖥 Система")), (Tab::Project, l!("📁 Project", "📁 Проєкт"))] {
                     let on = app.ui.tab == tab;
-                    let mut text = RichText::new(label).size(12.0).color(if on { TX } else { FAINT });
-                    if tab == Tab::Events && has_new_err && !on {
-                        text = text.color(RED);
-                    }
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text.text(), egui::FontId::proportional(12.0), if on { TX } else if tab == Tab::Events && has_new_err { RED } else { FAINT });
+                    let hov = resp.hovered();
+                    if hov {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if !on {
+                            ui.painter().rect_filled(rect.shrink2(Vec2::new(4.0, 5.0)), 7.0, HOVER.linear_multiply(0.6));
+                        }
+                    }
+                    let col = if on {
+                        TX
+                    } else if tab == Tab::Events && has_new_err {
+                        RED
+                    } else if hov {
+                        DIM
+                    } else {
+                        FAINT
+                    };
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.5), col);
                     if on {
-                        ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(2.0, ACC));
+                        ui.painter().hline(egui::Rangef::new(rect.left() + 10.0, rect.right() - 10.0), rect.bottom() - 1.0, Stroke::new(2.0, ACC_HI));
                     }
                     if resp.clicked() {
                         app.ui.tab = tab;
@@ -1273,5 +1309,12 @@ mod tests {
         let mut s = String::from("look at\n");
         append_path(&mut s, "C:\\c.md");
         assert_eq!(s, "look at\nC:\\c.md");
+    }
+
+    #[test]
+    fn top_bar_buttons_have_symmetric_vertical_margins() {
+        assert_eq!(TOP_BAR_H, 48.0);
+        assert_eq!(BTN_H, 30.0);
+        assert_eq!((TOP_BAR_H - BTN_H) / 2.0, 9.0);
     }
 }
