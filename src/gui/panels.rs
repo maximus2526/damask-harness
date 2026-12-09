@@ -6,11 +6,13 @@ use crate::agent::{todos_done, TodoStatus};
 use crate::config::{Permission, ThinkingLevel};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 
-fn slash() -> [(&'static str, &'static str); 11] {
+fn slash() -> [(&'static str, &'static str); 13] {
     [
         ("/compact", l!("compact the context now", "стиснути контекст зараз")),
         ("/context", l!("inspect context window usage", "інспектор вікна контексту")),
         ("/orchestra", l!("multi-agent Orchestra mode (DAG & workers)", "мультиагентний режим Оркестратора (DAG і воркери)")),
+        ("/diff", l!("inspect git diff of project changes", "переглянути git diff змін у проєкті")),
+        ("/fork", l!("branch / fork current session", "розгалужити поточну сесію")),
         ("/clear", l!("clear the session history", "очистити історію сесії")),
         ("/retry", l!("retry the last request", "повторити останній запит")),
         ("/undo", l!("undo file changes from the last request", "відкотити зміни файлів останнього запиту")),
@@ -416,6 +418,13 @@ fn session_menu(app: &mut DamaskApp, ui: &mut egui::Ui, i: usize, name: &str) {
         app.ui.rename = Some((i, name.to_string()));
         ui.close_menu();
     }
+    if ui.button(l!("⑂ Fork session", "⑂ Розгалужити сесію")).clicked() {
+        if i != app.cfg.active {
+            app.switch_session(i);
+        }
+        app.fork_session();
+        ui.close_menu();
+    }
     if ui.button(l!("⬇ Export to Markdown", "⬇ Експорт у Markdown")).clicked() {
         app.switch_session(i);
         app.export();
@@ -556,17 +565,44 @@ pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Acti
                     // вкладення
                     if !app.attach.is_empty() {
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                             let mut rm = None;
                             for (i, p) in app.attach.iter().enumerate() {
                                 let name = std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                                if chip(ui, format!("🖼 {}  ✕", short(&name, 24)), false).on_hover_text(p).clicked() {
-                                    rm = Some(i);
-                                }
+                                let tex = app.get_image_tex(ui.ctx(), p);
+                                let resp = egui::Frame::none()
+                                    .fill(CARD)
+                                    .stroke(Stroke::new(1.0, LINE))
+                                    .rounding(9.0)
+                                    .inner_margin(Margin::symmetric(6.0, 3.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if let Some((tex, [w, h])) = tex {
+                                                if w > 0 && h > 0 {
+                                                    let scale = (26.0 / w as f32).min(26.0 / h as f32);
+                                                    let sz = Vec2::new((w as f32 * scale).max(6.0), (h as f32 * scale).max(6.0));
+                                                    ui.add(egui::Image::new((tex.id(), sz)).rounding(4.0));
+                                                } else {
+                                                    ui.label("🖼");
+                                                }
+                                            } else {
+                                                ui.label("🖼");
+                                            }
+                                            ui.label(RichText::new(short(&name, 24)).size(12.0).color(DIM));
+                                            if icon(ui, "✕", l!("Remove attachment", "Прибрати вкладення")).clicked() {
+                                                rm = Some(i);
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                resp.on_hover_text(p);
                             }
                             if let Some(i) = rm {
                                 app.attach.remove(i);
                             }
                         });
+                        ui.add_space(4.0);
                     }
                     // план готовий → головна дія тут, під рукою
                     if app.can_execute_plan() && !(app.cfg.show_right && app.ui.tab == Tab::Plan) {
@@ -601,6 +637,9 @@ pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Acti
                             let send_now = consume_enter(ui, id);
                             // ↑ у порожньому полі — повернути останній запит
                             let has_focus = ui.ctx().memory(|m| m.has_focus(id));
+                            if has_focus && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+                                app.paste_clipboard_image();
+                            }
                             if has_focus && app.input.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                                 if let Some(m) = app.active().history.iter().rev().find(|m| m.role == "user" && !m.auto) {
                                     app.input = super::chat::visible_user_text(&m.content.as_text()).to_string();
@@ -640,7 +679,7 @@ pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Acti
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                if tool_btn(ui, RichText::new("📎").color(DIM), l!("Attach an image (or drag a file into the window)", "Прикріпити зображення (або перетягни файл у вікно)")).clicked() {
+                                if tool_btn(ui, RichText::new("📎").color(DIM), l!("Attach or paste (Ctrl+V) an image (or drag a file into the window)", "Прикріпити або вставити (Ctrl+V) зображення (або перетягни файл у вікно)")).clicked() {
                                     app.attach_files();
                                 }
                                 let cwd = app.active().cwd_path();
@@ -1107,6 +1146,99 @@ fn project_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
             super::open_path(&d);
         }
     });
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(faint(l!("GIT CHANGES", "ЗМІНИ GIT")));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon(ui, "⟳", l!("Refresh git status", "Оновити git status")).clicked() {
+                app.refresh_git();
+            }
+        });
+    });
+    match app.git.clone() {
+        Some(git) => {
+            let branch = if git.branch.is_empty() { "HEAD" } else { git.branch.as_str() };
+            let n_files = git.files.len();
+            ui.horizontal_wrapped(|ui| {
+                egui::Frame::none()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .rounding(8.0)
+                    .inner_margin(Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("🌿 {branch}")).monospace().size(11.5).color(GREEN));
+                    });
+                ui.label(faint(if n_files == 0 {
+                    l!("clean", "чисто").to_string()
+                } else {
+                    lf!("{n_files} changed", "змінено: {n_files}")
+                }));
+            });
+            if !git.files.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if chip(ui, l!("👁 Full Diff", "👁 Повний diff"), false).clicked() {
+                        app.open_diff(None);
+                    }
+                    if !app.is_running()
+                        && chip(ui, l!("🔍 Review Diff", "🔍 Рев'ю diff"), false)
+                            .on_hover_text(l!("Ask the agent to review uncommitted git changes", "Попросити агента перевірити незакомічені зміни git"))
+                            .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        app.send_text(
+                            "Review the current uncommitted git diff and flag any bugs, edge cases, or improvements.".into(),
+                            vec![],
+                            &ctx,
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                let mut open_file: Option<String> = None;
+                for f in git.files.iter().take(25) {
+                    let badge_col = match f.status.as_str() {
+                        "M" | "MM" | "AM" => YELLOW,
+                        "A" | "??" => GREEN,
+                        "D" => RED,
+                        _ => BLUE,
+                    };
+                    let r = egui::Frame::none()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE_SOFT))
+                        .rounding(7.0)
+                        .inner_margin(Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{:<2}", f.status)).monospace().size(11.0).color(badge_col));
+                                ui.label(RichText::new(short(&f.path, 34)).monospace().size(11.5).color(TX));
+                            });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_text(lf!("{}\nclick — inspect diff", "{}\nклік — переглянути diff", f.path));
+                    if r.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        open_file = Some(f.path.clone());
+                    }
+                    ui.add_space(2.0);
+                }
+                if n_files > 25 {
+                    ui.label(faint(lf!("… and {} more", "… і ще {}", n_files - 25)));
+                }
+                if let Some(p) = open_file {
+                    app.open_diff(Some(p));
+                }
+            } else {
+                ui.label(faint(l!("Working tree clean.", "Робоче дерево чисте.")));
+            }
+        }
+        None => {
+            ui.label(faint(l!("Not a git repository.", "Не є git-репозиторієм.")));
+        }
+    }
 }
 
 /// Дописати перетягнутий шлях у поле вводу через пробіл (не зліплюючи з текстом і попереднім шляхом).

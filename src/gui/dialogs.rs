@@ -67,6 +67,9 @@ pub fn show_all(app: &mut DamaskApp, ctx: &egui::Context) {
     if app.ui.orchestra {
         super::orchestra_ui::show(app, ctx);
     }
+    if app.ui.diff_modal.is_some() {
+        diff_inspector(app, ctx);
+    }
     if app.ask.is_some() {
         ask(app, ctx);
     }
@@ -305,6 +308,7 @@ fn page_general(app: &mut DamaskApp, ui: &mut egui::Ui) {
         ("Ctrl+Enter", l!("autonomous mode", "автономний режим")),
         ("Esc", l!("close menu / stop", "закрити меню / зупинити")),
         ("Ctrl+K", l!("command palette", "командна палітра")),
+        ("Ctrl+F", l!("search in chat", "пошук у чаті")),
         ("Ctrl+T", l!("new session", "нова сесія")),
         ("Ctrl+,", l!("settings", "налаштування")),
     ] {
@@ -1199,6 +1203,8 @@ fn ask(app: &mut DamaskApp, ctx: &egui::Context) {
 enum PalItem {
     Session(usize),
     NewSession,
+    Fork,
+    Diff,
     Complex,
     Settings,
     Folder,
@@ -1217,6 +1223,8 @@ fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
     let mut items: Vec<(String, String, PalItem)> = Vec::new();
     items.extend([
         (l!("+ New session", "+ Нова сесія").to_string(), "Ctrl+T".to_string(), PalItem::NewSession),
+        (l!("⑂ Fork session", "⑂ Розгалужити сесію").into(), "/fork".into(), PalItem::Fork),
+        (l!("👁 Git Diff Inspector", "👁 Інспектор Git Diff").into(), "/diff".into(), PalItem::Diff),
         (l!("⟳ Autonomous mode: on/off", "⟳ Автономний режим: увімк./вимк.").into(), "Ctrl+Enter".into(), PalItem::Complex),
         (l!("⬇ Models: Damask Engine and Qwen4", "⬇ Моделі: Damask Engine і Qwen4").into(), l!("download", "завантажити").into(), PalItem::Models),
         (l!("🖥 System: monitoring and models", "🖥 Система: моніторинг і моделі").into(), l!("panel", "панель").into(), PalItem::Tab(Tab::System)),
@@ -1294,6 +1302,8 @@ fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
         match items.swap_remove(idx).2 {
             PalItem::Session(i) => app.switch_session(i),
             PalItem::NewSession => app.new_session(),
+            PalItem::Fork => app.fork_session(),
+            PalItem::Diff => app.open_diff(None),
             PalItem::Complex => app.ui.autonomous = !app.ui.autonomous,
             PalItem::Settings => app.ui.settings = true,
             PalItem::Models => super::model_manager::open(app),
@@ -1461,6 +1471,45 @@ fn context_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
         app.start(Job::Compact, ctx);
     } else if close {
         app.ui.context_modal = false;
+    }
+}
+
+fn diff_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
+    let Some((title, diff)) = app.ui.diff_modal.clone() else { return };
+    let width = (ctx.screen_rect().width() - 48.0).clamp(320.0, 860.0);
+    let max_h = (ctx.screen_rect().height() * 0.72).min(560.0);
+    let mut copied = false;
+    let close = modal(ctx, "diff_inspector", &title, width, |ui| {
+        if diff.trim().is_empty() {
+            ui.add_space(6.0);
+            ui.label(dim(l!(
+                "No diff to display (working tree clean or file unchanged).",
+                "Немає змін для показу (робоче дерево чисте або файл не змінено)."
+            )));
+            ui.add_space(8.0);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("diff_inspector_scroll")
+                .max_height(max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 6.0);
+                    super::markdown::render(ui, &format!("```diff\n{diff}\n```"), 9_887_123);
+                });
+            ui.add_space(8.0);
+        }
+        ui.horizontal(|ui| {
+            if !diff.trim().is_empty() && chip(ui, l!("⧉ Copy diff", "⧉ Копіювати diff"), false).clicked() {
+                copied = true;
+            }
+        });
+    });
+    if copied {
+        ctx.copy_text(diff);
+        app.toast(l!("Copied", "Скопійовано"));
+    }
+    if close {
+        app.ui.diff_modal = None;
     }
 }
 

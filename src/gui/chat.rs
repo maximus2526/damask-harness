@@ -17,12 +17,14 @@ fn tool_icon(name: &str) -> &'static str {
         "bash" => "⌨",
         "read" => "📄",
         "write" => "✏",
-        "edit" => "✎",
+        "edit" | "multi_edit" => "✎",
         "ls" => "📁",
         "grep" => "🔍",
-        "glob" => "🔎",
+        "glob" | "subagent" => "🔎",
         "todo" => "📋",
         "fetch" => "🌐",
+        "screenshot" => "📷",
+        "show_image" => "🖼",
         _ => "🔌",
     }
 }
@@ -36,13 +38,86 @@ fn suggest() -> [(&'static str, &'static str); 4] {
     ]
 }
 
+fn message_matches_query(m: &Message, q_lower: &str, results: &HashMap<&str, &Message>, show_thinking: bool) -> bool {
+    match m.role.as_str() {
+        "user" if m.auto => false,
+        "user" => visible_user_text(&m.content.as_text()).to_lowercase().contains(q_lower),
+        "assistant" => {
+            if strip_done(&m.content.as_text()).to_lowercase().contains(q_lower) {
+                return true;
+            }
+            if show_thinking && m.reasoning.as_ref().is_some_and(|r| r.to_lowercase().contains(q_lower)) {
+                return true;
+            }
+            m.tool_calls.as_ref().is_some_and(|calls| {
+                calls.iter().any(|c| {
+                    c.function.name.to_lowercase().contains(q_lower)
+                        || c.function.arguments.to_lowercase().contains(q_lower)
+                        || results.get(c.id.as_str()).is_some_and(|r| r.content.as_text().to_lowercase().contains(q_lower))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+fn count_search_matches(h: &[Message], q_lower: &str, show_thinking: bool) -> usize {
+    let results: HashMap<&str, &Message> = h.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m))).collect();
+    h.iter().filter(|m| message_matches_query(m, q_lower, &results, show_thinking)).count()
+}
+
 pub fn show(app: &mut DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let visible: usize = app.active().history.iter().filter(|m| m.role != "system").count();
-    if visible == 0 && !app.running_here() {
+    if visible == 0 && !app.running_here() && !app.ui.chat_search {
         // вузьке вікно: по боках робочої області лишається відступ 20 px
         let r = ui.available_rect_before_wrap().shrink2(Vec2::new(20.0, 0.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| empty_state(app, ui, actions));
         return;
+    }
+    if app.ui.chat_search {
+        let q = app.ui.chat_search_q.trim().to_lowercase();
+        let match_count = if q.is_empty() { 0 } else { count_search_matches(&app.active().history, &q, app.cfg.ui.show_thinking) };
+        let w = (ui.available_width() - 44.0).clamp(200.0, 780.0);
+        let pad = ((ui.available_width() - w) / 2.0).max(22.0);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            egui::Frame::none()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, LINE))
+                .rounding(10.0)
+                .inner_margin(Margin::symmetric(10.0, 5.0))
+                .show(ui, |ui| {
+                    ui.set_width((w - 20.0).max(160.0));
+                    ui.horizontal(|ui| {
+                        ui.label(faint("🔍"));
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut app.ui.chat_search_q)
+                                .hint_text(l!("Search messages in this chat…", "Пошук повідомлень у цьому чаті…"))
+                                .desired_width((ui.available_width() - 190.0).max(110.0)),
+                        );
+                        if app.ui.chat_search_focus {
+                            r.request_focus();
+                            app.ui.chat_search_focus = false;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, "✕", l!("Close search (Esc)", "Закрити пошук (Esc)")).clicked() {
+                                app.ui.chat_search = false;
+                                app.ui.chat_search_q.clear();
+                            }
+                            if !q.is_empty() {
+                                let label = if match_count == 0 {
+                                    l!("0 matches", "0 збігів").to_string()
+                                } else {
+                                    lf!("showing {match_count} match(es)", "показано збігів: {match_count}")
+                                };
+                                ui.label(RichText::new(label).size(11.5).color(if match_count > 0 { BLUE } else { FAINT }));
+                            }
+                        });
+                    });
+                });
+        });
+        ui.add_space(2.0);
     }
     egui::ScrollArea::vertical().id_salt(("chat", app.active().id)).stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
         let w = (ui.available_width() - 44.0).clamp(200.0, 780.0);
@@ -145,7 +220,9 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let s = app.active();
     let h = &s.history;
     let results: HashMap<&str, &Message> = h.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m))).collect();
-    let start = h.len().saturating_sub(app.ui.show_n);
+    let search_q = if app.ui.chat_search { app.ui.chat_search_q.trim().to_lowercase() } else { String::new() };
+    let filtering = !search_q.is_empty();
+    let start = if filtering { 0 } else { h.len().saturating_sub(app.ui.show_n) };
     if start > 0 {
         ui.vertical_centered(|ui| {
             if chip(ui, lf!("↑ show earlier ({start})", "↑ показати раніші ({start})"), false).clicked() {
@@ -159,21 +236,25 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     // ходи з контрольними точками (для кнопки «Відкотити»)
     let cps: Vec<(usize, u64)> = h.iter().enumerate().filter(|(_, m)| m.role == "user" && m.cp > 0).map(|(i, m)| (i, m.cp)).collect();
     let mut prev_todo = false; // кілька «план оновлено» поспіль показуємо одним рядком
+    let mut shown_matches = 0usize;
     for (i, m) in h.iter().enumerate().skip(start) {
+        if filtering && !message_matches_query(m, &search_q, &results, app.cfg.ui.show_thinking) {
+            continue;
+        }
         if m.role != "tool" && m.role != "assistant" {
             prev_todo = false;
         }
-        match m.role.as_str() {
+        let mut render_msg = |ui: &mut egui::Ui, prev_todo: &mut bool| match m.role.as_str() {
             "user" if m.auto => {
                 let t = m.content.as_text();
-                if t != "[image from read]" {
+                if t != "[image from read]" && !t.starts_with("[image from ") {
                     divider(ui, stage_label(&t), FAINT, &short(&t, 600));
                 }
             }
             "user" if is_plan_execution(&m.content.as_text()) => {
                 divider(ui, l!("▶  Running the plan", "▶  Виконання за планом"), BLUE, visible_user_text(&m.content.as_text()));
             }
-            "user" => user_bubble(ui, m, i, busy, (s.id, &cps), actions),
+            "user" => user_bubble(app, ui, m, i, busy, (s.id, &cps), actions),
             "assistant" => {
                 if let Some(r) = m.reasoning.as_ref().filter(|_| app.cfg.ui.show_thinking) {
                     thinking(ui, r, m.ms, ("think", s.id, i));
@@ -183,18 +264,39 @@ fn messages(app: &DamaskApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     assistant_card(app, ui, &text, i as u64 + s.id as u64 * 100_000, Some(i) == last_assistant && !busy, (m.pp, m.tg), actions);
                 }
                 if !text.is_empty() {
-                    prev_todo = false;
+                    *prev_todo = false;
                 }
                 if let Some(calls) = &m.tool_calls {
                     let todo_only = !calls.is_empty() && calls.iter().all(|c| c.function.name == "todo");
-                    if !(todo_only && prev_todo) {
+                    if !(todo_only && *prev_todo) {
                         tool_group(app, ui, calls, &results, (s.id, i));
                     }
-                    prev_todo = todo_only;
+                    *prev_todo = todo_only;
                 }
             }
             _ => {}
+        };
+        if filtering {
+            shown_matches += 1;
+            egui::Frame::none()
+                .stroke(Stroke::new(1.0, ACC.linear_multiply(0.45)))
+                .rounding(12.0)
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(l!("🔍 match", "🔍 збіг")).size(11.0).color(ACC));
+                    render_msg(ui, &mut prev_todo);
+                });
+            ui.add_space(6.0);
+        } else {
+            render_msg(ui, &mut prev_todo);
         }
+    }
+    if filtering && shown_matches == 0 {
+        ui.add_space(20.0);
+        ui.vertical_centered(|ui| {
+            ui.label(dim(l!("No messages match your search.", "Немає повідомлень за цим запитом.")));
+        });
     }
 }
 
@@ -257,7 +359,7 @@ pub fn visible_user_text(t: &str) -> &str {
     }
 }
 
-fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, &[(usize, u64)]), actions: &mut Vec<Action>) {
+fn user_bubble(app: &DamaskApp, ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, &[(usize, u64)]), actions: &mut Vec<Action>) {
     let raw = m.content.as_text();
     let mode = if raw.contains("\n\n[Planning mode]") {
         Some(l!("📋 planning", "📋 планування"))
@@ -267,7 +369,16 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, 
         None
     };
     let text = visible_user_text(&raw).to_string();
-    let imgs = m.content.image_count();
+    let image_urls: Vec<&str> = match &m.content {
+        crate::openai::Content::Parts(ps) => ps
+            .iter()
+            .filter_map(|p| match p {
+                crate::openai::Part::ImageUrl { image_url } => Some(image_url.url.as_str()),
+                _ => None,
+            })
+            .collect(),
+        crate::openai::Content::Text(_) => Vec::new(),
+    };
     let top = ui.cursor().top();
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         let max = ui.available_width() * 0.8;
@@ -278,14 +389,61 @@ fn user_bubble(ui: &mut egui::Ui, m: &Message, i: usize, busy: bool, cps: (u32, 
             .show(ui, |ui| {
                 ui.set_max_width(max);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&text).size(14.0).color(TX)).wrap());
+                    if !text.is_empty() || image_urls.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&text).size(14.0).color(TX)).wrap());
+                    }
                     if let Some(mode) = mode {
                         ui.label(RichText::new(mode).size(11.0).color(BLUE));
                     }
+                    if !image_urls.is_empty() {
+                        if !text.is_empty() {
+                            ui.add_space(4.0);
+                        }
+                        let mut failed_imgs = 0usize;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for (idx, url) in image_urls.iter().enumerate() {
+                                use std::hash::{Hash, Hasher};
+                                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                                url.hash(&mut hasher);
+                                let key = format!("user_img:{:x}", hasher.finish());
+                                if let Some((tex, [w, h])) = app.get_data_url_tex(ui.ctx(), &key, url) {
+                                    if w > 0 && h > 0 {
+                                        let max_w = 260.0f32.min((max - 28.0).max(48.0));
+                                        let max_h = 180.0f32;
+                                        let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+                                        let sz = Vec2::new((w as f32 * scale).max(24.0), (h as f32 * scale).max(24.0));
+                                        let frame_resp = egui::Frame::none()
+                                            .fill(CODE_BG)
+                                            .stroke(Stroke::new(1.0, LINE))
+                                            .rounding(8.0)
+                                            .inner_margin(Margin::same(2.0))
+                                            .show(ui, |ui| {
+                                                ui.add(egui::Image::new((tex.id(), sz)).rounding(6.0).sense(egui::Sense::click()))
+                                            });
+                                        let resp = frame_resp.inner.on_hover_text(lf!("{w}×{h} · click to open", "{w}×{h} · клік — відкрити"));
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            let dir = std::env::temp_dir().join("damask-preview");
+                                            if let Some(p) = super::data_url_to_file(url, &dir, idx) {
+                                                super::open_path(std::path::Path::new(&p));
+                                            } else if std::path::Path::new(url).exists() {
+                                                super::open_path(std::path::Path::new(url));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                failed_imgs += 1;
+                            }
+                        });
+                        if failed_imgs > 0 {
+                            ui.label(faint(lf!("🖼 images: {failed_imgs}", "🖼 {failed_imgs} зображ.")));
+                        }
+                    }
                 });
-                if imgs > 0 {
-                    ui.label(faint(lf!("🖼 images: {imgs}", "🖼 {imgs} зображ.")));
-                }
             })
             .response;
         let _ = r;
@@ -772,5 +930,37 @@ mod visible_tests {
         let (clean, paths) = super::extract_media("Captured\n[MEDIA:C:\\tmp\\shot.png]\nDone");
         assert_eq!(clean, "Captured\nDone");
         assert_eq!(paths, vec!["C:\\tmp\\shot.png"]);
+    }
+
+    #[test]
+    fn tool_icons_cover_new_tools() {
+        assert_eq!(super::tool_icon("multi_edit"), "✎");
+        assert_eq!(super::tool_icon("screenshot"), "📷");
+        assert_eq!(super::tool_icon("show_image"), "🖼");
+        assert_eq!(super::tool_icon("subagent"), "🔎");
+    }
+
+    #[test]
+    fn chat_search_matches_user_assistant_and_tools() {
+        use crate::openai::{FunctionCall, Message, ToolCallMsg};
+        let mut h = vec![
+            Message::system("sys prompt"),
+            Message::auto_user("[image from screenshot]"),
+            Message::user("fix the login bug\n\n[Planning mode] ignore"),
+            Message::assistant("Checking auth module", Some(vec![ToolCallMsg {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: FunctionCall { name: "grep".into(), arguments: r#"{"pattern":"jwt"}"#.into() },
+            }])),
+            Message::tool("c1", "src/auth.rs:42: verify_token"),
+        ];
+        h[3].reasoning = Some("Let's inspect jwt validation".into());
+
+        assert_eq!(super::count_search_matches(&h, "login", false), 1);
+        assert_eq!(super::count_search_matches(&h, "ignore", false), 0); // hidden planning marker
+        assert_eq!(super::count_search_matches(&h, "verify_token", false), 1); // tool output matched on assistant
+        assert_eq!(super::count_search_matches(&h, "validation", false), 0); // reasoning hidden
+        assert_eq!(super::count_search_matches(&h, "validation", true), 1); // reasoning visible
+        assert_eq!(super::count_search_matches(&h, "screenshot", true), 0); // auto marker skipped
     }
 }

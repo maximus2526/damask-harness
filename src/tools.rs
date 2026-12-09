@@ -626,6 +626,17 @@ fn run_write(args: &Value, ctx: &ToolCtx) -> String {
     }
 }
 
+fn parse_edit_pairs(arr: &[Value]) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::with_capacity(arr.len());
+    for (i, e) in arr.iter().enumerate() {
+        match (str_arg(e, "old_text"), str_arg(e, "new_text")) {
+            (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
+            _ => return Err(format!("ERROR: edit #{} needs old_text and new_text", i + 1)),
+        }
+    }
+    Ok(pairs)
+}
+
 // --- edit (заміна; терпить розбіжності у відступах; кілька правок за раз) ----
 fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     let p = match str_arg(args, "path") {
@@ -634,20 +645,17 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     };
     let all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
     // список правок: edits=[{old_text,new_text}] або одна пара
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
-        for (i, e) in arr.iter().enumerate() {
-            match (str_arg(e, "old_text"), str_arg(e, "new_text")) {
-                (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
-                _ => return format!("ERROR: edits[{i}] needs old_text and new_text"),
-            }
+    let pairs: Vec<(String, String)> = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+        match parse_edit_pairs(arr) {
+            Ok(p) => p,
+            Err(e) => return e,
         }
     } else {
         match (str_arg(args, "old_text"), str_arg(args, "new_text")) {
-            (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
+            (Ok(o), Ok(n)) => vec![(o.to_string(), n.to_string())],
             (Err(e), _) | (_, Err(e)) => return e,
         }
-    }
+    };
     let path = resolve(ctx.cwd, p);
     let orig = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -696,6 +704,42 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     }
 }
 
+fn run_multi_edit(args: &Value, ctx: &ToolCtx) -> String {
+    let p = match str_arg(args, "path") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let arr = match args.get("edits").and_then(|v| v.as_array()) {
+        Some(a) if !a.is_empty() => a,
+        Some(_) => return "ERROR: 'edits' array must not be empty".into(),
+        None => return "ERROR: argument 'edits' is missing or not an array".into(),
+    };
+    let pairs = match parse_edit_pairs(arr) {
+        Ok(pairs) => pairs,
+        Err(e) => return e,
+    };
+    let full = resolve(ctx.cwd, p);
+    let orig = match fs::read_to_string(&full) {
+        Ok(s) => s,
+        Err(e) => return format!("ERROR: cannot read {p}: {e}"),
+    };
+    let mut buf = orig.clone();
+    for (i, (old, new)) in pairs.iter().enumerate() {
+        let idx = i + 1;
+        match apply_edit_inner(&buf, old, new, false, false) {
+            Ok(r) => buf = r.text,
+            Err(e) => return format!("ERROR: edit #{idx} {e} in {p}. No changes were made."),
+        }
+    }
+    if buf != orig {
+        ctx.snapshot(&full);
+        if let Err(e) = fs::write(&full, &buf) {
+            return format!("ERROR: cannot write {p}: {e}");
+        }
+    }
+    format!("OK: applied {} edit(s) to {}", pairs.len(), rel(ctx.cwd, &full))
+}
+
 struct EditResult {
     text: String,
     line: usize,
@@ -703,28 +747,45 @@ struct EditResult {
     fuzzy: bool,
 }
 
-/// Одна заміна: спершу точно, потім без урахування відступів і пробілів у кінці рядків.
-fn apply_edit(s: &str, old: &str, new: &str, all: bool) -> Result<EditResult, String> {
+fn normalize_edit_eol(s: &str, old: &str, new: &str) -> (String, String, bool) {
+    // файли з CRLF: модель зазвичай шле LF
+    let crlf = s.contains("\r\n");
+    if crlf && !old.contains("\r\n") {
+        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"), crlf)
+    } else {
+        (old.to_string(), new.to_string(), crlf)
+    }
+}
+
+fn apply_edit_inner(s: &str, old: &str, new: &str, all: bool, allow_fuzzy: bool) -> Result<EditResult, String> {
     if old.is_empty() {
         return Err("old_text is empty; use write to create files".into());
     }
-    // файли з CRLF: модель зазвичай шле LF
-    let crlf = s.contains("\r\n");
-    let (old_n, new_n) = if crlf && !old.contains("\r\n") {
-        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
-    } else {
-        (old.to_string(), new.to_string())
-    };
+    let (old_n, new_n, crlf) = normalize_edit_eol(s, old, new);
     let count = s.matches(&old_n).count();
     if count > 1 && !all {
-        return Err(format!("old_text occurs {count} times; add surrounding lines or set replace_all=true"));
+        return Err(if allow_fuzzy {
+            format!("old_text occurs {count} times; add surrounding lines or set replace_all=true")
+        } else {
+            format!("old_text matched {count} times; add surrounding lines to make it unique")
+        });
     }
     if count >= 1 {
         let line = s[..s.find(&old_n).unwrap_or(0)].matches('\n').count() + 1;
         let text = if all { s.replace(&old_n, &new_n) } else { s.replacen(&old_n, &new_n, 1) };
         return Ok(EditResult { text, line, count: if all { count } else { 1 }, fuzzy: false });
     }
-    fuzzy_edit(s, old, new, crlf).ok_or_else(|| format!("old_text not found.{}", closest_hint(s, old)))
+    if allow_fuzzy {
+        if let Some(res) = fuzzy_edit(s, old, new, crlf) {
+            return Ok(res);
+        }
+    }
+    Err(format!("old_text not found.{}", closest_hint(s, old)))
+}
+
+/// Одна заміна: спершу точно, потім без урахування відступів і пробілів у кінці рядків.
+fn apply_edit(s: &str, old: &str, new: &str, all: bool) -> Result<EditResult, String> {
+    apply_edit_inner(s, old, new, all, true)
 }
 
 /// Пошук блоку рядків, рівних old_text після trim; новий текст отримує відступ знайденого блоку.
@@ -794,7 +855,8 @@ pub fn canonical_name(name: &str) -> &str {
         "bash" | "shell" | "run" | "execute" | "exec" | "cmd" | "terminal" | "run_command" | "run_shell" | "powershell" => "bash",
         "read" | "read_file" | "cat" | "view" | "open" | "view_file" => "read",
         "write" | "write_file" | "create_file" | "save" | "save_file" => "write",
-        "edit" | "edit_file" | "str_replace" | "replace" | "multi_edit" | "multiedit" | "apply_edit" | "str_replace_editor" => "edit",
+        "edit" | "edit_file" | "str_replace" | "replace" | "apply_edit" | "str_replace_editor" => "edit",
+        "multi_edit" | "multiedit" => "multi_edit",
         "ls" | "list" | "list_dir" | "list_files" | "dir" | "list_directory" => "ls",
         "grep" | "search" | "find" | "grep_search" | "search_files" | "ripgrep" | "rg" => "grep",
         "glob" | "find_files" | "search_files_glob" => "glob",
@@ -1537,11 +1599,11 @@ pub fn html_to_text(html: &str) -> String {
 
 /// Тули, яким у режимі Ask потрібне підтвердження.
 pub fn needs_approval(name: &str) -> bool {
-    matches!(name, "bash" | "write" | "edit" | "fetch")
+    matches!(name, "bash" | "write" | "edit" | "multi_edit" | "fetch")
 }
 
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "bash" | "read" | "write" | "edit" | "ls" | "grep" | "glob" | "screenshot" | "show_image" | "fetch")
+    matches!(name, "bash" | "read" | "write" | "edit" | "multi_edit" | "ls" | "grep" | "glob" | "screenshot" | "show_image" | "fetch")
 }
 
 /// Виконати вбудований тул. Повертає текст для message role=tool.
@@ -1551,6 +1613,7 @@ pub fn run(name: &str, args: &Value, ctx: &ToolCtx) -> String {
         "read" => run_read(args, ctx),
         "write" => run_write(args, ctx),
         "edit" => run_edit(args, ctx),
+        "multi_edit" => run_multi_edit(args, ctx),
         "ls" => run_ls(args, ctx),
         "grep" => run_grep(args, ctx),
         "glob" => run_glob(args, ctx),
@@ -1568,6 +1631,10 @@ pub fn summarize_args(name: &str, args: &str) -> String {
     let s = match canonical_name(name) {
         "bash" => pick("cmd").or_else(|| pick("command")),
         "read" | "write" | "edit" | "ls" | "show_image" => pick("path"),
+        "multi_edit" => {
+            let n = v.get("edits").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0);
+            pick("path").map(|p| format!("{p} ({n} edits)"))
+        }
         "screenshot" => pick("mode").or_else(|| pick("path")),
         "grep" | "glob" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| lf!(" in {x}", " у {x}")).unwrap_or_default())),
         "fetch" => pick("url"),
@@ -1597,8 +1664,30 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "edit",
-            "Replace old_text with new_text in a file (unique unless replace_all). For several changes pass edits=[{old_text,new_text}] — applied all-or-nothing.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}),
+            "Replace old_text with new_text in a file (unique unless replace_all).",
+            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_text","new_text"]}),
+        ),
+        ToolDef::new(
+            "multi_edit",
+            "Apply multiple exact search-and-replace edits to one file atomically (all succeed or none written).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": {"type": "string"},
+                                "new_text": {"type": "string"}
+                            },
+                            "required": ["old_text", "new_text"]
+                        }
+                    }
+                },
+                "required": ["path", "edits"]
+            }),
         ),
         ToolDef::new(
             "ls",
@@ -1830,10 +1919,10 @@ mod tests {
     #[test]
     fn defs_are_compact_objects() {
         let all = defs(true);
-        assert_eq!(all.len(), 10);
+        assert_eq!(all.len(), 11);
         let total: usize = all.iter().map(|d| serde_json::to_string(d).unwrap().len()).sum();
         assert!(total < 3200, "схеми тулів мають бути стислими: {total}");
-        assert_eq!(defs(false).len(), 9);
+        assert_eq!(defs(false).len(), 10);
     }
 
     #[test]
@@ -1966,6 +2055,96 @@ mod tests {
             assert!(!needs_approval(t), "{t} should not need approval");
             assert!(is_builtin(t), "{t} should be builtin");
         }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_edit_applies_multiple_hunks_atomically() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_multi_edit_ok"));
+        let snap_dir = dir.join("snap");
+        fs::write(dir.join("code.rs"), "fn alpha() {\r\n    let a = 1;\r\n    let b = 2;\r\n}\r\n").unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: Some(&snap_dir) };
+
+        assert_eq!(canonical_name("multi_edit"), "multi_edit");
+        assert_eq!(canonical_name("multiedit"), "multi_edit");
+        assert!(is_builtin("multi_edit"));
+        assert!(needs_approval("multi_edit"));
+        assert_eq!(
+            summarize_args("multi_edit", r#"{"path":"code.rs","edits":[{"old_text":"a","new_text":"b"},{"old_text":"c","new_text":"d"}]}"#),
+            "code.rs (2 edits)"
+        );
+
+        let out = run(
+            "multi_edit",
+            &json!({
+                "path": "code.rs",
+                "edits": [
+                    {"old_text": "let a = 1;\n    let b = 2;", "new_text": "let a = 10;\n    let b = 20;"},
+                    {"old_text": "fn alpha() {\n    let a = 10;", "new_text": "fn beta() {\n    let a = 10;"}
+                ]
+            }),
+            &ctx,
+        );
+        assert!(out.starts_with("OK: applied 2 edit(s) to code.rs"), "{out}");
+        assert_eq!(
+            fs::read_to_string(dir.join("code.rs")).unwrap(),
+            "fn beta() {\r\n    let a = 10;\r\n    let b = 20;\r\n}\r\n"
+        );
+        assert!(snap_dir.join("manifest.json").exists(), "snapshot should be taken before writing");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_edit_leaves_file_untouched_when_any_hunk_fails() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_multi_edit_fail"));
+        let snap_dir = dir.join("snap");
+        let original = "dup\none\ndup\n";
+        fs::write(dir.join("f.txt"), original).unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: Some(&snap_dir) };
+
+        // edit #1 succeeds in memory, edit #2 is not found -> nothing written, no snapshot
+        let r1 = run(
+            "multi_edit",
+            &json!({
+                "path": "f.txt",
+                "edits": [
+                    {"old_text": "one", "new_text": "ONE"},
+                    {"old_text": "missing", "new_text": "X"}
+                ]
+            }),
+            &ctx,
+        );
+        assert!(r1.starts_with("ERROR: edit #2 old_text not found"), "{r1}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), original);
+        assert!(!snap_dir.join("manifest.json").exists(), "snapshot must not be taken on failure");
+
+        // non-unique match fails cleanly
+        let r2 = run(
+            "multi_edit",
+            &json!({
+                "path": "f.txt",
+                "edits": [
+                    {"old_text": "one", "new_text": "ONE"},
+                    {"old_text": "dup", "new_text": "DUP"}
+                ]
+            }),
+            &ctx,
+        );
+        assert!(r2.starts_with("ERROR: edit #2 old_text matched 2 times"), "{r2}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), original);
+        assert!(!snap_dir.join("manifest.json").exists(), "snapshot must not be taken on failure");
+
+        // empty old_text fails cleanly
+        let r3 = run(
+            "multi_edit",
+            &json!({
+                "path": "f.txt",
+                "edits": [{"old_text": "", "new_text": "x"}]
+            }),
+            &ctx,
+        );
+        assert!(r3.starts_with("ERROR: edit #1"), "{r3}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), original);
         fs::remove_dir_all(&dir).ok();
     }
 }

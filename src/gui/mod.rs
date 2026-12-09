@@ -100,6 +100,8 @@ pub enum Action {
     ExecutePlan,
     Stop,
     Unqueue(usize),
+    ForkSession,
+    OpenDiff(Option<String>),
 }
 
 /// Живий стан мультиагентного оркестратора.
@@ -191,6 +193,12 @@ pub struct UiState {
     pub orchestra: bool,
     /// Назва нового профілю провайдера для збереження.
     pub profile_name: String,
+    /// Модалка інспектора git diff: (заголовок, diff).
+    pub diff_modal: Option<(String, String)>,
+    /// Рядок пошуку в чаті (Ctrl+F).
+    pub chat_search: bool,
+    pub chat_search_q: String,
+    pub chat_search_focus: bool,
 }
 
 pub struct DamaskApp {
@@ -239,6 +247,9 @@ pub struct DamaskApp {
     pub img_cache: std::cell::RefCell<HashMap<String, Option<(egui::TextureHandle, [usize; 2])>>>,
     /// Живий стан мультиагентного оркестратора.
     pub orch: OrchestraRun,
+    /// Стан git робочої теки проєкту.
+    pub git: Option<crate::project::GitSummary>,
+    git_rx: Option<mpsc::Receiver<Option<crate::project::GitSummary>>>,
 }
 
 fn now_hm() -> String {
@@ -360,6 +371,10 @@ impl DamaskApp {
                 context_modal: false,
                 orchestra: false,
                 profile_name: String::new(),
+                diff_modal: None,
+                chat_search: false,
+                chat_search_q: String::new(),
+                chat_search_focus: false,
             },
             title: String::new(),
             conn: Conn::Checking,
@@ -374,6 +389,8 @@ impl DamaskApp {
             mm: model_manager::State::default(),
             img_cache: std::cell::RefCell::new(HashMap::new()),
             orch: OrchestraRun::default(),
+            git: None,
+            git_rx: None,
         };
         cc.egui_ctx.set_zoom_factor(app.cfg.ui.scale);
         if std::env::var_os("MK_MODELS").is_some() {
@@ -409,6 +426,7 @@ impl DamaskApp {
             }
         }
         app.fetch_models();
+        app.refresh_git();
         app
     }
 
@@ -487,6 +505,52 @@ impl DamaskApp {
         });
         self.img_cache.borrow_mut().insert(path.to_string(), loaded.clone());
         loaded
+    }
+
+    /// Декодувати та закешувати текстуру з data-URL зображення для мініатюр у чаті.
+    pub fn get_data_url_tex(&self, ctx: &egui::Context, key: &str, data_url: &str) -> Option<(egui::TextureHandle, [usize; 2])> {
+        if let Some(cached) = self.img_cache.borrow().get(key) {
+            return cached.clone();
+        }
+        let loaded = data_url
+            .split_once("base64,")
+            .and_then(|(_, b64)| b64_decode(b64.trim()))
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let tex = ctx.load_texture(key, color_img, egui::TextureOptions::LINEAR);
+                (tex, size)
+            });
+        self.img_cache.borrow_mut().insert(key.to_string(), loaded.clone());
+        loaded
+    }
+
+    /// Вставити зображення з буфера обміну як тимчасовий PNG і прикріпити до повідомлення.
+    pub fn paste_clipboard_image(&mut self) -> bool {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return false;
+        };
+        let Ok(img) = cb.get_image() else {
+            return false;
+        };
+        let Some(rgba) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) else {
+            return false;
+        };
+        let dir = std::env::temp_dir().join("damask-screenshots");
+        let _ = std::fs::create_dir_all(&dir);
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("paste_{unix_ms}.png"));
+        if rgba.save(&path).is_err() {
+            return false;
+        }
+        self.attach.push(path.to_string_lossy().to_string());
+        self.toast(l!("📋 Pasted image from clipboard", "📋 Вставлено зображення з буфера"));
+        true
     }
 
     /// Асинхронно синхронізувати пул MCP-серверів із поточним конфігом.
@@ -706,6 +770,7 @@ impl DamaskApp {
             let _ = config::save_session(s);
         }
         self.ask = None;
+        self.refresh_git();
         let secs = run.started.elapsed().as_secs();
         // довга робота завершилась, а вікно у фоні — привернути увагу (мигання на панелі задач)
         if secs >= 20 && !ctx.input(|i| i.focused) {
@@ -762,7 +827,7 @@ impl DamaskApp {
     }
 
     /// Надіслати запит: назва сесії, @-файли, звичайний чи автономний режим.
-    fn send_text(&mut self, text: String, images: Vec<String>, ctx: &egui::Context) {
+    pub fn send_text(&mut self, text: String, images: Vec<String>, ctx: &egui::Context) {
         self.touch_active(chat::visible_user_text(&text));
         if self.is_running() {
             // у черзі — сирий текст: @файли прочитаються, коли черга дійде (свіжий вміст)
@@ -852,6 +917,8 @@ impl DamaskApp {
             },
             "/cwd" => self.pick_folder(),
             "/export" => self.export(),
+            "/diff" => self.open_diff(if arg.is_empty() { None } else { Some(arg.to_string()) }),
+            "/fork" => self.fork_session(),
             "/complex" => {
                 if arg.is_empty() {
                     self.ui.autonomous = true;
@@ -865,7 +932,7 @@ impl DamaskApp {
                     self.start_autonomous(arg.to_string(), Vec::new(), ctx);
                 }
             }
-            "/help" | "/" => self.toast(l!("Commands: /clear /compact /context /orchestra /retry /undo /model /think /cwd /export /complex + your own from .damask/commands", "Команди: /clear /compact /context /orchestra /retry /undo /model /think /cwd /export /complex + власні з .damask/commands")),
+            "/help" | "/" => self.toast(l!("Commands: /clear /compact /context /orchestra /diff /fork /retry /undo /model /think /cwd /export /complex + your own from .damask/commands", "Команди: /clear /compact /context /orchestra /diff /fork /retry /undo /model /think /cwd /export /complex + власні з .damask/commands")),
             // «/usr/bin/x не працює» — це текст, а не команда
             _ if looks_like_path(name) => {
                 let images = std::mem::take(&mut self.attach);
@@ -1069,12 +1136,61 @@ impl DamaskApp {
         }
     }
 
+    /// Розгалужити активну сесію (повна копія історії й плану).
+    pub fn fork_session(&mut self) {
+        self.save_active();
+        let src = self.active().clone();
+        let next_id = self.cfg.sessions.iter().map(|s| s.id).max().unwrap_or(0).max(self.cfg.last_id) + 1;
+        self.cfg.last_id = next_id;
+        let forked = config::Session {
+            id: next_id,
+            name: format!("{} (fork)", src.name),
+            model: src.model,
+            thinking: src.thinking,
+            cwd: src.cwd,
+            history: src.history,
+            todos: src.todos,
+            updated: config::unix_now(),
+        };
+        if let Some(task) = self.plan_task.get(&src.id).cloned() {
+            self.plan_task.insert(next_id, task);
+        }
+        self.cfg.sessions.push(forked);
+        self.cfg.active = self.cfg.sessions.len() - 1;
+        self.save_active();
+        self.save_cfg();
+        self.ui.show_n = 80;
+        self.ui.focus_input = true;
+        self.toast(l!("⑂ Session forked", "⑂ Сесію розгалужено"));
+    }
+
+    /// Відкрити модалку інспектора git diff для всього проєкту або окремого файлу.
+    pub fn open_diff(&mut self, path: Option<String>) {
+        let diff = crate::project::git_file_diff(&self.active().cwd_path(), path.as_deref());
+        let title = path.unwrap_or_else(|| "Git Diff (HEAD)".to_string());
+        self.ui.diff_modal = Some((title, diff));
+    }
+
+    /// Оновити git status у фоні для поточної теки активної сесії.
+    pub fn refresh_git(&mut self) {
+        let cwd = self.active().cwd_path();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("git-summary".into())
+            .spawn(move || {
+                let _ = tx.send(project::git_summary(&cwd));
+            })
+            .ok();
+        self.git_rx = Some(rx);
+    }
+
     pub fn rescan_project(&mut self) {
         let cwd = self.active().cwd_path();
         if let Ok(mut p) = self.monitor.disk_path.lock() {
             *p = cwd.to_string_lossy().to_string();
         }
         self.project = ProjectInfo::scan(&cwd);
+        self.refresh_git();
     }
 
     pub fn pick_folder(&mut self) {
@@ -1263,6 +1379,16 @@ impl DamaskApp {
                 self.backends_rx = None;
             }
         }
+        if let Some(rx) = &self.git_rx {
+            match rx.try_recv() {
+                Ok(g) => {
+                    self.git = g;
+                    self.git_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.git_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         while let Ok(msg) = self.action_rx.1.try_recv() {
             self.event(EvKind::Info, msg.clone());
             self.toast(msg);
@@ -1398,6 +1524,8 @@ impl DamaskApp {
                 }
             }
             Action::Stop => self.stop(),
+            Action::ForkSession => self.fork_session(),
+            Action::OpenDiff(path) => self.open_diff(path),
         }
     }
 
@@ -1412,13 +1540,14 @@ impl DamaskApp {
         use egui::{Key, Modifiers};
         // відкрите меню/випадний список закривається своїм Esc — не зупиняємо агента
         let popup = ctx.memory(|m| m.any_popup_open());
-        let (esc, k, t, enter_ctrl, comma) = ctx.input_mut(|i| {
+        let (esc, k, t, enter_ctrl, comma, f) = ctx.input_mut(|i| {
             (
                 !popup && i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::COMMAND, Key::K),
                 i.consume_key(Modifiers::COMMAND, Key::T),
                 i.consume_key(Modifiers::COMMAND, Key::Enter),
                 i.consume_key(Modifiers::COMMAND, Key::Comma),
+                i.consume_key(Modifiers::COMMAND, Key::F),
             )
         });
         if esc {
@@ -1426,10 +1555,11 @@ impl DamaskApp {
                 if let Some((_, _, tx)) = self.ask.take() {
                     let _ = tx.send(Approval::No);
                 }
-            } else if self.ui.palette || self.ui.settings || self.ui.complex || self.ui.confirm_delete.is_some() || self.ui.confirm_start.is_some() || self.ui.confirm_rewind.is_some() || self.ui.rename.is_some() || self.ui.connect || self.ui.models || self.ui.context_modal || self.ui.orchestra {
+            } else if self.ui.palette || self.ui.settings || self.ui.complex || self.ui.confirm_delete.is_some() || self.ui.confirm_start.is_some() || self.ui.confirm_rewind.is_some() || self.ui.rename.is_some() || self.ui.connect || self.ui.models || self.ui.context_modal || self.ui.orchestra || self.ui.diff_modal.is_some() {
                 self.ui.models = false;
                 self.ui.context_modal = false;
                 self.ui.orchestra = false;
+                self.ui.diff_modal = None;
                 self.ui.confirm_rewind = None;
                 self.ui.connect = false;
                 self.ui.palette = false;
@@ -1438,6 +1568,9 @@ impl DamaskApp {
                 self.ui.confirm_delete = None;
                 self.ui.confirm_start = None;
                 self.ui.rename = None;
+            } else if self.ui.chat_search {
+                self.ui.chat_search = false;
+                self.ui.chat_search_q.clear();
             } else if self.is_running() {
                 self.stop();
             }
@@ -1452,6 +1585,14 @@ impl DamaskApp {
         }
         if comma {
             self.ui.settings = true;
+        }
+        if f {
+            self.ui.chat_search = !self.ui.chat_search;
+            if self.ui.chat_search {
+                self.ui.chat_search_focus = true;
+            } else {
+                self.ui.chat_search_q.clear();
+            }
         }
         if enter_ctrl && !self.is_running() {
             self.ui.autonomous = !self.ui.autonomous;
@@ -1510,6 +1651,7 @@ fn worker(cfg: Config, s: config::Session, project: ProjectInfo, pool: Arc<Mutex
     a.mcp = Some(&pool);
     a.checkpoints = Some(checkpoint::session_dir(s.id));
     a.todos = s.todos.clone();
+    a.hooks = project.hooks.clone();
     let res = match job {
         Job::Turn { text, images } => a.run_turn(&mut history, &text, &images, false).map(|_| ()),
         Job::Complex { task, images, minutes, rounds } => {
@@ -1554,7 +1696,7 @@ fn retry_request(raw: &str) -> (String, RetryKind) {
 }
 
 /// Зберегти data-URL зображення у файл `dir/retry-<n>.<ext>` (для повтору запиту з тими ж зображеннями).
-fn data_url_to_file(url: &str, dir: &std::path::Path, n: usize) -> Option<String> {
+pub(super) fn data_url_to_file(url: &str, dir: &std::path::Path, n: usize) -> Option<String> {
     let (head, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
     let ext = match head {
         "image/png" => "png",
