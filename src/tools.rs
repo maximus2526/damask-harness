@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 /// Ліміт виводу тула (символи). ~1.7k токенів.
 pub const OUT_CAP: usize = 6000;
-const SKIP_DIRS: [&str; 6] = ["target", ".git", "node_modules", ".venv", "__pycache__", "dist"];
+const SKIP_DIRS: [&str; 13] = [
+    "target", ".git", "node_modules", ".venv", "__pycache__", "dist",
+    "build", "out", "bin", "obj", ".vs", ".next", ".turbo",
+];
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -102,23 +105,112 @@ fn rel(cwd: &Path, p: &Path) -> String {
     p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-// --- bash (cmd.exe) ------------------------------------------------------
+/// Видалити ANSI escape-послідовності (CSI, OSC, одиночні ESC) та згорнути `\r`-перезаписи.
+pub fn strip_ansi(s: &str) -> String {
+    let mut clean = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut chunk_start = 0;
+    while i < b.len() {
+        if b[i] == 0x1B {
+            clean.push_str(&s[chunk_start..i]);
+            i += 1;
+            if i < b.len() {
+                if b[i] == b'[' {
+                    // CSI: ESC [ ... final byte 0x40..=0x7E
+                    i += 1;
+                    while i < b.len() {
+                        let c = b[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&c) {
+                            break;
+                        }
+                    }
+                } else if b[i] == b']' {
+                    // OSC: ESC ] ... BEL (0x07) або ST (ESC \)
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if b[i] == 0x1B && i + 1 < b.len() && b[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    i += ch_len;
+                }
+            }
+            while i < b.len() && !s.is_char_boundary(i) {
+                i += 1;
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    clean.push_str(&s[chunk_start..]);
+
+    let normalized = clean.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line.rsplit('\r').next().unwrap_or(""));
+    }
+    out
+}
+
+// --- bash (cmd.exe / powershell) ----------------------------------------
 fn run_bash(args: &Value, ctx: &ToolCtx) -> String {
     let cmd = match str_arg(args, "cmd").or_else(|_| str_arg(args, "command")) {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let has_explicit_cmd = args.get("cmd").is_some()
+        || args.get("command").is_some()
+        || args.get("script").is_some();
+    let shell = if has_explicit_cmd {
+        args.get("shell").and_then(|v| v.as_str()).unwrap_or("cmd")
+    } else {
+        "cmd"
+    };
     let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(120).clamp(1, 1800);
-    run_shell(cmd, ctx.cwd, Duration::from_secs(timeout), ctx.cancel)
+    run_shell_with(cmd, shell, ctx.cwd, Duration::from_secs(timeout), ctx.cancel)
 }
 
 /// Запуск команди з таймаутом і скасуванням (вбиває все дерево процесів).
 pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) -> String {
-    let mut c = shell_command(cmd);
-    c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_shell_with(cmd, "cmd", cwd, timeout, cancel)
+}
+
+fn run_shell_with(cmd: &str, shell: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) -> String {
+    let mut c = match shell_command(cmd, shell) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    c.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env("CARGO_TERM_COLOR", "never")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return format!("ERROR: cannot start shell: {e}"),
+    };
+    #[cfg(windows)]
+    let _job = {
+        use std::os::windows::io::AsRawHandle;
+        win_job::JobGuard::attach(child.as_raw_handle())
     };
     // Читачі пишуть у спільні буфери: якщо фоновий онук тримає пайп відкритим,
     // ми не чекаємо його вічно, а забираємо те, що вже прочитано.
@@ -189,13 +281,19 @@ pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) 
         text.push_str("\n[stderr]\n");
         text.push_str(err.trim_end());
     }
-    if let Some(st) = status {
+    let failed = if let Some(st) = status {
         if !st.success() {
             text.push_str(&format!("\n[exit {}]", st.code().unwrap_or(-1)));
+            true
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
     text.push_str(&note);
-    let text = text.replace("\r\n", "\n");
+    let mut text = strip_ansi(&text);
+    append_posix_hint_if_needed(cmd, shell, failed, &mut text);
     if text.trim().is_empty() {
         "(no output, exit 0)".into()
     } else {
@@ -203,18 +301,169 @@ pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration, cancel: &AtomicBool) 
     }
 }
 
+fn append_posix_hint_if_needed(cmd: &str, shell: &str, failed: bool, text: &mut String) {
+    if !failed || !shell.trim().eq_ignore_ascii_case("cmd") {
+        return;
+    }
+    let trimmed = cmd.trim_start();
+    const POSIX_CMDS: [&str; 8] = ["ls ", "cat ", "grep ", "head ", "tail ", "rm ", "sed ", "awk "];
+    let is_posix = POSIX_CMDS.iter().any(|p| trimmed.starts_with(p) || trimmed == p.trim_end());
+    if is_posix && text.to_ascii_lowercase().contains("not recognized") {
+        text.push_str("\n[hint: use built-in read/grep/ls/glob tools or pass shell=\"powershell\"]");
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn base64_utf16le(s: &str) -> String {
+    let mut bytes = Vec::with_capacity(s.len() * 2);
+    for u in s.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ps_encoded_command(cmd: &str) -> String {
+    let script = format!(
+        "$OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding; {cmd}"
+    );
+    base64_utf16le(&script)
+}
+
 #[cfg(windows)]
-fn shell_command(cmd: &str) -> Command {
+mod win_job {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        #[allow(dead_code)]
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+    }
+
+    pub struct JobGuard(Handle);
+
+    impl JobGuard {
+        pub fn attach(process: Handle) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 || AssignProcessToJobObject(job, process) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn shell_command(cmd: &str, shell: &str) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
-    let mut c = Command::new("cmd.exe");
-    // cmd /C виконує лише перший рядок — багаторядковий скрипт зшиваємо в один
-    let cmd = join_cmd_lines(cmd);
-    // raw_arg — без зайвого екранування лапок; /S знімає лише зовнішні лапки
-    c.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{cmd}\""));
-    c.creation_flags(CREATE_NO_WINDOW);
-    // Python та інші — UTF-8 у пайп
-    c.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
-    c
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "" | "cmd" => {
+            let mut c = Command::new("cmd.exe");
+            // cmd /C виконує лише перший рядок — багаторядковий скрипт зшиваємо в один
+            let cmd = join_cmd_lines(cmd);
+            // raw_arg — без зайвого екранування лапок; /S знімає лише зовнішні лапки
+            c.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{cmd}\""));
+            c.creation_flags(CREATE_NO_WINDOW);
+            Ok(c)
+        }
+        "powershell" | "pwsh" => {
+            let mut c = Command::new("powershell.exe");
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &ps_encoded_command(cmd),
+            ]);
+            c.creation_flags(CREATE_NO_WINDOW);
+            Ok(c)
+        }
+        other => Err(format!("ERROR: unsupported shell '{other}' (use \"cmd\" or \"powershell\")")),
+    }
 }
 
 /// Багаторядкова команда → один рядок для `cmd /C` (який після першого переносу все відкидає):
@@ -286,10 +535,15 @@ fn oem_decode(b: &[u8]) -> String {
 }
 
 #[cfg(not(windows))]
-fn shell_command(cmd: &str) -> Command {
-    let mut c = Command::new("sh");
-    c.arg("-c").arg(cmd);
-    c
+fn shell_command(cmd: &str, shell: &str) -> Result<Command, String> {
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "" | "cmd" | "sh" | "bash" => {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(cmd);
+            Ok(c)
+        }
+        other => Err(format!("ERROR: shell '{other}' is only supported on Windows")),
+    }
 }
 
 #[cfg(windows)]
@@ -372,6 +626,17 @@ fn run_write(args: &Value, ctx: &ToolCtx) -> String {
     }
 }
 
+fn parse_edit_pairs(arr: &[Value]) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::with_capacity(arr.len());
+    for (i, e) in arr.iter().enumerate() {
+        match (str_arg(e, "old_text"), str_arg(e, "new_text")) {
+            (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
+            _ => return Err(format!("ERROR: edit #{} needs old_text and new_text", i + 1)),
+        }
+    }
+    Ok(pairs)
+}
+
 // --- edit (заміна; терпить розбіжності у відступах; кілька правок за раз) ----
 fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     let p = match str_arg(args, "path") {
@@ -380,20 +645,17 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     };
     let all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
     // список правок: edits=[{old_text,new_text}] або одна пара
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
-        for (i, e) in arr.iter().enumerate() {
-            match (str_arg(e, "old_text"), str_arg(e, "new_text")) {
-                (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
-                _ => return format!("ERROR: edits[{i}] needs old_text and new_text"),
-            }
+    let pairs: Vec<(String, String)> = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+        match parse_edit_pairs(arr) {
+            Ok(p) => p,
+            Err(e) => return e,
         }
     } else {
         match (str_arg(args, "old_text"), str_arg(args, "new_text")) {
-            (Ok(o), Ok(n)) => pairs.push((o.to_string(), n.to_string())),
+            (Ok(o), Ok(n)) => vec![(o.to_string(), n.to_string())],
             (Err(e), _) | (_, Err(e)) => return e,
         }
-    }
+    };
     let path = resolve(ctx.cwd, p);
     let orig = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -401,10 +663,14 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     };
     let mut s = orig.clone();
     let mut notes: Vec<String> = Vec::new();
+    let mut first_line = 0usize;
     for (k, (old, new)) in pairs.iter().enumerate() {
         let tag = if pairs.len() > 1 { format!("edit {}: ", k + 1) } else { String::new() };
         match apply_edit(&s, old, new, all) {
             Ok(r) => {
+                if first_line == 0 {
+                    first_line = r.line;
+                }
                 s = r.text;
                 notes.push(format!("{tag}{} replacement(s) at line {}{}", r.count, r.line, if r.fuzzy { " (matched ignoring indentation)" } else { "" }));
             }
@@ -417,9 +683,61 @@ fn run_edit(args: &Value, ctx: &ToolCtx) -> String {
     }
     ctx.snapshot(&path);
     match fs::write(&path, &s) {
-        Ok(_) => format!("edited {p}: {}", notes.join("; ")),
+        Ok(_) => {
+            let lines: Vec<&str> = s.lines().collect();
+            let snippet = if !lines.is_empty() && first_line > 0 {
+                let idx = (first_line - 1).min(lines.len() - 1);
+                let start = idx.saturating_sub(1);
+                let end = (start + 5).min(lines.len());
+                let ctx_lines: Vec<String> = lines[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| format!("{}| {}", start + i + 1, l))
+                    .collect();
+                format!("\n{}", ctx_lines.join("\n"))
+            } else {
+                String::new()
+            };
+            format!("edited {p}: {}{snippet}", notes.join("; "))
+        }
         Err(e) => format!("ERROR: cannot write {p}: {e}"),
     }
+}
+
+fn run_multi_edit(args: &Value, ctx: &ToolCtx) -> String {
+    let p = match str_arg(args, "path") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let arr = match args.get("edits").and_then(|v| v.as_array()) {
+        Some(a) if !a.is_empty() => a,
+        Some(_) => return "ERROR: 'edits' array must not be empty".into(),
+        None => return "ERROR: argument 'edits' is missing or not an array".into(),
+    };
+    let pairs = match parse_edit_pairs(arr) {
+        Ok(pairs) => pairs,
+        Err(e) => return e,
+    };
+    let full = resolve(ctx.cwd, p);
+    let orig = match fs::read_to_string(&full) {
+        Ok(s) => s,
+        Err(e) => return format!("ERROR: cannot read {p}: {e}"),
+    };
+    let mut buf = orig.clone();
+    for (i, (old, new)) in pairs.iter().enumerate() {
+        let idx = i + 1;
+        match apply_edit_inner(&buf, old, new, false, false) {
+            Ok(r) => buf = r.text,
+            Err(e) => return format!("ERROR: edit #{idx} {e} in {p}. No changes were made."),
+        }
+    }
+    if buf != orig {
+        ctx.snapshot(&full);
+        if let Err(e) = fs::write(&full, &buf) {
+            return format!("ERROR: cannot write {p}: {e}");
+        }
+    }
+    format!("OK: applied {} edit(s) to {}", pairs.len(), rel(ctx.cwd, &full))
 }
 
 struct EditResult {
@@ -429,28 +747,45 @@ struct EditResult {
     fuzzy: bool,
 }
 
-/// Одна заміна: спершу точно, потім без урахування відступів і пробілів у кінці рядків.
-fn apply_edit(s: &str, old: &str, new: &str, all: bool) -> Result<EditResult, String> {
+fn normalize_edit_eol(s: &str, old: &str, new: &str) -> (String, String, bool) {
+    // файли з CRLF: модель зазвичай шле LF
+    let crlf = s.contains("\r\n");
+    if crlf && !old.contains("\r\n") {
+        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"), crlf)
+    } else {
+        (old.to_string(), new.to_string(), crlf)
+    }
+}
+
+fn apply_edit_inner(s: &str, old: &str, new: &str, all: bool, allow_fuzzy: bool) -> Result<EditResult, String> {
     if old.is_empty() {
         return Err("old_text is empty; use write to create files".into());
     }
-    // файли з CRLF: модель зазвичай шле LF
-    let crlf = s.contains("\r\n");
-    let (old_n, new_n) = if crlf && !old.contains("\r\n") {
-        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
-    } else {
-        (old.to_string(), new.to_string())
-    };
+    let (old_n, new_n, crlf) = normalize_edit_eol(s, old, new);
     let count = s.matches(&old_n).count();
     if count > 1 && !all {
-        return Err(format!("old_text occurs {count} times; add surrounding lines or set replace_all=true"));
+        return Err(if allow_fuzzy {
+            format!("old_text occurs {count} times; add surrounding lines or set replace_all=true")
+        } else {
+            format!("old_text matched {count} times; add surrounding lines to make it unique")
+        });
     }
     if count >= 1 {
         let line = s[..s.find(&old_n).unwrap_or(0)].matches('\n').count() + 1;
         let text = if all { s.replace(&old_n, &new_n) } else { s.replacen(&old_n, &new_n, 1) };
         return Ok(EditResult { text, line, count: if all { count } else { 1 }, fuzzy: false });
     }
-    fuzzy_edit(s, old, new, crlf).ok_or_else(|| format!("old_text not found.{}", closest_hint(s, old)))
+    if allow_fuzzy {
+        if let Some(res) = fuzzy_edit(s, old, new, crlf) {
+            return Ok(res);
+        }
+    }
+    Err(format!("old_text not found.{}", closest_hint(s, old)))
+}
+
+/// Одна заміна: спершу точно, потім без урахування відступів і пробілів у кінці рядків.
+fn apply_edit(s: &str, old: &str, new: &str, all: bool) -> Result<EditResult, String> {
+    apply_edit_inner(s, old, new, all, true)
 }
 
 /// Пошук блоку рядків, рівних old_text після trim; новий текст отримує відступ знайденого блоку.
@@ -520,10 +855,15 @@ pub fn canonical_name(name: &str) -> &str {
         "bash" | "shell" | "run" | "execute" | "exec" | "cmd" | "terminal" | "run_command" | "run_shell" | "powershell" => "bash",
         "read" | "read_file" | "cat" | "view" | "open" | "view_file" => "read",
         "write" | "write_file" | "create_file" | "save" | "save_file" => "write",
-        "edit" | "edit_file" | "str_replace" | "replace" | "multi_edit" | "multiedit" | "apply_edit" | "str_replace_editor" => "edit",
+        "edit" | "edit_file" | "str_replace" | "replace" | "apply_edit" | "str_replace_editor" => "edit",
+        "multi_edit" | "multiedit" => "multi_edit",
         "ls" | "list" | "list_dir" | "list_files" | "dir" | "list_directory" => "ls",
         "grep" | "search" | "find" | "grep_search" | "search_files" | "ripgrep" | "rg" => "grep",
+        "glob" | "find_files" | "search_files_glob" => "glob",
+        "screenshot" | "take_screenshot" | "capture_screen" => "screenshot",
+        "show_image" | "display_image" | "send_image" => "show_image",
         "fetch" | "web_fetch" | "http_get" | "curl" => "fetch",
+        "web_search" | "search_web" | "websearch" | "ddg_search" => "web_search",
         "todo" | "todos" | "todo_write" | "todowrite" | "plan" | "update_plan" => "todo",
         _ => name,
     }
@@ -677,7 +1017,177 @@ fn human(b: u64) -> String {
     }
 }
 
-// --- grep ---------------------------------------------------------------
+// --- grep & glob --------------------------------------------------------
+fn should_visit_dir(name: &str) -> bool {
+    (!SKIP_DIRS.contains(&name) && !name.starts_with('.')) || matches!(name, ".damask" | ".mk" | ".github")
+}
+
+fn seg_match(pat: &str, txt: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = txt.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.strip_prefix("./").unwrap_or(&pat);
+    let txt = path.replace('\\', "/");
+    let txt = txt.strip_prefix("./").unwrap_or(&txt);
+
+    let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let t_segs: Vec<&str> = txt.split('/').filter(|s| !s.is_empty()).collect();
+
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t_segs.len() {
+        if pi < p_segs.len() && p_segs[pi] == "**" {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p_segs.len() && seg_match(p_segs[pi], t_segs[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p_segs.len() && p_segs[pi] == "**" {
+        pi += 1;
+    }
+    pi == p_segs.len()
+}
+
+fn glob_matches_file(glob: &str, rel_path: &str, file_name: &str) -> bool {
+    glob_match(glob, rel_path) || (!glob.contains('/') && glob_match(glob, file_name))
+}
+
+fn split_rg_prefix(l: &str) -> Option<(&str, char, &str, &str)> {
+    let start = if l.as_bytes().get(1) == Some(&b':') { 2 } else { 0 };
+    for (i, ch) in l[start..].char_indices() {
+        let idx = start + i;
+        if ch == ':' || ch == '-' {
+            let after = &l[idx + 1..];
+            if let Some(end) = after.find(ch) {
+                let num = &after[..end];
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some((&l[..idx], ch, num, &after[end + 1..]));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_rg_grep(
+    pattern: &str,
+    root: &Path,
+    cwd: &Path,
+    ext: Option<&str>,
+    glob: Option<&str>,
+    icase: bool,
+    context: usize,
+) -> Option<String> {
+    let mut c = Command::new("rg");
+    c.current_dir(cwd)
+        .arg("--no-heading")
+        .arg("--line-number")
+        .arg("--color=never")
+        .arg("--max-filesize=1500K");
+    if icase {
+        c.arg("-i");
+    }
+    if context > 0 {
+        c.arg("-C").arg(context.to_string());
+    }
+    if let Some(e) = ext {
+        c.arg("-g").arg(format!("*.{e}"));
+    }
+    if let Some(g) = glob {
+        c.arg("--glob").arg(g);
+    }
+    for d in SKIP_DIRS {
+        c.arg("-g").arg(format!("!{d}"));
+    }
+    c.arg("--").arg(pattern);
+    let target = if root == cwd { ".".to_string() } else { rel(cwd, root) };
+    c.arg(&target);
+    if root.is_dir() {
+        for d in [".damask", ".mk", ".github"] {
+            let sub = root.join(d);
+            if sub.is_dir() {
+                c.arg(rel(cwd, &sub));
+            }
+        }
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = c.output().ok()?;
+    match out.status.code() {
+        Some(0) => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let mut lines = Vec::new();
+            let mut hit_count = 0usize;
+            for l in raw.lines() {
+                if let Some((p, sep, num, rest)) = split_rg_prefix(l) {
+                    if sep == ':' {
+                        hit_count += 1;
+                        if hit_count > 100 {
+                            lines.push("…[100 match limit; narrow the search]".into());
+                            break;
+                        }
+                    }
+                    let clean_p = p.replace('\\', "/");
+                    let clean_p = clean_p.strip_prefix("./").unwrap_or(&clean_p);
+                    let trimmed: String = rest.trim().chars().take(200).collect();
+                    lines.push(format!("{clean_p}{sep}{num}{sep} {trimmed}"));
+                } else {
+                    lines.push(l.to_string());
+                }
+            }
+            if lines.is_empty() {
+                Some(format!("no matches for '{pattern}'"))
+            } else {
+                Some(cap_head(lines.join("\n"), ""))
+            }
+        }
+        Some(1) => Some(format!("no matches for '{pattern}'")),
+        _ => None,
+    }
+}
+
 fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
     let pattern = match str_arg(args, "pattern") {
         Ok(p) if !p.is_empty() => p,
@@ -686,15 +1196,25 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
     };
     let icase = args.get("ignore_case").and_then(|v| v.as_bool()).unwrap_or(false);
     let ext = str_arg(args, "ext").ok().map(|e| e.trim_start_matches('.').to_lowercase());
-    let needle = if icase { pattern.to_lowercase() } else { pattern.to_string() };
+    let glob = str_arg(args, "glob").ok().filter(|g| !g.trim().is_empty());
+    let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0).clamp(0, 5) as usize;
     let root = resolve(ctx.cwd, str_arg(args, "path").unwrap_or("."));
+
+    if !ctx.cancel.load(Ordering::Relaxed) {
+        if let Some(res) = try_rg_grep(pattern, &root, ctx.cwd, ext.as_deref(), glob, icase, context) {
+            return res;
+        }
+    }
+
+    let needle = if icase { pattern.to_lowercase() } else { pattern.to_string() };
     let mut hits = Vec::new();
-    let mut files = 0;
+    let mut match_count = 0usize;
+    let mut files = 0usize;
     let mut stack = vec![root.clone()];
     if root.is_file() {
         stack.clear();
     }
-    let check = |path: &Path, hits: &mut Vec<String>| {
+    let check = |path: &Path, hits: &mut Vec<String>, match_count: &mut usize| {
         let Ok(meta) = fs::metadata(path) else { return };
         if meta.len() > 1_500_000 {
             return;
@@ -704,24 +1224,67 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
             return;
         }
         let s = String::from_utf8_lossy(&bytes);
-        for (i, line) in s.lines().enumerate() {
-            let hay = if icase { line.to_lowercase() } else { line.to_string() };
-            if hay.contains(&needle) {
-                let l: String = line.trim().chars().take(200).collect();
-                hits.push(format!("{}:{}: {}", rel(ctx.cwd, path), i + 1, l));
-                if hits.len() >= 100 {
+        let lines: Vec<&str> = s.lines().collect();
+        let match_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let hay = if icase { line.to_lowercase() } else { (*line).to_string() };
+                hay.contains(&needle).then_some(i)
+            })
+            .collect();
+        if match_indices.is_empty() {
+            return;
+        }
+        let rpath = rel(ctx.cwd, path);
+        if context == 0 {
+            for i in match_indices {
+                let l: String = lines[i].trim().chars().take(200).collect();
+                hits.push(format!("{rpath}:{}: {l}", i + 1));
+                *match_count += 1;
+                if *match_count >= 100 {
                     return;
                 }
+            }
+            return;
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &m in &match_indices {
+            let lo = m.saturating_sub(context);
+            let hi = (m + context).min(lines.len() - 1);
+            if let Some(last) = ranges.last_mut() {
+                if lo <= last.1 + 1 {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            ranges.push((lo, hi));
+        }
+        for (ri, (lo, hi)) in ranges.into_iter().enumerate() {
+            if ri > 0 {
+                hits.push("--".into());
+            }
+            for idx in lo..=hi {
+                let is_match = match_indices.binary_search(&idx).is_ok();
+                let sep = if is_match { ':' } else { '-' };
+                let l: String = lines[idx].trim().chars().take(200).collect();
+                hits.push(format!("{rpath}{sep}{}{sep} {l}", idx + 1));
+                if is_match {
+                    *match_count += 1;
+                }
+            }
+            if *match_count >= 100 {
+                return;
             }
         }
     };
     if root.is_file() {
-        check(&root, &mut hits);
+        check(&root, &mut hits, &mut match_count);
     }
     const MAX_FILES: usize = 20_000;
     let mut truncated = false;
     while let Some(dir) = stack.pop() {
-        if hits.len() >= 100 || ctx.cancel.load(Ordering::Relaxed) {
+        if match_count >= 100 || ctx.cancel.load(Ordering::Relaxed) {
             break;
         }
         if files >= MAX_FILES {
@@ -733,8 +1296,7 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
             let path = entry.path();
             if path.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                // службові теки проєкту (скайли, команди) — шукаємо, як і list_files у project.rs
-                if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') || matches!(name.as_str(), ".damask" | ".mk" | ".github") {
+                if should_visit_dir(&name) {
                     stack.push(path);
                 }
             } else {
@@ -744,9 +1306,16 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
                         continue;
                     }
                 }
+                if let Some(g) = glob {
+                    let rpath = rel(ctx.cwd, &path);
+                    let fname = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                    if !glob_matches_file(g, &rpath, &fname) {
+                        continue;
+                    }
+                }
                 files += 1;
-                check(&path, &mut hits);
-                if hits.len() >= 100 {
+                check(&path, &mut hits, &mut match_count);
+                if match_count >= 100 {
                     break;
                 }
             }
@@ -756,45 +1325,460 @@ fn run_grep(args: &Value, ctx: &ToolCtx) -> String {
     if hits.is_empty() {
         format!("no matches for '{pattern}' ({files} files searched){cut}")
     } else {
-        let more = if hits.len() >= 100 { "\n…[100 match limit; narrow the search]".to_string() } else { cut };
+        let more = if match_count >= 100 { "\n…[100 match limit; narrow the search]".to_string() } else { cut };
         cap_head(hits.join("\n") + &more, "")
     }
 }
 
-// --- fetch (опційно) ----------------------------------------------------
+fn run_glob(args: &Value, ctx: &ToolCtx) -> String {
+    let pattern = match str_arg(args, "pattern") {
+        Ok(p) if !p.trim().is_empty() => p.trim(),
+        Ok(_) => return "ERROR: empty pattern".into(),
+        Err(e) => return e,
+    };
+    let path_str = str_arg(args, "path").unwrap_or(".");
+    let root = resolve(ctx.cwd, path_str);
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200).clamp(1, 500) as usize;
+
+    const MAX_FILES: usize = 20_000;
+    let mut matches = Vec::new();
+    let mut scanned = 0usize;
+    let mut stack = vec![root.clone()];
+    let mut truncated = false;
+
+    while let Some(dir) = stack.pop() {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if scanned >= MAX_FILES {
+            truncated = true;
+            break;
+        }
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if dir == root => return format!("ERROR: {path_str}: {e}"),
+            Err(_) => continue,
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if should_visit_dir(&name) {
+                    stack.push(path);
+                }
+            } else {
+                scanned += 1;
+                let rel_root = rel(&root, &path);
+                let rel_cwd = rel(ctx.cwd, &path);
+                if glob_match(pattern, &rel_root) || (root != ctx.cwd && glob_match(pattern, &rel_cwd)) {
+                    matches.push(rel_cwd);
+                }
+            }
+        }
+    }
+
+    matches.sort();
+    matches.dedup();
+    if matches.is_empty() {
+        let cut = if truncated { format!(" (stopped after {MAX_FILES} files)") } else { String::new() };
+        return format!("no files matched '{pattern}'{cut}");
+    }
+    let total = matches.len();
+    let shown = total.min(limit);
+    let mut out = matches[..shown].join("\n");
+    if total > limit {
+        out.push_str(&format!("\n…[showing {limit} of {total} matches; narrow the pattern or path]"));
+    } else if truncated {
+        out.push_str(&format!("\n…[stopped after {MAX_FILES} files; narrow the path]"));
+    }
+    cap_head(out, "")
+}
+
+// --- screenshot & show_image --------------------------------------------
+fn clean_abs_path(path: &Path) -> PathBuf {
+    let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
+fn run_screenshot(args: &Value, ctx: &ToolCtx) -> String {
+    let mode = str_arg(args, "mode").unwrap_or("screen").trim().to_ascii_lowercase();
+    if mode != "screen" && mode != "window" {
+        return format!("ERROR: unsupported screenshot mode '{mode}' (use \"screen\" or \"window\")");
+    }
+    let out_path = if let Ok(p) = str_arg(args, "path") {
+        if !p.trim().is_empty() {
+            resolve(ctx.cwd, p)
+        } else {
+            default_screenshot_path()
+        }
+    } else {
+        default_screenshot_path()
+    };
+    if let Some(dir) = out_path.parent() {
+        if let Err(e) = fs::create_dir_all(dir) {
+            return format!("ERROR: cannot create screenshot directory: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (mode, out_path);
+        return "ERROR: screenshot is only supported on Windows".into();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let escaped = out_path.to_string_lossy().replace('\'', "''");
+        let script = if mode == "window" {
+            format!(
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n\
+                 $code = @'\n\
+                 [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n\
+                 [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);\n\
+                 [StructLayout(LayoutKind.Sequential)] public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}\n\
+                 '@\n\
+                 Add-Type -MemberDefinition $code -Name Win32Shot -Namespace Damask | Out-Null\n\
+                 $hwnd = [Damask.Win32Shot]::GetForegroundWindow()\n\
+                 $r = New-Object Damask.Win32Shot+RECT\n\
+                 if ($hwnd -eq [IntPtr]::Zero -or -not [Damask.Win32Shot]::GetWindowRect($hwnd, [ref]$r) -or ($r.Right -le $r.Left) -or ($r.Bottom -le $r.Top)) {{\n\
+                     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen\n\
+                     $x = $b.X; $y = $b.Y; $w = $b.Width; $h = $b.Height\n\
+                 }} else {{\n\
+                     $x = $r.Left; $y = $r.Top; $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top\n\
+                 }}\n\
+                 $bmp = New-Object System.Drawing.Bitmap($w, $h)\n\
+                 $g = [System.Drawing.Graphics]::FromImage($bmp)\n\
+                 $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)\n\
+                 $bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)\n\
+                 $g.Dispose(); $bmp.Dispose()\n\
+                 Write-Output \"$($w)x$($h)\""
+            )
+        } else {
+            format!(
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n\
+                 $b = [System.Windows.Forms.SystemInformation]::VirtualScreen\n\
+                 $w = $b.Width; $h = $b.Height\n\
+                 $bmp = New-Object System.Drawing.Bitmap($w, $h)\n\
+                 $g = [System.Drawing.Graphics]::FromImage($bmp)\n\
+                 $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)\n\
+                 $bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)\n\
+                 $g.Dispose(); $bmp.Dispose()\n\
+                 Write-Output \"$($w)x$($h)\""
+            )
+        };
+        let mut c = Command::new("powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &ps_encoded_command(&script),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+        let output = match c.output() {
+            Ok(o) => o,
+            Err(e) => return format!("ERROR: failed to launch powershell for screenshot: {e}"),
+        };
+        if !output.status.success() || !out_path.is_file() {
+            let err = decode_console(&output.stderr);
+            return format!("ERROR: screenshot failed: {}", err.trim());
+        }
+        let stdout = decode_console(&output.stdout);
+        let dims = stdout.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim).unwrap_or("unknown");
+        let full = clean_abs_path(&out_path);
+        let full_str = full.display().to_string();
+        format!("[MEDIA:{full_str}]\nScreenshot saved ({dims}): {full_str}")
+    }
+}
+
+fn default_screenshot_path() -> PathBuf {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::env::temp_dir().join("damask-screenshots").join(format!("shot_{ms}.png"))
+}
+
+fn run_show_image(args: &Value, ctx: &ToolCtx) -> String {
+    let p = match str_arg(args, "path") {
+        Ok(p) if !p.trim().is_empty() => p,
+        Ok(_) => return "ERROR: empty path".into(),
+        Err(e) => return e,
+    };
+    let path = resolve(ctx.cwd, p);
+    if !path.is_file() {
+        return format!("ERROR: image file not found: {p}");
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg")) {
+        return format!("ERROR: unsupported image extension for {p} (expected .png, .jpg, or .jpeg)");
+    }
+    let abs = clean_abs_path(&path);
+    let filename = abs.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
+    format!("[MEDIA:{}]\nShowing image in chat: {filename}", abs.display())
+}
+
+// --- fetch & web_search (опційно) ---------------------------------------
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn url_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+pub fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(b[i]);
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_local_host(url: &str) -> bool {
+    let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = after_scheme.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    };
+    let h = host.to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h.starts_with("192.168.") || h.starts_with("10.")
+}
+
+fn read_response_body(resp: ureq::Response, url: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    if let Err(e) = resp.into_reader().take(2_000_000).read_to_end(&mut bytes) {
+        if bytes.is_empty() {
+            return Err(format!("ERROR: fetch {url}: {e}"));
+        }
+    }
+    Ok(bytes)
+}
+
+fn fetch_direct(url: &str) -> Result<String, (Option<u16>, String)> {
+    let resp = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .get(url)
+        .set("Accept", "text/markdown, text/plain;q=0.8, text/html;q=0.7")
+        .set("User-Agent", "damask-harness/1.1")
+        .call();
+    match resp {
+        Err(ureq::Error::Status(code, r)) => Err((
+            Some(code),
+            format!("ERROR: fetch {url}: HTTP {code} {}", r.status_text()),
+        )),
+        Err(e) => Err((None, format!("ERROR: fetch {url}: {e}"))),
+        Ok(r) => {
+            let ct = r.content_type().to_ascii_lowercase();
+            let is_raw = ct.contains("markdown") || ct.contains("plain") || ct.contains("json");
+            let bytes = read_response_body(r, url).map_err(|e| (None, e))?;
+            // не-UTF-8 сторінки й обрізання посеред символу не дають порожнього тексту
+            let body = String::from_utf8_lossy(&bytes);
+            if is_raw {
+                Ok(body.into_owned())
+            } else {
+                Ok(html_to_text(&body))
+            }
+        }
+    }
+}
+
+fn fetch_via_jina(url: &str) -> Result<String, String> {
+    let jina_url = format!("https://r.jina.ai/{url}");
+    let resp = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .get(&jina_url)
+        .set("Accept", "text/markdown")
+        .set("X-Retain-Images", "none")
+        .set("User-Agent", "damask-harness/1.1")
+        .call()
+        .map_err(|e| format!("ERROR: jina fetch {url}: {e}"))?;
+    let bytes = read_response_body(resp, &jina_url)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn run_fetch(args: &Value) -> String {
     let url = match str_arg(args, "url") {
         Ok(u) if u.starts_with("http://") || u.starts_with("https://") => u,
         Ok(_) => return "ERROR: url must start with http:// or https://".into(),
         Err(e) => return e,
     };
-    let resp = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .user_agent("damask-harness/1.0")
-        .build()
-        .get(url)
-        .call();
-    match resp {
-        Err(e) => format!("ERROR: fetch {url}: {e}"),
-        Ok(r) => {
-            let mut bytes = Vec::new();
-            if let Err(e) = r.into_reader().take(2_000_000).read_to_end(&mut bytes) {
-                if bytes.is_empty() {
-                    return format!("ERROR: fetch {url}: {e}");
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jina = args.get("jina").and_then(|v| v.as_bool()).unwrap_or(false);
+    let default_max = if query.is_some() { 3600 } else { 8000 };
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_max)
+        .clamp(500, 16000) as usize;
+
+    let can_jina = !is_local_host(url) && !url.contains("r.jina.ai/");
+    let text = if jina && can_jina {
+        match fetch_via_jina(url) {
+            Ok(t) => t,
+            Err(jina_err) => match fetch_direct(url) {
+                Ok(t) => t,
+                Err((_, direct_err)) => return format!("{jina_err}; direct fallback: {direct_err}"),
+            },
+        }
+    } else {
+        match fetch_direct(url) {
+            Ok(t) => {
+                let t_len = t.trim().chars().count();
+                if t_len < 160 && can_jina {
+                    match fetch_via_jina(url) {
+                        Ok(jt) if jt.trim().chars().count() > t_len => jt,
+                        _ => t,
+                    }
+                } else {
+                    t
                 }
             }
-            // не-UTF-8 сторінки й обрізання посеред символу не дають порожнього тексту
-            let body = String::from_utf8_lossy(&bytes);
-            cap_head(html_to_text(&body), "")
+            Err((code, direct_err)) => {
+                if matches!(code, Some(403 | 429)) && can_jina {
+                    match fetch_via_jina(url) {
+                        Ok(jt) => jt,
+                        Err(_) => return direct_err,
+                    }
+                } else {
+                    return direct_err;
+                }
+            }
+        }
+    };
+
+    if let Some(q) = query {
+        filter_by_query(&text, q, max_chars)
+    } else {
+        let total = text.chars().count();
+        if total <= max_chars {
+            text
+        } else {
+            format!("{}\n…[truncated {} chars]", truncate_chars(&text, max_chars), total - max_chars)
         }
     }
 }
 
-/// Грубе HTML → текст (без script/style), стиснення пробілів.
-pub fn html_to_text(html: &str) -> String {
-    if !html.contains('<') {
-        return html.to_string();
+fn is_tag_boundary(bytes: &[u8], pos: usize) -> bool {
+    matches!(
+        bytes.get(pos).copied(),
+        Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')
+    )
+}
+
+fn extract_main_region(html: &str) -> Option<&str> {
+    let lower = html.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    for tag in ["main", "article"] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(&open_pat) {
+            let idx = pos + rel;
+            let after_name = idx + open_pat.len();
+            if matches!(
+                lb.get(after_name).copied(),
+                Some(b' ' | b'>' | b'\t' | b'\n' | b'\r')
+            ) {
+                if let Some(gt_rel) = lower[after_name..].find('>') {
+                    let inner_start = after_name + gt_rel + 1;
+                    if let Some(close_rel) = lower[inner_start..].find(&close_pat) {
+                        return Some(&html[inner_start..inner_start + close_rel]);
+                    }
+                }
+            }
+            pos = after_name;
+        }
     }
+    None
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "--")
+        .replace("&hellip;", "...")
+        .replace("&amp;", "&")
+}
+
+fn strip_html_raw(html: &str) -> String {
+    const NOISE_TAGS: &[&str] = &[
+        "script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form",
+        "iframe", "template",
+    ];
+    const BLOCK_TAGS: &[&str] = &[
+        "p", "/p", "div", "/div", "h1", "/h1", "h2", "/h2", "h3", "/h3", "h4", "/h4", "h5",
+        "/h5", "h6", "/h6", "li", "/li", "tr", "/tr", "br", "section", "/section", "blockquote",
+        "/blockquote", "pre", "/pre",
+    ];
+
     // ASCII-нижній регістр зберігає байтові зсуви (to_lowercase — ні)
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len() / 3);
@@ -802,42 +1786,417 @@ pub fn html_to_text(html: &str) -> String {
     let b = html.as_bytes();
     while i < b.len() {
         if b[i] == b'<' {
-            for tag in ["script", "style", "noscript", "svg"] {
-                if lower[i + 1..].starts_with(tag) {
+            let rest = &lower[i + 1..];
+            let rest_b = rest.as_bytes();
+            let mut matched_noise = false;
+            for &tag in NOISE_TAGS {
+                if rest.starts_with(tag) && is_tag_boundary(rest_b, tag.len()) {
                     let close = format!("</{tag}");
+                    if tag != "script" && tag != "style" {
+                        if let Some(gt) = html[i..].find('>') {
+                            if gt > 0 && b[i + gt - 1] == b'/' {
+                                i += gt + 1;
+                                matched_noise = true;
+                                break;
+                            }
+                        }
+                    }
                     i = lower[i..].find(&close).map(|j| i + j).unwrap_or(b.len());
+                    if i < b.len() {
+                        i = html[i..].find('>').map(|j| i + j + 1).unwrap_or(b.len());
+                    }
+                    matched_noise = true;
                     break;
                 }
+            }
+            if matched_noise {
+                out.push('\n');
+                continue;
+            }
+            let is_block = BLOCK_TAGS
+                .iter()
+                .any(|&tag| rest.starts_with(tag) && is_tag_boundary(rest_b, tag.len()));
+            // Перевіряємо HTML-коментарі <!-- ... -->
+            if rest.starts_with("!--") {
+                i = html[i..].find("-->").map(|j| i + j + 3).unwrap_or(b.len());
+                continue;
             }
             match html[i..].find('>') {
                 Some(j) => i += j + 1,
                 None => break,
             }
-            out.push(' ');
+            out.push(if is_block { '\n' } else { ' ' });
         } else {
             let next = html[i..].find('<').map(|j| i + j).unwrap_or(b.len());
             out.push_str(&html[i..next]);
             i = next;
         }
     }
-    let text = out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+
+    let decoded = decode_html_entities(&out);
     let mut res = String::new();
-    for line in text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")) {
-        if !line.is_empty() {
+    let mut prev_blank = true;
+    let mut prev_line = String::new();
+    for raw_line in decoded.lines() {
+        let line = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if !prev_blank && !res.is_empty() {
+                res.push('\n');
+                prev_blank = true;
+            }
+        } else {
+            if line == prev_line {
+                continue;
+            }
             res.push_str(&line);
             res.push('\n');
+            prev_line = line;
+            prev_blank = false;
         }
     }
-    res
+    res.trim_end_matches('\n').to_string()
+}
+
+/// Розумне HTML → чистий текст (видаляє nav/footer/script, віддає перевагу <main>/<article>).
+pub fn html_to_text(html: &str) -> String {
+    if !html.contains('<') {
+        return html.to_string();
+    }
+    if let Some(region) = extract_main_region(html) {
+        let cleaned = strip_html_raw(region);
+        if cleaned.chars().count() >= 200 {
+            return cleaned;
+        }
+    }
+    strip_html_raw(html)
+}
+
+/// Відібрати найрелевантніші блоки тексту за запитом у межах `max_chars`.
+pub fn filter_by_query(text: &str, query: &str, max_chars: usize) -> String {
+    let mut terms: Vec<String> = Vec::new();
+    for raw in query.split_whitespace() {
+        let t = raw
+            .trim_matches(|c: char| {
+                matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']')
+            })
+            .to_lowercase();
+        if t.chars().count() >= 2 && !terms.contains(&t) {
+            terms.push(t);
+        }
+    }
+    if terms.is_empty() {
+        return truncate_chars(text, max_chars).to_string();
+    }
+
+    let mut blocks: Vec<&str> = text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .collect();
+    if blocks.len() < 3 {
+        blocks = text.lines().map(str::trim).filter(|b| !b.is_empty()).collect();
+    }
+
+    let mut scored: Vec<(usize, usize)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| {
+            let lower = b.to_lowercase();
+            let mut distinct = 0usize;
+            let mut total = 0usize;
+            for t in &terms {
+                let hits = lower.matches(t.as_str()).count();
+                if hits > 0 {
+                    distinct += 1;
+                    total += hits;
+                }
+            }
+            let score = distinct * 3 + total;
+            (score > 0).then_some((idx, score))
+        })
+        .collect();
+
+    if scored.is_empty() {
+        return format!(
+            "[no exact matches for query; showing page start]\n{}",
+            truncate_chars(text, max_chars)
+        );
+    }
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut selected = vec![false; blocks.len()];
+    let mut used = 0usize;
+    let mut picked_order = Vec::new();
+    for &(idx, _) in &scored {
+        let blen = blocks[idx].chars().count();
+        let sep = if used == 0 { 0 } else { 2 };
+        if used == 0 || used + sep + blen <= max_chars {
+            selected[idx] = true;
+            used += sep + blen;
+            picked_order.push(idx);
+        }
+    }
+    for idx in picked_order {
+        if idx + 1 < blocks.len() && !selected[idx + 1] {
+            let next_len = blocks[idx + 1].chars().count();
+            if used + 2 + next_len <= max_chars {
+                selected[idx + 1] = true;
+                used += 2 + next_len;
+            }
+        }
+    }
+
+    let joined: String = blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| selected[*i])
+        .map(|(_, b)| *b)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    truncate_chars(&joined, max_chars).to_string()
+}
+
+fn unwrap_ddg_url(href: &str) -> String {
+    let trimmed = href.trim();
+    if let Some(pos) = trimmed.find("uddg=") {
+        let rest = &trimmed[pos + 5..];
+        let raw = rest.split('&').next().unwrap_or(rest);
+        let decoded = url_decode(raw);
+        if decoded.starts_with("//") {
+            return format!("https:{decoded}");
+        }
+        return decoded;
+    }
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let pat_eq = format!("{attr}=");
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(&pat_eq) {
+        let idx = pos + rel;
+        let boundary_ok = idx == 0
+            || matches!(
+                lower.as_bytes()[idx - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'<'
+            );
+        if boundary_ok {
+            let after = tag[idx + pat_eq.len()..].trim_start();
+            if let Some(q) = after.bytes().next().filter(|&c| c == b'"' || c == b'\'') {
+                let inner = &after[1..];
+                if let Some(end) = inner.find(q as char) {
+                    return Some(decode_html_entities(&inner[..end]));
+                }
+            }
+        }
+        pos = idx + pat_eq.len();
+    }
+    None
+}
+
+fn strip_inline_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let b = s.as_bytes();
+    while i < b.len() {
+        if b[i] == b'<' {
+            match s[i..].find('>') {
+                Some(j) => i += j + 1,
+                None => break,
+            }
+        } else {
+            let next = s[i..].find('<').map(|j| i + j).unwrap_or(b.len());
+            out.push_str(&s[i..next]);
+            i = next;
+        }
+    }
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_snippet_near(window: &str, marker: &str) -> String {
+    let lower = window.to_ascii_lowercase();
+    let Some(m_pos) = lower.find(marker) else {
+        return String::new();
+    };
+    let Some(tag_start) = lower[..m_pos].rfind('<') else {
+        return String::new();
+    };
+    let tag_name = lower[tag_start + 1..]
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if tag_name.is_empty() {
+        return String::new();
+    }
+    let Some(gt_rel) = window[m_pos..].find('>') else {
+        return String::new();
+    };
+    let content_start = m_pos + gt_rel + 1;
+    let close_pat = format!("</{tag_name}");
+    let content_end = lower[content_start..]
+        .find(&close_pat)
+        .map(|j| content_start + j)
+        .unwrap_or(window.len());
+    strip_inline_html(&window[content_start..content_end])
+}
+
+fn parse_ddg_with_markers(
+    html: &str,
+    limit: usize,
+    link_marker: &str,
+    snippet_marker: &str,
+) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while out.len() < limit {
+        let Some(rel) = lower[pos..].find("<a") else {
+            break;
+        };
+        let a_start = pos + rel;
+        let after_a = a_start + 2;
+        if !matches!(
+            lower.as_bytes().get(after_a).copied(),
+            Some(b' ' | b'\t' | b'\n' | b'\r')
+        ) {
+            pos = after_a;
+            continue;
+        }
+        let Some(gt_rel) = html[a_start..].find('>') else {
+            break;
+        };
+        let open_end = a_start + gt_rel;
+        let open_tag = &html[a_start..=open_end];
+        if !open_tag.to_ascii_lowercase().contains(link_marker) {
+            pos = open_end + 1;
+            continue;
+        }
+        let Some(close_rel) = lower[open_end + 1..].find("</a>") else {
+            pos = open_end + 1;
+            continue;
+        };
+        let title_end = open_end + 1 + close_rel;
+        let title = strip_inline_html(&html[open_end + 1..title_end]);
+        let url = extract_attr(open_tag, "href")
+            .map(|h| unwrap_ddg_url(&h))
+            .unwrap_or_default();
+
+        let next_pos = title_end + 4;
+        if !title.is_empty()
+            && !url.is_empty()
+            && (url.starts_with("http://") || url.starts_with("https://"))
+            && !url.contains("duckduckgo.com/y.js")
+            && !out.iter().any(|(_, u, _)| u == &url)
+        {
+            let window_end = lower[next_pos..]
+                .find(link_marker)
+                .map(|j| next_pos + j)
+                .unwrap_or_else(|| html.len().min(next_pos + 2500));
+            let snippet = extract_snippet_near(&html[next_pos..window_end], snippet_marker);
+            out.push((title, url, snippet));
+        }
+        pos = next_pos;
+    }
+    out
+}
+
+pub fn parse_ddg_html(html: &str, limit: usize) -> Vec<(String, String, String)> {
+    parse_ddg_with_markers(html, limit, "result__a", "result__snippet")
+}
+
+fn parse_ddg_lite(html: &str, limit: usize) -> Vec<(String, String, String)> {
+    parse_ddg_with_markers(html, limit, "result-link", "result-snippet")
+}
+
+fn ddg_get(url: &str) -> Result<String, String> {
+    let resp = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .get(url)
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .set("Accept", "text/html")
+        .call()
+        .map_err(|e| format!("ERROR: web_search: {e}"))?;
+    let bytes = read_response_body(resp, url)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_web_search(args: &Value) -> String {
+    let query = match str_arg(args, "query") {
+        Ok(q) if !q.trim().is_empty() => q.trim(),
+        Ok(_) => return "ERROR: argument 'query' cannot be empty".into(),
+        Err(e) => return e,
+    };
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(6)
+        .clamp(1, 10) as usize;
+    let encoded = url_encode(query);
+
+    let html_url = format!("https://html.duckduckgo.com/html/?q={encoded}");
+    let mut last_err = None;
+    let mut results = match ddg_get(&html_url) {
+        Ok(body) => parse_ddg_html(&body, limit),
+        Err(e) => {
+            last_err = Some(e);
+            Vec::new()
+        }
+    };
+
+    if results.is_empty() {
+        let lite_url = format!("https://lite.duckduckgo.com/lite/?q={encoded}");
+        match ddg_get(&lite_url) {
+            Ok(body) => results = parse_ddg_lite(&body, limit),
+            Err(e) => {
+                if let Some(prev) = last_err {
+                    return format!("{prev}; {e}");
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return last_err.unwrap_or_else(|| "No search results found.".into());
+    }
+
+    let mut out = String::new();
+    for (idx, (title, url, snippet)) in results.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{}. {title}\n   {url}\n", idx + 1));
+        if !snippet.is_empty() {
+            let snip = if snippet.chars().count() > 180 {
+                format!("{}...", truncate_chars(&snippet, 177))
+            } else {
+                snippet
+            };
+            out.push_str(&format!("   {snip}\n"));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Тули, яким у режимі Ask потрібне підтвердження.
 pub fn needs_approval(name: &str) -> bool {
-    matches!(name, "bash" | "write" | "edit" | "fetch")
+    matches!(name, "bash" | "write" | "edit" | "multi_edit" | "fetch")
 }
 
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "bash" | "read" | "write" | "edit" | "ls" | "grep" | "fetch")
+    matches!(
+        name,
+        "bash" | "read" | "write" | "edit" | "multi_edit" | "ls" | "grep" | "glob" | "screenshot" | "show_image" | "fetch" | "web_search"
+    )
 }
 
 /// Виконати вбудований тул. Повертає текст для message role=tool.
@@ -847,9 +2206,14 @@ pub fn run(name: &str, args: &Value, ctx: &ToolCtx) -> String {
         "read" => run_read(args, ctx),
         "write" => run_write(args, ctx),
         "edit" => run_edit(args, ctx),
+        "multi_edit" => run_multi_edit(args, ctx),
         "ls" => run_ls(args, ctx),
         "grep" => run_grep(args, ctx),
+        "glob" => run_glob(args, ctx),
+        "screenshot" => run_screenshot(args, ctx),
+        "show_image" => run_show_image(args, ctx),
         "fetch" => run_fetch(args),
+        "web_search" => run_web_search(args),
         other => format!("ERROR: unknown tool '{other}'"),
     }
 }
@@ -860,9 +2224,18 @@ pub fn summarize_args(name: &str, args: &str) -> String {
     let pick = |k: &str| str_arg(&v, k).ok().map(String::from);
     let s = match canonical_name(name) {
         "bash" => pick("cmd").or_else(|| pick("command")),
-        "read" | "write" | "edit" | "ls" => pick("path"),
-        "grep" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| lf!(" in {x}", " у {x}")).unwrap_or_default())),
-        "fetch" => pick("url"),
+        "read" | "write" | "edit" | "ls" | "show_image" => pick("path"),
+        "multi_edit" => {
+            let n = v.get("edits").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0);
+            pick("path").map(|p| format!("{p} ({n} edits)"))
+        }
+        "screenshot" => pick("mode").or_else(|| pick("path")),
+        "grep" | "glob" => pick("pattern").map(|p| format!("«{p}»{}", pick("path").map(|x| lf!(" in {x}", " у {x}")).unwrap_or_default())),
+        "fetch" => pick("url").map(|u| match pick("query") {
+            Some(q) => format!("{u} · {q}"),
+            None => u,
+        }),
+        "web_search" => pick("query"),
         "todo" => v.get("todos").and_then(|t| t.as_array()).map(|a| lf!("{} items", "{} пунктів", a.len())),
         _ => None,
     };
@@ -874,8 +2247,8 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
     let mut v = vec![
         ToolDef::new(
             "bash",
-            "Run a Windows cmd.exe command in the project dir. Returns stdout/stderr/exit code.",
-            json!({"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer","description":"seconds, default 120"}},"required":["cmd"]}),
+            "Run a command in project dir (cmd default, or shell=\"powershell\").",
+            json!({"type":"object","properties":{"cmd":{"type":"string"},"shell":{"type":"string","enum":["cmd","powershell"]},"timeout":{"type":"integer"}},"required":["cmd"]}),
         ),
         ToolDef::new(
             "read",
@@ -889,8 +2262,30 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "edit",
-            "Replace old_text with new_text in a file (unique unless replace_all). For several changes pass edits=[{old_text,new_text}] — applied all-or-nothing.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}),
+            "Replace old_text with new_text in a file (unique unless replace_all).",
+            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_text","new_text"]}),
+        ),
+        ToolDef::new(
+            "multi_edit",
+            "Apply multiple exact search-and-replace edits to one file atomically (all succeed or none written).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": {"type": "string"},
+                                "new_text": {"type": "string"}
+                            },
+                            "required": ["old_text", "new_text"]
+                        }
+                    }
+                },
+                "required": ["path", "edits"]
+            }),
         ),
         ToolDef::new(
             "ls",
@@ -899,15 +2294,35 @@ pub fn defs(web: bool) -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "grep",
-            "Find a substring in files recursively. Optional ext filter (e.g. \"rs\").",
-            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"ext":{"type":"string"},"ignore_case":{"type":"boolean"}},"required":["pattern"]}),
+            "Search text in files recursively (ext/glob/context/ignore_case).",
+            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"ext":{"type":"string"},"glob":{"type":"string"},"context":{"type":"integer"},"ignore_case":{"type":"boolean"}},"required":["pattern"]}),
+        ),
+        ToolDef::new(
+            "glob",
+            "Find files by glob pattern (*, ?, **), skipping build dirs.",
+            json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer"}},"required":["pattern"]}),
+        ),
+        ToolDef::new(
+            "screenshot",
+            "Capture a Windows screenshot (mode: screen|window) and show it in chat.",
+            json!({"type":"object","properties":{"mode":{"type":"string","enum":["screen","window"]},"path":{"type":"string"}}}),
+        ),
+        ToolDef::new(
+            "show_image",
+            "Display a local PNG/JPG image inline in chat.",
+            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         ),
     ];
     if web {
         v.push(ToolDef::new(
+            "web_search",
+            "Search the web cleanly (returns ~6 compact title/URL/snippet results).",
+            json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}),
+        ));
+        v.push(ToolDef::new(
             "fetch",
-            "HTTP GET a URL and return its text (for checking docs/facts).",
-            json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}),
+            "Fetch a URL as clean Markdown/text (auto query-filter & Jina fallback).",
+            json!({"type":"object","properties":{"url":{"type":"string"},"query":{"type":"string"},"jina":{"type":"boolean"},"max_chars":{"type":"integer"}},"required":["url"]}),
         ));
     }
     v
@@ -1107,9 +2522,314 @@ mod tests {
     #[test]
     fn defs_are_compact_objects() {
         let all = defs(true);
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 12);
         let total: usize = all.iter().map(|d| serde_json::to_string(d).unwrap().len()).sum();
-        assert!(total < 2600, "схеми тулів мають бути стислими: {total}");
-        assert_eq!(defs(false).len(), 6);
+        assert!(total < 3600, "схеми тулів мають бути стислими: {total}");
+        assert_eq!(defs(false).len(), 10);
+    }
+
+    #[test]
+    fn html_to_text_strips_nav_footer_and_prefers_main() {
+        let padding = "Rust async runtime documentation covers spawning tasks, timers, channels, and structured concurrency across multi-threaded executors in production services. ".repeat(2);
+        let html = format!(
+            "<html><head><title>Docs</title><style>.a{{color:red}}</style></head>\
+             <body><header><nav>Menu Home Docs Blog</nav></header>\
+             <aside>Sidebar ads</aside>\
+             <main><h1>Async Guide</h1><p>{padding}</p><p>Key &mdash; details &amp; &#39;tips&#39;&hellip;</p></main>\
+             <footer>Copyright 2026</footer></body></html>"
+        );
+        let text = html_to_text(&html);
+        assert!(text.contains("Async Guide"), "{text}");
+        assert!(text.contains("Key -- details & 'tips'..."), "{text}");
+        assert!(!text.contains("Menu Home Docs Blog"), "{text}");
+        assert!(!text.contains("Sidebar ads"), "{text}");
+        assert!(!text.contains("Copyright 2026"), "{text}");
+        assert!(!text.contains("color:red"), "{text}");
+
+        // Перевірка межі тегу: <navigation> не має вирізатись як <nav>
+        let edge = "<html><body><navigation><p>Keep navigation tag</p></navigation><nav><p>Drop nav</p></nav></body></html>";
+        let edge_text = html_to_text(edge);
+        assert!(edge_text.contains("Keep navigation tag"), "{edge_text}");
+        assert!(!edge_text.contains("Drop nav"), "{edge_text}");
+    }
+
+    #[test]
+    fn filter_by_query_returns_relevant_sections_only() {
+        let doc = [
+            "Introduction to general project layout and license terms.",
+            "Database migrations run automatically on startup when enabled.",
+            "Configuring TLS certificates and mutual authentication for gRPC endpoints.",
+            "Subsequent paragraph explaining certificate rotation intervals.",
+            "Unrelated appendix about logging formats and metrics.",
+        ]
+        .join("\n\n");
+
+        let filtered = filter_by_query(&doc, "TLS certificates", 220);
+        assert!(filtered.contains("Configuring TLS certificates"), "{filtered}");
+        assert!(filtered.contains("certificate rotation"), "{filtered}");
+        assert!(!filtered.contains("license terms"), "{filtered}");
+
+        let miss = filter_by_query(&doc, "quantum flux", 40);
+        assert!(miss.starts_with("[no exact matches for query; showing page start]\n"), "{miss}");
+        assert!(miss.contains("Introduction to general"), "{miss}");
+    }
+
+    #[test]
+    fn parse_ddg_html_extracts_titles_unwrapped_urls_and_snippets() {
+        let html = r##"
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F&amp;rut=abc">The <b>Rust</b> Book</a>
+          <a class="result__snippet" href="#">Learn <b>Rust</b> programming &amp; ownership.</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://duckduckgo.com/y.js?ad_provider=foo">Sponsored Ad</a>
+          <a class="result__snippet" href="#">Buy stuff</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="//example.com/guide">Example &ndash; Guide</a>
+          <div class="result__snippet">Step-by-step &hellip; guide</div>
+        </div>
+        "##;
+        let res = parse_ddg_html(html, 6);
+        assert_eq!(res.len(), 2, "{res:?}");
+        assert_eq!(res[0].0, "The Rust Book");
+        assert_eq!(res[0].1, "https://doc.rust-lang.org/book/");
+        assert_eq!(res[0].2, "Learn Rust programming & ownership.");
+        assert_eq!(res[1].0, "Example - Guide");
+        assert_eq!(res[1].1, "https://example.com/guide");
+        assert_eq!(res[1].2, "Step-by-step ... guide");
+    }
+
+    #[test]
+    fn url_encode_and_decode_roundtrip() {
+        let orig = "rust async/await & tokio: v1.0 (привіт)!";
+        let enc = url_encode(orig);
+        assert!(!enc.contains(' '));
+        assert!(enc.contains('+'));
+        assert_eq!(url_decode(&enc), orig);
+        assert_eq!(url_decode("a+b%20c%2F1"), "a b c/1");
+    }
+
+    #[test]
+    fn strip_ansi_and_progress_bars() {
+        assert_eq!(strip_ansi("\x1b[31;1merror\x1b[0m: bad"), "error: bad");
+        assert_eq!(strip_ansi("\x1b]0;Window Title\x07ok"), "ok");
+        assert_eq!(strip_ansi("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\"), "link");
+        assert_eq!(strip_ansi("\x1bMпривіт\x1b[2K!"), "привіт!");
+        assert_eq!(strip_ansi("10%\r50%\r100%\r\nnext\r\n"), "100%\nnext\n");
+        assert_eq!(strip_ansi("a\rb"), "b");
+        assert_eq!(strip_ansi("unterminated\x1b[12"), "unterminated");
+    }
+
+    #[test]
+    fn base64_utf16le_and_powershell_command() {
+        assert_eq!(base64_utf16le("hi"), "aABpAA==");
+        assert_eq!(base64_utf16le(""), "");
+        let enc = ps_encoded_command("Get-Location");
+        assert!(!enc.is_empty());
+        assert_eq!(enc.len() % 4, 0);
+        #[cfg(windows)]
+        {
+            let c = shell_command("Get-Location", "powershell").unwrap();
+            assert_eq!(c.get_program(), "powershell.exe");
+            let args: Vec<_> = c.get_args().collect();
+            assert_eq!(args[0], "-NoProfile");
+            assert_eq!(args[1], "-NonInteractive");
+            assert_eq!(args[2], "-ExecutionPolicy");
+            assert_eq!(args[3], "Bypass");
+            assert_eq!(args[4], "-EncodedCommand");
+            assert_eq!(args[5], enc.as_str());
+        }
+        let mut msg = "'ls' is not recognized as an internal or external command".to_string();
+        append_posix_hint_if_needed("ls -la", "cmd", true, &mut msg);
+        assert!(msg.contains("[hint: use built-in read/grep/ls/glob tools or pass shell=\"powershell\"]"), "{msg}");
+    }
+
+    #[test]
+    fn glob_match_and_run_glob() {
+        assert!(glob_match("*.rs", "main.rs"));
+        assert!(!glob_match("*.rs", "src/main.rs"));
+        assert!(glob_match("**/*.rs", "main.rs"));
+        assert!(glob_match("**/*.rs", "src/main.rs"));
+        assert!(glob_match("**/*.rs", "src/sub/main.rs"));
+        assert!(glob_match("src/**/mod.rs", "src/mod.rs"));
+        assert!(glob_match("src/**/mod.rs", "src/a/b/mod.rs"));
+        assert!(glob_match("a?c.txt", "abc.txt"));
+        assert!(!glob_match("a?c.txt", "a/c.txt"));
+
+        assert_eq!(canonical_name("glob"), "glob");
+        assert_eq!(canonical_name("find_files"), "glob");
+        assert_eq!(canonical_name("search_files_glob"), "glob");
+        assert!(is_builtin("glob"));
+
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_glob"));
+        fs::create_dir_all(dir.join("src/sub")).unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::create_dir_all(dir.join(".damask")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join("src/a.rs"), "").unwrap();
+        fs::write(dir.join("src/sub/b.rs"), "").unwrap();
+        fs::write(dir.join("src/c.txt"), "").unwrap();
+        fs::write(dir.join("target/debug/d.rs"), "").unwrap();
+        fs::write(dir.join(".damask/cmd.md"), "").unwrap();
+        fs::write(dir.join(".hidden/e.rs"), "").unwrap();
+
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("glob", &json!({"pattern": "**/*.rs"}), &ctx);
+        assert!(r.contains("src/a.rs") && r.contains("src/sub/b.rs"), "{r}");
+        assert!(!r.contains("target") && !r.contains(".hidden") && !r.contains("c.txt"), "{r}");
+
+        let r = run("glob", &json!({"pattern": ".damask/*"}), &ctx);
+        assert!(r.contains(".damask/cmd.md"), "{r}");
+
+        let r = run("glob", &json!({"pattern": "*.rs", "path": "src"}), &ctx);
+        assert!(r.contains("src/a.rs") && !r.contains("src/sub/b.rs"), "{r}");
+
+        let r = run("glob", &json!({"pattern": "**/*.rs", "limit": 1}), &ctx);
+        assert!(r.contains("src/a.rs") && r.contains("showing 1 of 2"), "{r}");
+
+        let r = run("glob", &json!({"pattern": "*.nope"}), &ctx);
+        assert!(r.contains("no files matched"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn grep_context_and_glob_filter() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_grep_ctx"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), "line1\nneedle\nline3\n").unwrap();
+        fs::write(dir.join("src/b.txt"), "line1\nneedle\nline3\n").unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("grep", &json!({"pattern": "needle", "context": 1, "glob": "*.rs"}), &ctx);
+        assert!(r.contains("src/a.rs:2") && r.contains("line1") && r.contains("line3"), "{r}");
+        assert!(!r.contains("b.txt"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_edit_returns_context_snippet() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_edit_ctx"));
+        fs::write(dir.join("f.txt"), "l1\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let r = run("edit", &json!({"path": "f.txt", "old_text": "l3", "new_text": "L3"}), &ctx);
+        assert!(r.starts_with("edited f.txt:"), "{r}");
+        assert!(r.contains("2| l2") && r.contains("3| L3") && r.contains("4| l4"), "{r}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn show_image_validates_file_and_extension() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_show_img"));
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: None };
+        let png = dir.join("demo.png");
+        fs::write(&png, [0x89u8, b'P', b'N', b'G']).unwrap();
+        let txt = dir.join("note.txt");
+        fs::write(&txt, "hi").unwrap();
+
+        let ok = run("show_image", &json!({"path": "demo.png"}), &ctx);
+        assert!(ok.starts_with("[MEDIA:"), "{ok}");
+        assert!(ok.contains("Showing image in chat: demo.png"), "{ok}");
+
+        let bad_ext = run("show_image", &json!({"path": "note.txt"}), &ctx);
+        assert!(bad_ext.starts_with("ERROR:"), "{bad_ext}");
+
+        let missing = run("show_image", &json!({"path": "missing.jpg"}), &ctx);
+        assert!(missing.starts_with("ERROR:"), "{missing}");
+
+        for t in ["glob", "screenshot", "show_image", "read", "ls", "grep"] {
+            assert!(!needs_approval(t), "{t} should not need approval");
+            assert!(is_builtin(t), "{t} should be builtin");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_edit_applies_multiple_hunks_atomically() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_multi_edit_ok"));
+        let snap_dir = dir.join("snap");
+        fs::write(dir.join("code.rs"), "fn alpha() {\r\n    let a = 1;\r\n    let b = 2;\r\n}\r\n").unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: Some(&snap_dir) };
+
+        assert_eq!(canonical_name("multi_edit"), "multi_edit");
+        assert_eq!(canonical_name("multiedit"), "multi_edit");
+        assert!(is_builtin("multi_edit"));
+        assert!(needs_approval("multi_edit"));
+        assert_eq!(
+            summarize_args("multi_edit", r#"{"path":"code.rs","edits":[{"old_text":"a","new_text":"b"},{"old_text":"c","new_text":"d"}]}"#),
+            "code.rs (2 edits)"
+        );
+
+        let out = run(
+            "multi_edit",
+            &json!({
+                "path": "code.rs",
+                "edits": [
+                    {"old_text": "let a = 1;\n    let b = 2;", "new_text": "let a = 10;\n    let b = 20;"},
+                    {"old_text": "fn alpha() {\n    let a = 10;", "new_text": "fn beta() {\n    let a = 10;"}
+                ]
+            }),
+            &ctx,
+        );
+        assert!(out.starts_with("OK: applied 2 edit(s) to code.rs"), "{out}");
+        assert_eq!(
+            fs::read_to_string(dir.join("code.rs")).unwrap(),
+            "fn beta() {\r\n    let a = 10;\r\n    let b = 20;\r\n}\r\n"
+        );
+        assert!(snap_dir.join("manifest.json").exists(), "snapshot should be taken before writing");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_edit_leaves_file_untouched_when_any_hunk_fails() {
+        let (dir, cancel) = ctx_in(&std::env::temp_dir().join("mk_tools_multi_edit_fail"));
+        let snap_dir = dir.join("snap");
+        let original = "dup\none\ndup\n";
+        fs::write(dir.join("f.txt"), original).unwrap();
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel, snap: Some(&snap_dir) };
+
+        // edit #1 succeeds in memory, edit #2 is not found -> nothing written, no snapshot
+        let r1 = run(
+            "multi_edit",
+            &json!({
+                "path": "f.txt",
+                "edits": [
+                    {"old_text": "one", "new_text": "ONE"},
+                    {"old_text": "missing", "new_text": "X"}
+                ]
+            }),
+            &ctx,
+        );
+        assert!(r1.starts_with("ERROR: edit #2 old_text not found"), "{r1}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), original);
+        assert!(!snap_dir.join("manifest.json").exists(), "snapshot must not be taken on failure");
+
+        // non-unique match fails cleanly
+        let r2 = run(
+            "multi_edit",
+            &json!({
+                "path": "f.txt",
+                "edits": [
+                    {"old_text": "one", "new_text": "ONE"},
+                    {"old_text": "dup", "new_text": "DUP"}
+                ]
+            }),
+            &ctx,
+        );
+        assert!(r2.starts_with("ERROR: edit #2 old_text matched 2 times"), "{r2}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), original);
+        assert!(!snap_dir.join("manifest.json").exists(), "snapshot must not be taken on failure");
+
+        // empty old_text fails cleanly
+        let r3 = run(
+            "multi_edit",
+            &json!({
+                "path": "f.txt",
+                "edits": [{"old_text": "", "new_text": "x"}]
+            }),
+            &ctx,
+        );
+        assert!(r3.starts_with("ERROR: edit #1"), "{r3}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), original);
+        fs::remove_dir_all(&dir).ok();
     }
 }

@@ -5,7 +5,7 @@ use super::theme::*;
 use super::DamaskApp;
 use crate::config::BackendKind;
 use crate::sysmon::gib;
-use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Layout, Margin, RichText, Rounding, Stroke};
 
 /// Поріг «GPU зайнятий» — як у guard-gpu.ps1.
 pub const GPU_BUSY_PCT: f32 = 30.0;
@@ -95,8 +95,13 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
         let b = app.cfg.backends[i].clone();
         let st = app.backends.get(i).cloned().unwrap_or_default();
         let in_use = b.kind != BackendKind::App && api == b.api_base() && st.online;
-        let stroke = if in_use && st.online { GREEN } else { LINE };
-        egui::Frame::none().fill(CARD).stroke(Stroke::new(if in_use { 1.5 } else { 1.0 }, stroke)).rounding(12.0).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+        let stroke = if in_use && st.online { GREEN } else { LINE_SOFT };
+        egui::Frame::none()
+            .fill(CARD)
+            .stroke(Stroke::new(if in_use { 1.5 } else { 1.0 }, stroke))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if b.kind != BackendKind::App {
@@ -124,6 +129,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
             let mut preset_key: Option<String> = None;
             let mut preset_ctx = 0;
             if !b.presets.is_empty() {
+                ui.add_space(2.0);
                 let sel = app.ui.backend_preset[i].min(b.presets.len() - 1);
                 egui::ComboBox::from_id_salt(("preset", i)).width(ui.available_width()).selected_text(RichText::new(&b.presets[sel].label).size(12.0)).show_ui(ui, |ui| {
                     for (k, p) in b.presets.iter().enumerate() {
@@ -135,6 +141,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 preset_key = Some(b.presets[sel].key.clone());
                 preset_ctx = b.presets[sel].ctx;
             }
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 match b.kind {
                     BackendKind::App => {
@@ -170,6 +177,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 }
             });
             if b.kind == BackendKind::Ollama && st.online && !st.models.is_empty() {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let cur = if app.ui.ollama_pick.is_empty() { st.models[0].clone() } else { app.ui.ollama_pick.clone() };
                     egui::ComboBox::from_id_salt("ollama_pick").width(ui.available_width() - 90.0).selected_text(RichText::new(short(&cur, 26)).size(12.0)).show_ui(ui, |ui| {
@@ -186,7 +194,7 @@ fn models(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 });
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
     ui.label(faint(l!("Damask Engine and PolyStrata share port 8080 — only one of them runs at a time. Commands and presets are edited in Settings.", "Damask Engine і PolyStrata ділять порт 8080 — працює один із них. Команди та пресети редагуються в налаштуваннях.")));
 }

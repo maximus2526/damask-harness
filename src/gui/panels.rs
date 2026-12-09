@@ -6,9 +6,15 @@ use crate::agent::{todos_done, TodoStatus};
 use crate::config::{Permission, ThinkingLevel};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 
-fn slash() -> [(&'static str, &'static str); 9] {
+pub const TOP_BAR_H: f32 = 48.0;
+
+fn slash() -> [(&'static str, &'static str); 13] {
     [
         ("/compact", l!("compact the context now", "стиснути контекст зараз")),
+        ("/context", l!("inspect context window usage", "інспектор вікна контексту")),
+        ("/orchestra", l!("multi-agent Orchestra mode (DAG & workers)", "мультиагентний режим Оркестратора (DAG і воркери)")),
+        ("/diff", l!("inspect git diff of project changes", "переглянути git diff змін у проєкті")),
+        ("/fork", l!("branch / fork current session", "розгалужити поточну сесію")),
         ("/clear", l!("clear the session history", "очистити історію сесії")),
         ("/retry", l!("retry the last request", "повторити останній запит")),
         ("/undo", l!("undo file changes from the last request", "відкотити зміни файлів останнього запиту")),
@@ -44,20 +50,34 @@ pub fn conn_button(app: &mut DamaskApp, ui: &mut egui::Ui, narrow: bool) {
         Conn::Offline(e) => lf!("{}\n{}\nclick — find and connect", "{}\n{}\nклік — знайти й підключити", app.cfg.api.base_url, short(e, 120)),
         Conn::Checking => app.cfg.api.base_url.clone(),
     };
-    let r = egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE)).rounding(9.0).inner_margin(Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            if matches!(app.conn, Conn::Checking) || app.scanning {
-                spinner(ui);
-            } else {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, col);
-            }
-            ui.label(RichText::new(text).size(12.5).color(if col == GREEN { TX } else { col }));
-            chevron_slot(ui, FAINT);
-        });
+    let checking = matches!(app.conn, Conn::Checking) || app.scanning;
+    let text_col = if col == GREEN { TX } else { col };
+    let max_text_w = (ui.available_width() - 52.0).clamp(60.0, 320.0);
+    let galley = ui.painter().layout_job({
+        let mut job = egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(12.5), text_col);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+        job
     });
-    let resp = r.response.interact(Sense::click()).on_hover_text(tip);
+    let total_w = 10.0 + 8.0 + 7.0 + galley.size().x + 7.0 + 10.0 + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, BTN_H), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hov = resp.hovered();
+        let bg = if hov { HOVER } else { CARD };
+        let stroke = Stroke::new(1.0, if hov { LINE_HI } else { LINE });
+        ui.painter().rect(rect, 8.0, bg, stroke);
+        let cy = rect.center().y;
+        let dot_cx = rect.left() + 10.0 + 4.0;
+        if checking {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(egui::pos2(dot_cx, cy), Vec2::splat(10.0))));
+            spinner(&mut child);
+        } else {
+            ui.painter().circle_filled(egui::pos2(dot_cx, cy), 3.5, col);
+        }
+        let text_x = rect.left() + 10.0 + 8.0 + 7.0;
+        ui.painter().galley(egui::pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        chevron(ui.painter(), egui::pos2(rect.right() - 15.0, cy), FAINT);
+    }
+    let resp = resp.on_hover_text(tip);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -71,13 +91,14 @@ pub fn conn_button(app: &mut DamaskApp, ui: &mut egui::Ui, narrow: bool) {
 
 pub fn top_bar(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("top")
-        .exact_height(46.0)
+        .exact_height(TOP_BAR_H)
         .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(16.0, 0.0)))
         .show(ctx, |ui| {
+            let r = ui.max_rect();
+            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, LINE_SOFT));
             // прогрес плану — тонка смуга вгорі
             let todos = &app.active().todos;
             if !todos.is_empty() {
-                let r = ui.max_rect();
                 let frac = todos_done(todos) as f32 / todos.len() as f32;
                 let bar = egui::Rect::from_min_size(egui::pos2(r.left() - 16.0, r.top()), Vec2::new((r.width() + 32.0) * frac, 2.0));
                 ui.painter().rect_filled(bar, Rounding::ZERO, if frac >= 1.0 { GREEN } else { ACC });
@@ -129,20 +150,62 @@ pub fn top_bar(app: &mut DamaskApp, ctx: &egui::Context) {
                             ui.label(RichText::new(fmt_dur(r.started.elapsed().as_secs())).color(GREEN).size(12.0));
                         }
                     }
-                    // контекст: лише тонка смужка, цифри — за наведенням
+                    // контекст: клікабельна компактна пігулка з прогрес-баром
                     let id = app.active().id;
                     let (used, tps) = app.usage.get(&id).copied().unwrap_or((app.active().approx_tokens(), 0.0));
-                    if used > 0 {
-                        let ctxw = app.cfg.api.ctx_tokens.max(1);
-                        let frac = used as f32 / ctxw as f32;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 14.0), Sense::hover());
-                        let bar_r = egui::Rect::from_center_size(rect.center(), Vec2::new(46.0, 4.0));
+                    let ctxw = app.cfg.api.ctx_tokens.max(1);
+                    let frac = used as f32 / ctxw as f32;
+                    let pct = (frac * 100.0).clamp(0.0, 999.0);
+                    let col = if used == 0 { FAINT } else { load_color(pct) };
+                    let text_col = if used == 0 { FAINT } else { DIM };
+                    let galley = if !narrow {
+                        Some(ui.painter().layout_no_wrap(format!("{pct:.0}%"), egui::FontId::proportional(11.0), text_col))
+                    } else {
+                        None
+                    };
+                    let pill_w = 10.0 + 38.0 + galley.as_ref().map(|g| 7.0 + g.size().x).unwrap_or(0.0) + 10.0;
+                    let (rect, pill_resp) = ui.allocate_exact_size(Vec2::new(pill_w, BTN_H), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let hov = pill_resp.hovered();
+                        let bg = if hov { HOVER } else { CARD };
+                        let stroke = Stroke::new(1.0, if hov { LINE_HI } else { LINE });
+                        ui.painter().rect(rect, 8.0, bg, stroke);
+                        let cy = rect.center().y;
+                        let bar_r = egui::Rect::from_min_size(egui::pos2(rect.left() + 10.0, cy - 2.0), Vec2::new(38.0, 4.0));
                         ui.painter().rect_filled(bar_r, 2.0, LINE);
-                        let mut f = bar_r;
-                        f.set_width(bar_r.width() * frac.clamp(0.0, 1.0));
-                        ui.painter().rect_filled(f, 2.0, load_color(frac * 100.0));
-                        let speed = if tps > 0.0 { lf!("\nspeed: {tps:.0} tok/s", "\nшвидкість: {tps:.0} ток/с") } else { String::new() };
-                        resp.on_hover_text(lf!("Context: {} / {} tokens ({:.0}%){speed}\nAt 75% old tool outputs are compacted automatically.", "Контекст: {} / {} токенів ({:.0}%){speed}\nНа 75% старі виводи тулів стискаються автоматично.", fmt_tokens(used), fmt_tokens(ctxw), frac * 100.0));
+                        if used > 0 {
+                            let mut f = bar_r;
+                            f.set_width(bar_r.width() * frac.clamp(0.0, 1.0));
+                            ui.painter().rect_filled(f, 2.0, col);
+                        }
+                        if let Some(g) = galley {
+                            ui.painter().galley(egui::pos2(bar_r.right() + 7.0, cy - g.size().y / 2.0), g, text_col);
+                        }
+                    }
+                    let speed = if tps > 0.0 { lf!("\nspeed: {tps:.0} tok/s", "\nшвидкість: {tps:.0} ток/с") } else { String::new() };
+                    let ctx_tip = lf!(
+                        "Context: {} / {} tokens ({:.0}%){speed}\nAt 75% old tool outputs are compacted automatically.\nClick for Context Inspector (/context)",
+                        "Контекст: {} / {} токенів ({:.0}%){speed}\nНа 75% старі виводи тулів стискаються автоматично.\nКлік — Інспектор контексту (/context)",
+                        fmt_tokens(used),
+                        fmt_tokens(ctxw),
+                        pct
+                    );
+                    if pill_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if pill_resp.on_hover_text(ctx_tip).clicked() {
+                        app.ui.context_modal = true;
+                    }
+                    // кнопка Оркестратора
+                    let orch_busy = app.orch.running || app.orch.planning;
+                    let orch_label = if narrow { "🎼".to_string() } else if orch_busy { l!("🎼 Running…", "🎼 Працює…").to_string() } else { l!("🎼 Orchestra", "🎼 Оркестратор").to_string() };
+                    let orch_btn = if orch_busy {
+                        paint_btn(ui, RichText::new(orch_label).size(12.0).color(BLUE), BLUE, Some(Color32::from_rgb(0x18, 0x24, 0x3a)), Color32::from_rgb(0x1e, 0x2d, 0x48), Stroke::new(1.0, Color32::from_rgb(0x2f, 0x4a, 0x7a)), 8.0, 0.0)
+                    } else {
+                        chip(ui, orch_label, app.ui.orchestra)
+                    };
+                    if orch_btn.on_hover_text(l!("Multi-agent Orchestra: DAG planning, parallel workers & auto-verify (/orchestra)", "Мультиагентний Оркестратор: DAG-планування, паралельні воркери й автоперевірка (/orchestra)")).clicked() {
+                        app.ui.orchestra = true;
                     }
                 });
             });
@@ -186,8 +249,16 @@ pub fn status_bar(app: &mut DamaskApp, ctx: &egui::Context) {
                     }
                     if !app.cfg.mcp_servers.is_empty() {
                         let ok = app.mcp_status.iter().filter(|m| m.tools > 0).count();
-                        let tip: Vec<String> = app.mcp_status.iter().map(|m| format!("{}: {}", m.name, if m.tools > 0 { lf!("{} tools", "{} тулів", m.tools) } else if let Some(e) = &m.error { short(e, 60) } else { l!("pending", "очікує").into() })).collect();
-                        ui.label(faint(format!("MCP {ok}/{}", app.cfg.mcp_servers.len()))).on_hover_text(tip.join("\n"));
+                        let mut tip: Vec<String> = app.mcp_status.iter().map(|m| format!("{}: {}", m.name, if m.tools > 0 { lf!("{} tools", "{} тулів", m.tools) } else if let Some(e) = &m.error { short(e, 60) } else { l!("pending", "очікує").into() })).collect();
+                        tip.push(l!("Click to manage MCP servers", "Клік — керувати MCP-серверами").into());
+                        let r = ui.add(egui::Label::new(faint(format!("MCP {ok}/{}", app.cfg.mcp_servers.len()))).sense(Sense::click()));
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.on_hover_text(tip.join("\n")).clicked() {
+                            app.ui.settings = true;
+                            app.ui.settings_page = 2;
+                        }
                     }
                 });
             });
@@ -228,7 +299,7 @@ fn group_label(g: usize) -> &'static str {
 pub fn sidebar(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::SidePanel::left("side")
         .resizable(false)
-        .exact_width(252.0)
+        .exact_width(264.0)
         .frame(egui::Frame::none().fill(SIDE).stroke(Stroke::new(1.0, LINE_SOFT)))
         .show(ctx, |ui| {
             egui::Frame::none().inner_margin(Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 6.0 }).show(ui, |ui| {
@@ -244,7 +315,7 @@ pub fn sidebar(app: &mut DamaskApp, ctx: &egui::Context) {
                     egui::Button::new(RichText::new(l!("✎  New session", "✎  Нова сесія")).size(13.0).color(TX))
                         .fill(CARD)
                         .stroke(Stroke::new(1.0, LINE))
-                        .rounding(10.0)
+                        .rounding(8.0)
                         .min_size(Vec2::new(ui.available_width(), 34.0)),
                 );
                 if r.on_hover_text("Ctrl+T").clicked() {
@@ -256,6 +327,8 @@ pub fn sidebar(app: &mut DamaskApp, ctx: &egui::Context) {
                 }
             });
             egui::TopBottomPanel::bottom("side_foot").frame(egui::Frame::none().inner_margin(Margin::symmetric(10.0, 8.0))).show_separator_line(false).show_inside(ui, |ui| {
+                let r = ui.max_rect();
+                ui.painter().hline(egui::Rangef::new(r.left() - 10.0, r.right() + 10.0), r.top() - 7.5, Stroke::new(1.0, LINE_SOFT));
                 ui.horizontal(|ui| {
                     if side_link(ui, l!("⚙  Settings", "⚙  Налаштування")).clicked() {
                         app.ui.settings = true;
@@ -320,6 +393,9 @@ fn session_list(app: &mut DamaskApp, ui: &mut egui::Ui) {
         let name = app.cfg.sessions[i].name.clone();
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
         let hovered = ui.rect_contains_pointer(rect);
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if on || hovered {
             ui.painter().rect_filled(rect, 8.0, if on { CARD2 } else { CARD });
         }
@@ -364,6 +440,13 @@ fn session_list(app: &mut DamaskApp, ui: &mut egui::Ui) {
 fn session_menu(app: &mut DamaskApp, ui: &mut egui::Ui, i: usize, name: &str) {
     if ui.button(l!("✎ Rename", "✎ Перейменувати")).clicked() {
         app.ui.rename = Some((i, name.to_string()));
+        ui.close_menu();
+    }
+    if ui.button(l!("⑂ Fork session", "⑂ Розгалужити сесію")).clicked() {
+        if i != app.cfg.active {
+            app.switch_session(i);
+        }
+        app.fork_session();
         ui.close_menu();
     }
     if ui.button(l!("⬇ Export to Markdown", "⬇ Експорт у Markdown")).clicked() {
@@ -431,11 +514,15 @@ fn tool_btn(ui: &mut egui::Ui, text: impl Into<RichText>, tip: &str) -> egui::Re
 pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     egui::TopBottomPanel::bottom("composer")
         .show_separator_line(false)
-        .frame(egui::Frame::none().fill(BG).inner_margin(if ctx.screen_rect().width() < 700.0 { Margin { left: 20.0, right: 20.0, top: 6.0, bottom: 10.0 } } else { Margin { left: 22.0, right: 22.0, top: 6.0, bottom: 14.0 } }))
+        .frame(egui::Frame::none().fill(BG).inner_margin(Margin {
+            left: 0.0,
+            right: 0.0,
+            top: 6.0,
+            bottom: if ctx.screen_rect().width() < 700.0 { 10.0 } else { 14.0 },
+        }))
         .show(ctx, |ui| {
-            let w = ui.available_width().min(780.0);
+            let (w, pad) = super::chat::chat_col_layout(ui.available_width());
             let tight = w < 520.0;
-            let pad = (ui.available_width() - w) / 2.0;
             ui.horizontal(|ui| {
                 ui.add_space(pad);
                 ui.vertical(|ui| {
@@ -506,17 +593,44 @@ pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Acti
                     // вкладення
                     if !app.attach.is_empty() {
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                             let mut rm = None;
                             for (i, p) in app.attach.iter().enumerate() {
                                 let name = std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                                if chip(ui, format!("🖼 {}  ✕", short(&name, 24)), false).on_hover_text(p).clicked() {
-                                    rm = Some(i);
-                                }
+                                let tex = app.get_image_tex(ui.ctx(), p);
+                                let resp = egui::Frame::none()
+                                    .fill(CARD)
+                                    .stroke(Stroke::new(1.0, LINE))
+                                    .rounding(9.0)
+                                    .inner_margin(Margin::symmetric(6.0, 3.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if let Some((tex, [w, h])) = tex {
+                                                if w > 0 && h > 0 {
+                                                    let scale = (26.0 / w as f32).min(26.0 / h as f32);
+                                                    let sz = Vec2::new((w as f32 * scale).max(6.0), (h as f32 * scale).max(6.0));
+                                                    ui.add(egui::Image::new((tex.id(), sz)).rounding(4.0));
+                                                } else {
+                                                    ui.label("🖼");
+                                                }
+                                            } else {
+                                                ui.label("🖼");
+                                            }
+                                            ui.label(RichText::new(short(&name, 24)).size(12.0).color(DIM));
+                                            if icon(ui, "✕", l!("Remove attachment", "Прибрати вкладення")).clicked() {
+                                                rm = Some(i);
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                resp.on_hover_text(p);
                             }
                             if let Some(i) = rm {
                                 app.attach.remove(i);
                             }
                         });
+                        ui.add_space(4.0);
                     }
                     // план готовий → головна дія тут, під рукою
                     if app.can_execute_plan() && !(app.cfg.show_right && app.ui.tab == Tab::Plan) {
@@ -551,6 +665,9 @@ pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Acti
                             let send_now = consume_enter(ui, id);
                             // ↑ у порожньому полі — повернути останній запит
                             let has_focus = ui.ctx().memory(|m| m.has_focus(id));
+                            if has_focus && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+                                app.paste_clipboard_image();
+                            }
                             if has_focus && app.input.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                                 if let Some(m) = app.active().history.iter().rev().find(|m| m.role == "user" && !m.auto) {
                                     app.input = super::chat::visible_user_text(&m.content.as_text()).to_string();
@@ -590,7 +707,7 @@ pub fn composer(app: &mut DamaskApp, ctx: &egui::Context, actions: &mut Vec<Acti
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                if tool_btn(ui, RichText::new("📎").color(DIM), l!("Attach an image (or drag a file into the window)", "Прикріпити зображення (або перетягни файл у вікно)")).clicked() {
+                                if tool_btn(ui, RichText::new("📎").color(DIM), l!("Attach or paste (Ctrl+V) an image (or drag a file into the window)", "Прикріпити або вставити (Ctrl+V) зображення (або перетягни файл у вікно)")).clicked() {
                                     app.attach_files();
                                 }
                                 let cwd = app.active().cwd_path();
@@ -647,7 +764,7 @@ click — turn on: the agent will make a plan, then run it to the end on its own
                                     };
                                     let label = if tight { "⟳" } else { l!("⟳ Autonomous", "⟳ Автономно") };
                                     let r = if on {
-                                        paint_btn(ui, RichText::new(label).size(12.5).color(BLUE), BLUE, Some(Color32::from_rgb(0x18, 0x24, 0x3a)), Color32::from_rgb(0x1e, 0x2d, 0x48), Stroke::new(1.0, Color32::from_rgb(0x2f, 0x4a, 0x7a)), 8.0, 0.0)
+                                        paint_btn(ui, RichText::new(label).size(12.5).color(TX), TX, Some(Color32::from_rgb(0x20, 0x27, 0x38)), HOVER2, Stroke::new(1.0, Color32::from_rgb(0x46, 0x52, 0x6e)), 8.0, 0.0)
                                     } else {
                                         ghost(ui, RichText::new(label).color(DIM), "")
                                     };
@@ -675,14 +792,26 @@ pub fn right_panel(app: &mut DamaskApp, ctx: &egui::Context) {
                 let has_new_err = app.events.back().map(|e| e.kind == EvKind::Error).unwrap_or(false);
                 for (tab, label) in [(Tab::Plan, l!("📋 Plan", "📋 План")), (Tab::Events, l!("📡 Events", "📡 Події")), (Tab::System, l!("🖥 System", "🖥 Система")), (Tab::Project, l!("📁 Project", "📁 Проєкт"))] {
                     let on = app.ui.tab == tab;
-                    let mut text = RichText::new(label).size(12.0).color(if on { TX } else { FAINT });
-                    if tab == Tab::Events && has_new_err && !on {
-                        text = text.color(RED);
-                    }
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text.text(), egui::FontId::proportional(12.0), if on { TX } else if tab == Tab::Events && has_new_err { RED } else { FAINT });
+                    let hov = resp.hovered();
+                    if hov {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if !on {
+                            ui.painter().rect_filled(rect.shrink2(Vec2::new(4.0, 5.0)), 7.0, HOVER.linear_multiply(0.6));
+                        }
+                    }
+                    let col = if on {
+                        TX
+                    } else if tab == Tab::Events && has_new_err {
+                        RED
+                    } else if hov {
+                        DIM
+                    } else {
+                        FAINT
+                    };
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.5), col);
                     if on {
-                        ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(2.0, ACC));
+                        ui.painter().hline(egui::Rangef::new(rect.left() + 10.0, rect.right() - 10.0), rect.bottom() - 1.0, Stroke::new(2.0, ACC_HI));
                     }
                     if resp.clicked() {
                         app.ui.tab = tab;
@@ -921,12 +1050,13 @@ fn plan_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
                 let (br, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
                 let p = ui.painter();
                 if ready {
-                    p.rect_filled(br, 7.0, if resp.hovered() { ACC_HI } else { ACC });
+                    let fill = if resp.hovered() { Color32::from_rgb(0x3e, 0x47, 0x5d) } else { Color32::from_rgb(0x30, 0x37, 0x48) };
+                    p.rect(br, 7.0, fill, Stroke::new(1.0, ACC_STROKE));
                 } else if resp.hovered() {
                     p.rect_filled(br, 7.0, HOVER);
                 }
                 let c = br.center();
-                let col = if ready { Color32::from_rgb(0x1a, 0x10, 0x0a) } else { FAINT };
+                let col = if ready { Color32::WHITE } else { FAINT };
                 p.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], Stroke::new(1.8, col));
                 p.line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], Stroke::new(1.8, col));
                 if resp.on_hover_text(l!("Add step (Enter)", "Додати крок (Enter)")).clicked() {
@@ -1057,6 +1187,99 @@ fn project_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
             super::open_path(&d);
         }
     });
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(faint(l!("GIT CHANGES", "ЗМІНИ GIT")));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon(ui, "⟳", l!("Refresh git status", "Оновити git status")).clicked() {
+                app.refresh_git();
+            }
+        });
+    });
+    match app.git.clone() {
+        Some(git) => {
+            let branch = if git.branch.is_empty() { "HEAD" } else { git.branch.as_str() };
+            let n_files = git.files.len();
+            ui.horizontal_wrapped(|ui| {
+                egui::Frame::none()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .rounding(8.0)
+                    .inner_margin(Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("🌿 {branch}")).monospace().size(11.5).color(GREEN));
+                    });
+                ui.label(faint(if n_files == 0 {
+                    l!("clean", "чисто").to_string()
+                } else {
+                    lf!("{n_files} changed", "змінено: {n_files}")
+                }));
+            });
+            if !git.files.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if chip(ui, l!("👁 Full Diff", "👁 Повний diff"), false).clicked() {
+                        app.open_diff(None);
+                    }
+                    if !app.is_running()
+                        && chip(ui, l!("🔍 Review Diff", "🔍 Рев'ю diff"), false)
+                            .on_hover_text(l!("Ask the agent to review uncommitted git changes", "Попросити агента перевірити незакомічені зміни git"))
+                            .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        app.send_text(
+                            "Review the current uncommitted git diff and flag any bugs, edge cases, or improvements.".into(),
+                            vec![],
+                            &ctx,
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                let mut open_file: Option<String> = None;
+                for f in git.files.iter().take(25) {
+                    let badge_col = match f.status.as_str() {
+                        "M" | "MM" | "AM" => YELLOW,
+                        "A" | "??" => GREEN,
+                        "D" => RED,
+                        _ => BLUE,
+                    };
+                    let r = egui::Frame::none()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE_SOFT))
+                        .rounding(7.0)
+                        .inner_margin(Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{:<2}", f.status)).monospace().size(11.0).color(badge_col));
+                                ui.label(RichText::new(short(&f.path, 34)).monospace().size(11.5).color(TX));
+                            });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_text(lf!("{}\nclick — inspect diff", "{}\nклік — переглянути diff", f.path));
+                    if r.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        open_file = Some(f.path.clone());
+                    }
+                    ui.add_space(2.0);
+                }
+                if n_files > 25 {
+                    ui.label(faint(lf!("… and {} more", "… і ще {}", n_files - 25)));
+                }
+                if let Some(p) = open_file {
+                    app.open_diff(Some(p));
+                }
+            } else {
+                ui.label(faint(l!("Working tree clean.", "Робоче дерево чисте.")));
+            }
+        }
+        None => {
+            ui.label(faint(l!("Not a git repository.", "Не є git-репозиторієм.")));
+        }
+    }
 }
 
 /// Дописати перетягнутий шлях у поле вводу через пробіл (не зліплюючи з текстом і попереднім шляхом).
@@ -1090,5 +1313,12 @@ mod tests {
         let mut s = String::from("look at\n");
         append_path(&mut s, "C:\\c.md");
         assert_eq!(s, "look at\nC:\\c.md");
+    }
+
+    #[test]
+    fn top_bar_buttons_have_symmetric_vertical_margins() {
+        assert_eq!(TOP_BAR_H, 48.0);
+        assert_eq!(BTN_H, 30.0);
+        assert_eq!((TOP_BAR_H - BTN_H) / 2.0, 9.0);
     }
 }

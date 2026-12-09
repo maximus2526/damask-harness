@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn mock() -> McpServer {
-    McpServer { name: "mock".into(), command: env!("CARGO_BIN_EXE_mcp_mock").into(), args: vec![], enabled: true }
+    McpServer { name: "mock".into(), command: env!("CARGO_BIN_EXE_mcp_mock").into(), args: vec![], enabled: true, ..Default::default() }
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn cmd_metacharacters_in_args_reach_the_server_verbatim() {
     dirs.push(dir.clone());
     std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
     let args = vec!["--extra".to_string(), "a&b".into(), "x|y".into(), "%PATH%".into(), "has space".into()];
-    let srv = McpServer { name: "wrap".into(), command: "damask-mock-wrap".into(), args: args.clone(), enabled: true };
+    let srv = McpServer { name: "wrap".into(), command: "damask-mock-wrap".into(), args: args.clone(), enabled: true, ..Default::default() };
     let mut conn = McpConnection::spawn(&srv).expect("spawn via .cmd");
     let out = conn.call_tool("argv", json!({})).expect("tools/call");
     assert_eq!(out.trim_end().lines().collect::<Vec<_>>(), args);

@@ -249,6 +249,41 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+/// Перевіряє, чи вказує URL на локальний або приватний сервер (localhost, loopback, RFC1918).
+pub fn is_local_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => &authority[1..end],
+            None => authority,
+        }
+    } else if authority == "::1" {
+        "::1"
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+    {
+        return true;
+    }
+    if let Some(rest) = host.strip_prefix("172.") {
+        if let Some((oct, _)) = rest.split_once('.') {
+            if let Ok(n) = oct.parse::<u8>() {
+                return (16..=31).contains(&n);
+            }
+        }
+    }
+    false
+}
+
 /// Цільова конфігурація чату (API + модель + рівень мислення).
 pub struct ChatTarget<'a> {
     pub api: &'a ApiSettings,
@@ -261,7 +296,8 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ApiMessage<'a>>,
     stream: bool,
-    stream_options: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     /// Qwen3/QwQ-шаблони llama.cpp: вимкнути мислення, коли рівень = None.
@@ -278,19 +314,28 @@ struct ChatRequest<'a> {
 
 impl<'a> ChatRequest<'a> {
     fn build(t: &ChatTarget<'a>, messages: &'a [Message], tools: Option<&'a [ToolDef]>) -> ChatRequest<'a> {
+        Self::build_with_compat(t, messages, tools, false)
+    }
+
+    fn build_with_compat(t: &ChatTarget<'a>, messages: &'a [Message], tools: Option<&'a [ToolDef]>, compat: bool) -> ChatRequest<'a> {
         let tools = tools.filter(|t| !t.is_empty());
         ChatRequest {
             model: t.model,
             messages: messages.iter().map(ApiMessage::from).collect(),
             stream: true,
-            stream_options: serde_json::json!({"include_usage": true}),
-            reasoning_effort: match t.thinking {
-                ThinkingLevel::None => None,
-                lv => Some(lv.as_str()),
+            stream_options: (!compat).then(|| serde_json::json!({"include_usage": true})),
+            reasoning_effort: if compat {
+                None
+            } else {
+                match t.thinking {
+                    ThinkingLevel::None => None,
+                    lv => Some(lv.as_str()),
+                }
             },
-            chat_template_kwargs: match t.thinking {
-                ThinkingLevel::None => Some(serde_json::json!({"enable_thinking": false})),
-                _ => None,
+            chat_template_kwargs: if !compat && t.thinking == ThinkingLevel::None && is_local_url(&t.api.base_url) {
+                Some(serde_json::json!({"enable_thinking": false}))
+            } else {
+                None
             },
             tool_choice: tools.map(|_| "auto"),
             tools,
@@ -611,13 +656,22 @@ impl Drop for StopOnDrop {
 
 /// HTTP-запит і читання SSE в окремому потоці: блокуючі `send_string`/`read_line` (тайм-аут читання 900 с —
 /// prefill довгого промпту) не тримають «Стоп», бо `stream_chat` лише опитує канал.
-fn spawn_request(url: String, base: String, key: String, body: String, stop: Arc<AtomicBool>) -> Result<mpsc::Receiver<Wire>, String> {
+fn spawn_request(
+    url: String,
+    base: String,
+    key: String,
+    body: String,
+    compat_body: String,
+    stop: Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<Wire>, String> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("chat-http".into())
         .spawn(move || {
             let agent = http_agent();
-            let mut attempt = 0;
+            let mut attempt: u64 = 0;
+            let mut use_compat = false;
+            let mut retried_400 = false;
             let resp = loop {
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -627,14 +681,40 @@ fn spawn_request(url: String, base: String, key: String, body: String, stop: Arc
                 if !key.is_empty() {
                     req = req.set("Authorization", &format!("Bearer {key}"));
                 }
-                match req.send_string(&body) {
+                let payload = if use_compat { &compat_body } else { &body };
+                match req.send_string(payload) {
                     Ok(r) => {
                         let _ = tx.send(Wire::Sent(sent));
                         break r;
                     }
                     Err(ureq::Error::Status(code, r)) => {
+                        let retry_after = r.header("Retry-After").and_then(|s| s.trim().parse::<u64>().ok());
                         let mut text = String::new();
                         let _ = r.into_reader().take(2000).read_to_string(&mut text);
+                        if matches!(code, 429 | 502 | 503 | 504) && attempt < 3 {
+                            let wait_secs = retry_after.unwrap_or(1u64 << attempt).clamp(1, 15);
+                            let deadline = Instant::now() + Duration::from_secs(wait_secs);
+                            while Instant::now() < deadline {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                std::thread::sleep(rem.min(Duration::from_millis(100)));
+                            }
+                            attempt += 1;
+                            continue;
+                        }
+                        if code == 400 && !retried_400 {
+                            let low = text.to_ascii_lowercase();
+                            if ["reasoning_effort", "chat_template_kwargs", "stream_options", "unknown", "unsupported", "unrecognized"]
+                                .iter()
+                                .any(|kw| low.contains(kw))
+                            {
+                                use_compat = true;
+                                retried_400 = true;
+                                continue;
+                            }
+                        }
                         let _ = tx.send(Wire::Fail(lf!("HTTP {code} from {}: {}", "HTTP {code} від {}: {}", base, text.trim())));
                         return;
                     }
@@ -681,9 +761,10 @@ pub fn stream_chat(
 ) -> Result<ChatResult, String> {
     let url = format!("{}/chat/completions", t.api.base_url.trim_end_matches('/'));
     let body = serde_json::to_string(&ChatRequest::build(t, messages, tools)).map_err(|e| e.to_string())?;
+    let compat_body = serde_json::to_string(&ChatRequest::build_with_compat(t, messages, tools, true)).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let _stop = StopOnDrop(stop.clone());
-    let rx = spawn_request(url, t.api.base_url.clone(), t.api.api_key.clone(), body, stop)?;
+    let rx = spawn_request(url, t.api.base_url.clone(), t.api.api_key.clone(), body, compat_body, stop)?;
     let mut sent = Instant::now();
     let mut start = Instant::now();
     let mut first: Option<Instant> = None;
@@ -1047,5 +1128,63 @@ mod tests {
         assert!(image_data_url(p.to_str().unwrap()).unwrap().starts_with("data:image/png;base64,"));
         assert_eq!(image_data_url("x.txt"), None);
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn is_local_url_detects_local_and_cloud_urls() {
+        for local in [
+            "http://localhost:8080/v1",
+            "https://localhost/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8080/v1",
+            "[::1]",
+            "::1",
+            "http://192.168.1.42:8000/v1",
+            "http://10.0.0.5:8080/v1",
+            "http://172.16.0.1/v1",
+            "http://172.31.255.1:8080/v1",
+        ] {
+            assert!(is_local_url(local), "expected local: {local}");
+        }
+        for cloud in [
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com/v1",
+            "https://openrouter.ai/api/v1",
+            "http://172.15.0.1/v1",
+            "http://172.32.0.1/v1",
+            "http://192.169.1.1/v1",
+            "",
+        ] {
+            assert!(!is_local_url(cloud), "expected cloud: {cloud}");
+        }
+    }
+
+    #[test]
+    fn chat_request_strips_chat_template_kwargs_for_cloud_and_compat_mode() {
+        let cloud_api = ApiSettings {
+            base_url: "https://api.openai.com/v1".into(),
+            ..Default::default()
+        };
+        let cloud_target = ChatTarget {
+            api: &cloud_api,
+            model: "gpt-4o",
+            thinking: ThinkingLevel::None,
+        };
+        let msgs = [Message::user("hi")];
+        let v = serde_json::to_value(ChatRequest::build(&cloud_target, &msgs, None)).unwrap();
+        assert!(v.get("chat_template_kwargs").is_none());
+        assert!(v.get("reasoning_effort").is_none());
+        assert_eq!(v["stream_options"]["include_usage"], true);
+
+        let local_api = ApiSettings::default();
+        let local_target = ChatTarget {
+            api: &local_api,
+            model: "qwen3",
+            thinking: ThinkingLevel::Low,
+        };
+        let v_compat = serde_json::to_value(ChatRequest::build_with_compat(&local_target, &msgs, None, true)).unwrap();
+        assert!(v_compat.get("chat_template_kwargs").is_none());
+        assert!(v_compat.get("reasoning_effort").is_none());
+        assert!(v_compat.get("stream_options").is_none());
     }
 }

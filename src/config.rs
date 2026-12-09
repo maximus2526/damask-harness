@@ -53,15 +53,74 @@ pub enum Permission {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct McpServer {
     pub name: String,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Розібрати рядок CLI-аргументів (одинарні/подвійні лапки з пробілами; Windows `\` зберігаються, окрім `\"`).
+pub fn parse_cli_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('"') => {
+                if c == '\\' && chars.peek() == Some(&'"') {
+                    cur.push(chars.next().unwrap());
+                } else if c == '"' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if c.is_whitespace() {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    in_token = true;
+                } else {
+                    cur.push(c);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
 }
 
 /// API-підключення.
@@ -267,13 +326,131 @@ pub struct UiPrefs {
     pub auto_panel: bool,
     /// Показувати хід міркувань моделі в чаті (згорнуто).
     pub show_thinking: bool,
+    /// Показувати швидкість генерації (tok/s) під відповідями.
+    #[serde(default = "default_true")]
+    pub show_speed: bool,
     /// Interface language: "en" (default) or "uk".
     pub lang: String,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        UiPrefs { scale: 1.0, auto_connect: true, status_monitor: true, auto_panel: true, show_thinking: true, lang: "en".into() }
+        UiPrefs { scale: 1.0, auto_connect: true, status_monitor: true, auto_panel: true, show_thinking: true, show_speed: true, lang: "en".into() }
+    }
+}
+
+/// Профіль провайдера (хмарного або локального OpenAI-сумісного API).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProviderProfile {
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "d_ctx")]
+    pub ctx_tokens: u32,
+    #[serde(default)]
+    pub curated_models: Vec<String>,
+}
+
+/// Готові пресети провайдерів для швидкого підключення.
+pub fn default_provider_presets() -> Vec<ProviderProfile> {
+    let mk = |name: &str, base_url: &str, ctx_tokens: u32, model: &str, curated: &[&str]| ProviderProfile {
+        name: name.into(),
+        base_url: base_url.into(),
+        api_key: String::new(),
+        model: model.into(),
+        ctx_tokens,
+        curated_models: curated.iter().map(|s| (*s).to_string()).collect(),
+    };
+    vec![
+        mk(
+            "OpenCode Go",
+            "https://opencode.ai/zen/go/v1",
+            131072,
+            "opencode-go/deepseek-v4-pro",
+            &[
+                "opencode-go/deepseek-v4-pro",
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/kimi-k3",
+                "opencode-go/glm-5.3",
+                "opencode-go/claude-haiku-5-5",
+                "opencode-go/gemini-4-argon",
+            ],
+        ),
+        mk(
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            131072,
+            "",
+            &["anthropic/claude-sonnet-4", "openai/gpt-4.1", "google/gemini-2.5-pro", "deepseek/deepseek-r1"],
+        ),
+        mk("OpenAI", "https://api.openai.com/v1", 128000, "", &["gpt-4.1", "gpt-4.1-mini", "o3-mini"]),
+        mk("DeepSeek", "https://api.deepseek.com/v1", 65536, "", &["deepseek-chat", "deepseek-reasoner"]),
+        mk(
+            "Google Gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            131072,
+            "",
+            &["gemini-2.5-pro", "gemini-2.5-flash"],
+        ),
+        mk("Groq", "https://api.groq.com/openai/v1", 131072, "", &["llama-3.3-70b-versatile", "qwen-qwq-32b"]),
+        mk("xAI (Grok)", "https://api.x.ai/v1", 131072, "", &["grok-3", "grok-3-mini"]),
+        mk("Damask Engine (local)", "http://127.0.0.1:8080/v1", 32768, "", &[]),
+        mk("Ollama (local)", "http://127.0.0.1:11434/v1", 32768, "", &[]),
+        mk("LM Studio (local)", "http://127.0.0.1:1234/v1", 32768, "", &[]),
+    ]
+}
+
+fn d_role() -> String {
+    "coder".into()
+}
+
+/// Воркер мультиагентного оркестратора.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct OrchestraWorker {
+    pub name: String,
+    #[serde(default = "d_role")]
+    pub role: String, // "coder" | "researcher" | "verifier" | "reviewer"
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    pub model: String,
+    #[serde(default = "d_ctx")]
+    pub ctx_tokens: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Налаштування оркестратора (мультиагентний режим).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct OrchestraConfig {
+    pub orchestrator_name: String,
+    pub orchestrator_base_url: String,
+    pub orchestrator_api_key: String,
+    pub orchestrator_model: String,
+    pub orchestrator_ctx: u32,
+    pub workers: Vec<OrchestraWorker>,
+    pub use_worktrees: bool,
+    pub auto_verify: bool,
+    pub max_retries: u32,
+}
+
+impl Default for OrchestraConfig {
+    fn default() -> Self {
+        OrchestraConfig {
+            orchestrator_name: "Damask Engine (local)".into(),
+            orchestrator_base_url: "http://127.0.0.1:8080/v1".into(),
+            orchestrator_api_key: String::new(),
+            orchestrator_model: String::new(),
+            orchestrator_ctx: d_ctx(),
+            workers: Vec::new(),
+            use_worktrees: true,
+            auto_verify: true,
+            max_retries: 2,
+        }
     }
 }
 
@@ -328,6 +505,10 @@ pub struct Config {
     /// Найбільший виданий id сесії.
     #[serde(default)]
     pub last_id: u32,
+    #[serde(default)]
+    pub providers: Vec<ProviderProfile>,
+    #[serde(default)]
+    pub orchestra: OrchestraConfig,
 }
 
 impl Default for Config {
@@ -344,6 +525,8 @@ impl Default for Config {
             show_right: false,
             ui: UiPrefs::default(),
             last_id: 1,
+            providers: Vec::new(),
+            orchestra: OrchestraConfig::default(),
         }
     }
 }
@@ -550,6 +733,10 @@ struct Raw {
     ui: Option<UiPrefs>,
     #[serde(default)]
     last_id: u32,
+    #[serde(default)]
+    providers: Vec<ProviderProfile>,
+    #[serde(default)]
+    orchestra: Option<OrchestraConfig>,
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -590,6 +777,10 @@ impl<'de> Deserialize<'de> for Config {
         cfg.show_right = raw.show_right.unwrap_or(false);
         cfg.ui = raw.ui.unwrap_or_default();
         cfg.last_id = raw.last_id.max(cfg.sessions.iter().map(|s| s.id).max().unwrap_or(0));
+        cfg.providers = raw.providers;
+        if let Some(o) = raw.orchestra {
+            cfg.orchestra = o;
+        }
         cfg.ui.scale = cfg.ui.scale.clamp(0.8, 1.6);
         Ok(cfg)
     }
@@ -864,5 +1055,67 @@ mod tests {
     fn thinking_parse() {
         assert_eq!(ThinkingLevel::parse("HIGH"), Some(ThinkingLevel::High));
         assert_eq!(ThinkingLevel::parse("x"), None);
+    }
+
+    #[test]
+    fn parse_cli_args_handles_quotes_spaces_and_windows_paths() {
+        assert!(parse_cli_args("   \t\n  ").is_empty());
+        assert_eq!(
+            parse_cli_args(r#"-y @scope/pkg "C:\Users\Max\My Docs" 'D:\App Files\bin' --msg="hi \"there\"" --empty="""#),
+            vec![
+                "-y",
+                "@scope/pkg",
+                r"C:\Users\Max\My Docs",
+                r"D:\App Files\bin",
+                r#"--msg=hi "there""#,
+                "--empty=",
+            ]
+        );
+        assert_eq!(
+            parse_cli_args(r"C:\Tools\mcp.exe --dir=C:\Work\src"),
+            vec![r"C:\Tools\mcp.exe", r"--dir=C:\Work\src"]
+        );
+    }
+
+    #[test]
+    fn mcp_server_backwards_json_deserializes_with_defaults() {
+        let old = r#"{"name":"fs","command":"npx","args":["-y","fs"]}"#;
+        let s: McpServer = serde_json::from_str(old).unwrap();
+        assert!(s.enabled);
+        assert!(s.url.is_empty());
+        assert!(s.env.is_empty());
+        assert!(s.cwd.is_none());
+        assert!(s.headers.is_empty());
+        assert!(s.disabled_tools.is_empty());
+    }
+
+    #[test]
+    fn provider_presets_and_orchestra_defaults() {
+        let presets = default_provider_presets();
+        assert_eq!(presets.len(), 10);
+        let oc = &presets[0];
+        assert_eq!(oc.name, "OpenCode Go");
+        assert_eq!(oc.base_url, "https://opencode.ai/zen/go/v1");
+        assert_eq!(oc.ctx_tokens, 131072);
+        assert_eq!(oc.model, "opencode-go/deepseek-v4-pro");
+        assert_eq!(oc.curated_models.len(), 6);
+        assert!(presets.iter().any(|p| p.name == "OpenRouter" && p.base_url == "https://openrouter.ai/api/v1"));
+        assert!(presets.iter().any(|p| p.name == "Ollama (local)" && p.ctx_tokens == 32768));
+
+        let c = Config::default();
+        assert!(c.ui.show_speed);
+        assert!(c.providers.is_empty());
+        assert!(c.orchestra.use_worktrees);
+        assert!(c.orchestra.auto_verify);
+        assert_eq!(c.orchestra.max_retries, 2);
+        assert_eq!(c.orchestra.orchestrator_base_url, "http://127.0.0.1:8080/v1");
+        assert!(c.orchestra.workers.is_empty());
+
+        // Backward compatibility: old config without providers/orchestra/show_speed still loads cleanly
+        let old = r#"{"ui":{"scale":1.1,"lang":"uk"}}"#;
+        let parsed: Config = serde_json::from_str(old).unwrap();
+        assert!(parsed.ui.show_speed);
+        assert!(parsed.providers.is_empty());
+        assert_eq!(parsed.orchestra.max_retries, 2);
     }
 }

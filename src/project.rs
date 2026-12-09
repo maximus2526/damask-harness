@@ -1,5 +1,6 @@
 //! Контекст проєкту: AGENTS.md і скайли (у стилі pi — у промпт іде лише
 //! «ім'я: опис», сам SKILL.md агент читає тулом `read`, коли потрібно).
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,28 @@ pub struct Command {
     pub global: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HookRule {
+    pub tool: String,
+    pub command: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub pre_tool: Vec<HookRule>,
+    pub post_tool: Vec<HookRule>,
+}
+
+/// Завантажити `.damask/hooks.json`; при відсутності чи помилці повертає порожній конфіг.
+pub fn load_hooks(cwd: &Path) -> HooksConfig {
+    let path = cwd.join(".damask").join("hooks.json");
+    let Ok(text) = fs::read_to_string(path) else {
+        return HooksConfig::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProjectInfo {
     pub cwd: PathBuf,
@@ -30,13 +53,21 @@ pub struct ProjectInfo {
     pub agents: Option<(PathBuf, String, usize)>,
     pub skills: Vec<Skill>,
     pub commands: Vec<Command>,
+    pub hooks: HooksConfig,
     /// Відносні шляхи файлів проєкту (для @-згадок), до FILES_CAP. Заповнюється у фоні.
     pub files: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ProjectInfo {
     pub fn scan(cwd: &Path) -> ProjectInfo {
-        let info = ProjectInfo { cwd: cwd.to_path_buf(), agents: read_agents(cwd), skills: find_skills(cwd), commands: find_commands(cwd), files: Default::default() };
+        let info = ProjectInfo {
+            cwd: cwd.to_path_buf(),
+            agents: read_agents(cwd),
+            skills: find_skills(cwd),
+            commands: find_commands(cwd),
+            hooks: load_hooks(cwd),
+            files: Default::default(),
+        };
         // обхід тек може бути повільним (OneDrive, великі репо) — не блокуємо інтерфейс
         let (dir, slot) = (cwd.to_path_buf(), info.files.clone());
         std::thread::spawn(move || {
@@ -306,6 +337,136 @@ pub fn agents_template() -> &'static str {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitFile {
+    pub status: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitSummary {
+    pub branch: String,
+    pub files: Vec<GitFile>,
+}
+
+fn git_cmd(cwd: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::tools::CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Розібрати вивід `git status --porcelain=v1 -b`.
+pub fn parse_git_status(raw: &str) -> GitSummary {
+    let mut branch = String::new();
+    let mut files = Vec::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            let rest = rest
+                .strip_prefix("No commits yet on ")
+                .or_else(|| rest.strip_prefix("Initial commit on "))
+                .unwrap_or(rest);
+            let head = rest.split("...").next().unwrap_or(rest);
+            branch = head.split_whitespace().next().unwrap_or("").to_string();
+            continue;
+        }
+        if line.len() < 4 || line.as_bytes()[2] != b' ' {
+            continue;
+        }
+        let status = line[..2].trim().to_string();
+        let raw_path = line[3..].trim();
+        let path_part = raw_path
+            .split_once(" -> ")
+            .map(|(_, new)| new.trim())
+            .unwrap_or(raw_path);
+        let path = path_part.trim_matches('"').to_string();
+        if !path.is_empty() {
+            files.push(GitFile { status, path });
+        }
+    }
+    GitSummary { branch, files }
+}
+
+/// Поточна гілка та змінені файли (`None`, якщо тека не є git-репозиторієм).
+pub fn git_summary(cwd: &Path) -> Option<GitSummary> {
+    let out = git_cmd(cwd)
+        .args(["status", "--porcelain=v1", "-b"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_git_status(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Diff для файлу або всього репозиторію (обрізається безпечно до 24 000 байт).
+pub fn git_file_diff(cwd: &Path, path: Option<&str>) -> String {
+    const DIFF_CAP: usize = 24_000;
+    let run_diff = |args: &[&str]| -> Option<(bool, String)> {
+        let out = git_cmd(cwd).args(args).output().ok()?;
+        Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
+    };
+
+    let mut diff = match path {
+        Some(p) => {
+            let mut text = run_diff(&["diff", "HEAD", "--", p])
+                .filter(|(ok, s)| *ok && !s.is_empty())
+                .map(|(_, s)| s)
+                .unwrap_or_default();
+            if text.is_empty() {
+                if let Some((true, cached)) = run_diff(&["diff", "--cached", "--", p]) {
+                    if !cached.is_empty() {
+                        text = cached;
+                    }
+                }
+            }
+            if text.is_empty() {
+                let is_untracked = run_diff(&["ls-files", "--others", "--exclude-standard", "--", p])
+                    .is_some_and(|(ok, s)| ok && !s.trim().is_empty());
+                if is_untracked {
+                    if let Ok(bytes) = fs::read(cwd.join(p)) {
+                        if bytes.contains(&0) {
+                            text = format!("Binary file {p}");
+                        } else {
+                            let content = String::from_utf8_lossy(&bytes);
+                            let mut preview = format!("--- /dev/null\n+++ b/{p}\n");
+                            for (i, line) in content.lines().enumerate() {
+                                if i >= 200 {
+                                    preview.push_str("... [more lines]\n");
+                                    break;
+                                }
+                                preview.push('+');
+                                preview.push_str(line);
+                                preview.push('\n');
+                            }
+                            text = preview;
+                        }
+                    }
+                }
+            }
+            text
+        }
+        None => match run_diff(&["diff", "HEAD"]) {
+            Some((true, s)) => s,
+            _ => run_diff(&["diff", "--cached"]).map(|(_, s)| s).unwrap_or_default(),
+        },
+    };
+
+    if diff.len() > DIFF_CAP {
+        let mut end = DIFF_CAP;
+        while end > 0 && !diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff.truncate(end);
+        diff.push_str("\n... [truncated]");
+    }
+    diff
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +546,70 @@ mod tests {
     fn skill_without_frontmatter_uses_first_line() {
         let (n, d) = parse_skill("# Title\n\nDeploys to staging.\n", "deploy");
         assert_eq!((n.as_str(), d.as_str()), ("deploy", "Deploys to staging."));
+    }
+
+    #[test]
+    fn load_hooks_parses_damask_hooks_json() {
+        let dir = std::env::temp_dir().join("mk_project_hooks");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".damask")).unwrap();
+
+        // відсутній файл -> порожній конфіг
+        assert_eq!(load_hooks(&dir), HooksConfig::default());
+
+        // невалідний JSON -> порожній конфіг
+        fs::write(dir.join(".damask/hooks.json"), "{bad json").unwrap();
+        assert_eq!(load_hooks(&dir), HooksConfig::default());
+
+        // валідний конфіг
+        fs::write(
+            dir.join(".damask/hooks.json"),
+            r#"{"pre_tool":[{"tool":"bash","command":"echo pre"}],"post_tool":[{"tool":"write","command":"cargo fmt"}]}"#,
+        )
+        .unwrap();
+        let cfg = load_hooks(&dir);
+        assert_eq!(
+            cfg.pre_tool,
+            vec![HookRule {
+                tool: "bash".into(),
+                command: "echo pre".into(),
+            }]
+        );
+        assert_eq!(
+            cfg.post_tool,
+            vec![HookRule {
+                tool: "write".into(),
+                command: "cargo fmt".into(),
+            }]
+        );
+        let info = ProjectInfo::scan(&dir);
+        assert_eq!(info.hooks, cfg);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_git_status_extracts_branch_and_files() {
+        let raw = concat!(
+            "## feat/ux-tools...origin/feat/ux-tools [ahead 2]\n",
+            " M src/main.rs\n",
+            "A  src/new.rs\n",
+            "?? untracked.txt\n",
+            "R  old.rs -> new.rs\n",
+            "M  \"dir/with space.txt\"\n",
+        );
+        let summary = parse_git_status(raw);
+        assert_eq!(summary.branch, "feat/ux-tools");
+        assert_eq!(
+            summary.files,
+            vec![
+                GitFile { status: "M".into(), path: "src/main.rs".into() },
+                GitFile { status: "A".into(), path: "src/new.rs".into() },
+                GitFile { status: "??".into(), path: "untracked.txt".into() },
+                GitFile { status: "R".into(), path: "new.rs".into() },
+                GitFile { status: "M".into(), path: "dir/with space.txt".into() },
+            ]
+        );
+        assert_eq!(parse_git_status("## main\n").branch, "main");
+        assert_eq!(parse_git_status("## HEAD (no branch)\n").branch, "HEAD");
     }
 }

@@ -10,6 +10,9 @@ fn icon() -> egui::IconData {
 /// Одна копія на папку даних: дві копії перезаписували б config.json і сесії одна одної.
 #[cfg(windows)]
 fn single_instance() -> bool {
+    if std::env::var_os("DAMASK_SNAPSHOT_DIR").filter(|v| !v.is_empty()).is_some() {
+        return true;
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(attr: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
@@ -59,8 +62,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Damask Harness")
-            .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([560.0, 460.0])
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([720.0, 540.0])
             .with_icon(icon()),
         ..Default::default()
     };

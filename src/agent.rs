@@ -78,6 +78,165 @@ pub enum TurnEnd {
     Cancelled,
 }
 
+/// Окремий елемент для інспектора контекстного вікна.
+#[derive(Clone, Debug, Default)]
+pub struct ContextItem {
+    pub label: String,
+    pub category: &'static str,
+    pub tokens: u32,
+}
+
+/// Деталізація використання контекстного вікна за категоріями.
+#[derive(Clone, Debug, Default)]
+pub struct ContextBreakdown {
+    pub ctx_limit: u32,
+    pub system_prompt: u32,
+    pub agents_and_skills: u32,
+    pub builtin_tools: u32,
+    pub mcp_tools: u32,
+    pub user_messages: u32,
+    pub assistant_messages: u32,
+    pub tool_outputs: u32,
+    pub images: u32,
+    pub total_used: u32,
+    pub free: u32,
+    pub top_items: Vec<ContextItem>,
+}
+
+/// Оцінити розбивку зайнятого контексту за категоріями і знайти топ-5 найважчих елементів.
+pub fn context_breakdown(
+    history: &[Message],
+    ctx_limit: u32,
+    builtin_tools: &[ToolDef],
+    mcp_tools: &[ToolDef],
+    project: &ProjectInfo,
+) -> ContextBreakdown {
+    let mut bd = ContextBreakdown { ctx_limit, ..Default::default() };
+    let mut items: Vec<ContextItem> = Vec::new();
+
+    let agents_chars: usize = project.agents.as_ref().map(|(_, text, _)| text.len() + 40).unwrap_or(0);
+    let skills_chars: usize = project
+        .skills
+        .iter()
+        .map(|sk| sk.name.len() + sk.description.len() + sk.path.to_string_lossy().len() + 10)
+        .sum();
+    let est_agents_skills = ((agents_chars + skills_chars) / 3) as u32;
+
+    bd.builtin_tools = builtin_tools
+        .iter()
+        .map(|d| (serde_json::to_string(d).map(|s| s.len()).unwrap_or(0) / 3) as u32)
+        .sum();
+    if bd.builtin_tools > 0 {
+        items.push(ContextItem {
+            label: format!("Built-in tools ({})", builtin_tools.len()),
+            category: "tools",
+            tokens: bd.builtin_tools,
+        });
+    }
+
+    bd.mcp_tools = mcp_tools
+        .iter()
+        .map(|d| (serde_json::to_string(d).map(|s| s.len()).unwrap_or(0) / 3) as u32)
+        .sum();
+    if bd.mcp_tools > 0 {
+        items.push(ContextItem {
+            label: format!("MCP tools ({})", mcp_tools.len()),
+            category: "mcp",
+            tokens: bd.mcp_tools,
+        });
+    }
+
+    let mut sys_total = 0u32;
+    for (idx, m) in history.iter().enumerate() {
+        let img_tok = (m.content.image_count() * 800) as u32;
+        bd.images = bd.images.saturating_add(img_tok);
+        let call_chars: usize = m
+            .tool_calls
+            .as_ref()
+            .map(|c| c.iter().map(|t| t.function.arguments.len() + 20).sum())
+            .unwrap_or(0);
+        let text_tok = ((m.content.text_len() + call_chars + 8) / 3) as u32;
+        match m.role.as_str() {
+            "system" => {
+                sys_total = sys_total.saturating_add(text_tok);
+            }
+            "user" => {
+                bd.user_messages = bd.user_messages.saturating_add(text_tok);
+                let total = text_tok + img_tok;
+                if total > 0 {
+                    let preview: String = m.content.as_text().lines().next().unwrap_or("").chars().take(36).collect();
+                    let label = if preview.trim().is_empty() {
+                        format!("user #{idx}")
+                    } else {
+                        format!("user: {}", preview.trim())
+                    };
+                    items.push(ContextItem { label, category: "user", tokens: total });
+                }
+            }
+            "tool" => {
+                bd.tool_outputs = bd.tool_outputs.saturating_add(text_tok);
+                let total = text_tok + img_tok;
+                if total > 0 {
+                    let name = m.name.as_deref().unwrap_or("output");
+                    items.push(ContextItem {
+                        label: format!("tool: {name}"),
+                        category: "tool",
+                        tokens: total,
+                    });
+                }
+            }
+            _ => {
+                bd.assistant_messages = bd.assistant_messages.saturating_add(text_tok);
+                let total = text_tok + img_tok;
+                if total > 0 {
+                    let preview: String = m.content.as_text().lines().next().unwrap_or("").chars().take(36).collect();
+                    let label = if preview.trim().is_empty() {
+                        format!("assistant #{idx}")
+                    } else {
+                        format!("assistant: {}", preview.trim())
+                    };
+                    items.push(ContextItem { label, category: "assistant", tokens: total });
+                }
+            }
+        }
+    }
+
+    if sys_total > 0 {
+        bd.agents_and_skills = est_agents_skills.min(sys_total);
+        bd.system_prompt = sys_total.saturating_sub(bd.agents_and_skills);
+        if bd.system_prompt > 0 {
+            items.push(ContextItem {
+                label: "System prompt".into(),
+                category: "system",
+                tokens: bd.system_prompt,
+            });
+        }
+        if bd.agents_and_skills > 0 {
+            items.push(ContextItem {
+                label: "AGENTS.md & Skills".into(),
+                category: "agents",
+                tokens: bd.agents_and_skills,
+            });
+        }
+    }
+
+    bd.total_used = bd
+        .system_prompt
+        .saturating_add(bd.agents_and_skills)
+        .saturating_add(bd.builtin_tools)
+        .saturating_add(bd.mcp_tools)
+        .saturating_add(bd.user_messages)
+        .saturating_add(bd.assistant_messages)
+        .saturating_add(bd.tool_outputs)
+        .saturating_add(bd.images);
+    bd.free = bd.ctx_limit.saturating_sub(bd.total_used);
+
+    items.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    items.truncate(5);
+    bd.top_items = items;
+    bd
+}
+
 /// Оцінка токенів: символи/3 (кирилиця й код) + ~800 на зображення.
 pub fn estimate_tokens(history: &[Message]) -> u32 {
     let chars: usize = history
@@ -95,16 +254,16 @@ pub fn estimate_tokens(history: &[Message]) -> u32 {
 /// Системний промпт: англійською (менше токенів), стабільний між ходами (KV-кеш сервера).
 pub fn system_prompt(cfg: &Config, project: &ProjectInfo, has_mcp: bool) -> String {
     let mut s = format!(
-        "You are Damask, an autonomous coding agent on the user's Windows PC.\n\
+        "You are Damask, an autonomous coding agent on Windows.\n\
 Working directory: {cwd}\n\
 Rules:\n\
-- Work through tools; never invent file contents, APIs or command output. Unsure? Check with grep/read first.\n\
-- bash runs cmd.exe (not POSIX): use dir, type, findstr, or call git/cargo/npm/python directly. Use relative paths.\n\
-- Read before editing. Prefer edit for changes; write for new files. Keep each write under ~150 lines — split big files into several edits.\n\
-- For tasks with 3+ steps keep a plan via the todo tool and update statuses as you go.\n\
-- Verify changes with real builds/tests when possible. Fix failures before reporting.\n\
-- Your reply limit is ~{out} tokens. Be concise; no filler.\n\
-- When done, answer with a short summary and no tool calls. Reply in the user's language.\n",
+- Use tools; never invent files, APIs or output. Check with glob/grep/read.\n\
+- bash runs cmd.exe (shell=\"powershell\" for PowerShell). Use relative paths.\n\
+- Read before edit/multi_edit; write for new files (<150 lines each).\n\
+- Use screenshot or show_image to share images in chat.\n\
+- Keep a todo plan for 3+ steps and update statuses.\n\
+- Verify with builds/tests; fix failures before reporting.\n\
+- Reply limit ~{out} tokens. Be concise; when done summarize with no tool calls, in the user's language.\n",
         cwd = project.cwd.display(),
         out = cfg.api.max_out_tokens,
     );
@@ -169,6 +328,40 @@ pub fn repair_history(history: &mut Vec<Message>) {
     *history = fixed;
 }
 
+/// Перевірити команду bash на деструктивні патерни (вимагає підтвердження навіть у режимі Auto).
+pub fn is_dangerous_bash(cmd: &str) -> Option<&'static str> {
+    let low = cmd.to_lowercase();
+    if low.contains("rm -rf /") || low.contains("rm -rf ~") {
+        return Some("Recursive forced deletion");
+    }
+    if low.contains("del /s /q c:\\") || low.contains("rd /s /q c:\\") {
+        return Some("Recursive Windows drive deletion");
+    }
+    if low.contains("format ") || low.contains("diskpart") {
+        return Some("Disk formatting / partitioning command");
+    }
+    if low.contains("remove-item")
+        && low.contains("-recurse")
+        && (low.contains("c:\\") || low.contains("c:/") || low.contains("~"))
+    {
+        return Some("Recursive PowerShell deletion");
+    }
+    if low.contains("git push --force") || low.contains("git push -f") {
+        return Some("Force git push");
+    }
+    if low.contains("git reset --hard") || low.contains("git clean -fdx") {
+        return Some("Destructive git operation");
+    }
+    None
+}
+
+fn extract_media_url(out: &str) -> Option<String> {
+    out.lines()
+        .find_map(|l| l.strip_prefix("[MEDIA:"))
+        .and_then(|rest| rest.split(']').next())
+        .and_then(openai::image_data_url)
+}
+
 /// Агент одного запуску.
 pub struct Agent<'a> {
     pub cfg: &'a Config,
@@ -187,11 +380,29 @@ pub struct Agent<'a> {
     /// Папка контрольних точок сесії (None — без відкату, напр. у тестах).
     pub checkpoints: Option<PathBuf>,
     cp_dir: Option<PathBuf>,
+    pub hooks: crate::project::HooksConfig,
+    pub depth: u8,
 }
 
 impl<'a> Agent<'a> {
     pub fn new(cfg: &'a Config, cwd: PathBuf, chat: ChatFn<'a>, cancel: &'a AtomicBool, on: &'a mut dyn FnMut(AgentEvent)) -> Self {
-        Agent { cfg, cwd, chat, cancel, mcp: None, on, todos: Vec::new(), ratio: 1.0, always: false, recent: Vec::new(), plan_only: false, checkpoints: None, cp_dir: None }
+        Agent {
+            cfg,
+            cwd,
+            chat,
+            cancel,
+            mcp: None,
+            on,
+            todos: Vec::new(),
+            ratio: 1.0,
+            always: false,
+            recent: Vec::new(),
+            plan_only: false,
+            checkpoints: None,
+            cp_dir: None,
+            hooks: Default::default(),
+            depth: 0,
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -210,6 +421,13 @@ impl<'a> Agent<'a> {
     fn tool_defs(&self) -> Vec<ToolDef> {
         let mut d = tools::defs(self.cfg.web_tool);
         d.push(todo_def());
+        if self.depth == 0 && !self.plan_only {
+            d.push(ToolDef::new(
+                "subagent",
+                "Delegate read-only codebase exploration to an isolated subagent to save main context.",
+                json!({"type":"object","properties":{"task":{"type":"string"},"focus":{"type":"string"}},"required":["task"]}),
+            ));
+        }
         if let Some(pool) = self.mcp {
             if let Ok(p) = pool.lock() {
                 d.extend(p.defs());
@@ -319,25 +537,98 @@ impl<'a> Agent<'a> {
             self.push(history, msg);
             // зображення додаємо ПІСЛЯ всіх tool-результатів пакета: assistant → tool… → user
             let mut media: Vec<String> = Vec::new();
-            for call in &calls {
-                if self.cancelled() {
-                    self.push(history, Message::tool(&call.id, "cancelled by user"));
-                    continue;
+            let all_readonly_parallel = calls.len() >= 2
+                && !self.cancelled()
+                && self.hooks.pre_tool.is_empty()
+                && calls.iter().all(|c| {
+                    let resolved = self.resolve_name(&c.name);
+                    (matches!(resolved.as_str(), "read" | "ls" | "grep" | "glob")
+                        || (self.cfg.web_tool && resolved == "web_search"))
+                        && !tools::needs_approval(&resolved)
+                });
+            if all_readonly_parallel {
+                // Підготувати виклики послідовно (ToolStart, анти-цикл, парсинг JSON), а виконати паралельно
+                enum Prepared {
+                    Immediate(String),
+                    Run(Value),
                 }
-                self.emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.arguments.clone() });
-                let t0 = Instant::now();
-                let out = self.exec(call);
-                let mut tm = Message::tool(&call.id, &out);
-                tm.ms = t0.elapsed().as_millis() as u64;
-                tm.name = Some(call.name.clone());
-                self.push(history, tm);
-                // зображення з read → окремим user-повідомленням (tool-role зазвичай лише текст).
-                // Маркер приймаємо лише від read: вивід fetch/bash/MCP — недовірений текст
-                if self.resolve_name(&call.name) != "read" {
-                    continue;
+                let mut prepared: Vec<(String, Prepared)> = Vec::with_capacity(calls.len());
+                for call in &calls {
+                    self.emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.arguments.clone() });
+                    let resolved = self.resolve_name(&call.name);
+                    let sig = format!("{}|{}", call.name, call.arguments.trim());
+                    let repeats = self.recent.iter().rev().take_while(|s| **s == sig).count();
+                    self.recent.push(sig);
+                    if self.recent.len() > 8 {
+                        self.recent.remove(0);
+                    }
+                    if repeats >= 2 {
+                        prepared.push((resolved, Prepared::Immediate("REPEAT: you already made this exact call twice with the same result. Change your approach.".into())));
+                        continue;
+                    }
+                    match tools::parse_args(&call.arguments) {
+                        Ok(v) => prepared.push((resolved, Prepared::Run(v))),
+                        Err(e) => prepared.push((resolved, Prepared::Immediate(format!("ERROR: invalid JSON arguments ({e}). Resend the call with valid JSON.")))),
+                    }
                 }
-                if let Some(rest) = out.strip_prefix("[MEDIA:") {
-                    if let Some(url) = rest.split(']').next().and_then(openai::image_data_url) {
+                let cwd = &self.cwd;
+                let cancel = self.cancel;
+                let results: Vec<(String, u64)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = prepared
+                        .into_iter()
+                        .map(|(resolved, item)| {
+                            scope.spawn(move || {
+                                let t0 = Instant::now();
+                                let out = match item {
+                                    Prepared::Immediate(msg) => msg,
+                                    Prepared::Run(args) => {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            "cancelled by user".into()
+                                        } else {
+                                            let ctx = ToolCtx { cwd, cancel, snap: None };
+                                            tools::run(&resolved, &args, &ctx)
+                                        }
+                                    }
+                                };
+                                (out, t0.elapsed().as_millis() as u64)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| ("ERROR: tool thread panicked".into(), 0)))
+                        .collect()
+                });
+                for (call, (out, ms)) in calls.iter().zip(results) {
+                    let mut tm = Message::tool(&call.id, &out);
+                    tm.ms = ms;
+                    tm.name = Some(call.name.clone());
+                    self.push(history, tm);
+                    if matches!(self.resolve_name(&call.name).as_str(), "read" | "screenshot" | "show_image") {
+                        if let Some(url) = extract_media_url(&out) {
+                            media.push(url);
+                        }
+                    }
+                }
+            } else {
+                for call in &calls {
+                    if self.cancelled() {
+                        self.push(history, Message::tool(&call.id, "cancelled by user"));
+                        continue;
+                    }
+                    self.emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.arguments.clone() });
+                    let t0 = Instant::now();
+                    let out = self.exec(call);
+                    let mut tm = Message::tool(&call.id, &out);
+                    tm.ms = t0.elapsed().as_millis() as u64;
+                    tm.name = Some(call.name.clone());
+                    self.push(history, tm);
+                    // зображення з read/screenshot/show_image → окремим user-повідомленням (tool-role зазвичай лише текст).
+                    // Маркер приймаємо лише від довірених тулів: вивід fetch/bash/MCP — недовірений текст
+                    if !matches!(self.resolve_name(&call.name).as_str(), "read" | "screenshot" | "show_image") {
+                        continue;
+                    }
+                    if let Some(url) = extract_media_url(&out) {
                         media.push(url);
                     }
                 }
@@ -378,21 +669,57 @@ impl<'a> Agent<'a> {
         if call.name == "todo" {
             return self.update_todos(&args);
         }
+        if self.depth > 0 && call.name == "subagent" {
+            return "ERROR: nested subagents are disabled.".into();
+        }
+        if self.depth > 0 && call.name == "bash" {
+            return "DENIED: explorer subagent is strictly read-only.".into();
+        }
         // планування не змінює файли: write/edit і MCP-тули (невідомі побічні ефекти) заборонені,
         // а bash завжди питає користувача (навіть у режимі Auto)
         const PLAN_DENIED: &str = "DENIED: planning mode — do not change files yet. Only inspect and record the plan with the todo tool.";
-        if self.plan_only && matches!(call.name.as_str(), "write" | "edit") {
+        if self.plan_only && matches!(call.name.as_str(), "write" | "edit" | "multi_edit" | "subagent") {
             return PLAN_DENIED.into();
         }
-        let builtin = tools::is_builtin(&call.name) && (call.name != "fetch" || self.cfg.web_tool);
-        let detail = tools::summarize_args(&call.name, &call.arguments);
+        if call.name == "subagent" {
+            return self.run_subagent(&args);
+        }
+        let builtin = tools::is_builtin(&call.name) && (!matches!(call.name.as_str(), "fetch" | "web_search") || self.cfg.web_tool);
+        let mut detail = tools::summarize_args(&call.name, &call.arguments);
         if builtin {
-            let force = self.plan_only && call.name == "bash";
+            let mut force = self.plan_only && call.name == "bash";
+            if call.name == "bash" {
+                let cmd = args
+                    .get("cmd")
+                    .or_else(|| args.get("command"))
+                    .or_else(|| args.get("script"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&detail);
+                if let Some(reason) = is_dangerous_bash(cmd) {
+                    detail = format!("⚠ {reason}\n{detail}");
+                    force = true;
+                }
+            }
             if (tools::needs_approval(&call.name) || force) && !self.approve(&call.name, &detail, force) {
                 return "DENIED: the user rejected this action. Ask or choose another way.".into();
             }
+            if let Err(blocked) = self.run_hooks(&self.hooks.pre_tool, &call.name, &args) {
+                return blocked;
+            }
             let ctx = ToolCtx { cwd: &self.cwd, cancel: self.cancel, snap: self.cp_dir.as_deref() };
-            return tools::run(&call.name, &args, &ctx);
+            let mut out = tools::run(&call.name, &args, &ctx);
+            if matches!(call.name.as_str(), "write" | "edit" | "multi_edit" | "bash")
+                && !out.starts_with("ERROR")
+                && !out.starts_with("DENIED")
+                && !out.starts_with("BLOCKED")
+            {
+                match self.run_hooks(&self.hooks.post_tool, &call.name, &args) {
+                    Ok(h) if !h.is_empty() => out.push_str(&format!("\n[hook]: {h}")),
+                    Err(e) => out.push_str(&format!("\n[hook]: {e}")),
+                    Ok(_) => {}
+                }
+            }
+            return out;
         }
         if let Some(pool) = self.mcp {
             let exists = pool.lock().map(|p| p.defs().iter().any(|d| d.function.name == call.name)).unwrap_or(false);
@@ -403,12 +730,126 @@ impl<'a> Agent<'a> {
                 if !self.approve(&call.name, &detail, false) {
                     return "DENIED: the user rejected this action.".into();
                 }
+                if let Err(blocked) = self.run_hooks(&self.hooks.pre_tool, &call.name, &args) {
+                    return blocked;
+                }
                 if let Some(out) = pool.lock().ok().and_then(|mut p| p.call_with(&call.name, args, Some(self.cancel))) {
                     return out;
                 }
             }
         }
         format!("ERROR: unknown tool '{}'", call.name)
+    }
+
+    fn run_hooks(&self, rules: &[crate::project::HookRule], tool: &str, args: &Value) -> Result<String, String> {
+        let path = args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let cwd_str = self.cwd.display().to_string();
+        let mut outputs = Vec::new();
+        for rule in rules {
+            if rule.tool != "*" && rule.tool != tool {
+                continue;
+            }
+            let cmd = rule
+                .command
+                .replace("{tool}", tool)
+                .replace("{path}", path)
+                .replace("{cwd}", &cwd_str);
+            #[cfg(windows)]
+            let output = {
+                use std::os::windows::process::CommandExt;
+                let mut c = std::process::Command::new("cmd");
+                c.arg("/D")
+                    .arg("/S")
+                    .arg("/C")
+                    .raw_arg(format!("\"{cmd}\""))
+                    .current_dir(&self.cwd)
+                    .creation_flags(0x0800_0000);
+                c.output()
+            };
+            #[cfg(not(windows))]
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .current_dir(&self.cwd)
+                .output();
+            let output = match output {
+                Ok(o) => o,
+                Err(e) => return Err(format!("BLOCKED BY HOOK ({}): {e}", rule.command)),
+            };
+            let stdout = tools::decode_console(&output.stdout);
+            let stderr = tools::decode_console(&output.stderr);
+            let mut combined = String::new();
+            if !stdout.trim().is_empty() {
+                combined.push_str(stdout.trim());
+            }
+            if !stderr.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(stderr.trim());
+            }
+            if !output.status.success() {
+                return Err(format!("BLOCKED BY HOOK ({}): {}", rule.command, combined));
+            }
+            if !combined.is_empty() {
+                outputs.push(combined);
+            }
+        }
+        Ok(outputs.join("\n"))
+    }
+
+    fn run_subagent(&mut self, args: &Value) -> String {
+        let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if task.is_empty() {
+            return "ERROR: argument 'task' is required and must be non-empty".into();
+        }
+        let focus = args
+            .get("focus")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prompt = match focus {
+            Some(f) => format!("{task}\nFocus: {f}"),
+            None => task.to_string(),
+        };
+        let preview: String = task.chars().take(60).collect();
+        self.emit(AgentEvent::Status(format!("🔎 subagent: {preview}")));
+
+        let mut sub_cfg = self.cfg.clone();
+        sub_cfg.max_steps = self.cfg.max_steps.min(8);
+        let mut sub_on = |_e: AgentEvent| {};
+        let mut child = Agent::new(&sub_cfg, self.cwd.clone(), self.chat, self.cancel, &mut sub_on);
+        child.depth = 1;
+        child.plan_only = true;
+        child.checkpoints = None;
+        child.mcp = self.mcp;
+        child.hooks = self.hooks.clone();
+
+        let mut sub_hist = vec![Message::system(
+            "You are an isolated read-only explorer subagent on Windows. Inspect files using glob/grep/read/ls and return a concise factual summary with file paths and symbols. Do not modify files.",
+        )];
+        let ans = match child.run_turn(&mut sub_hist, &prompt, &[], false) {
+            Ok(TurnEnd::Answered(text)) => text,
+            Ok(TurnEnd::StepLimit) => sub_hist
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant")
+                .map(|m| m.content.as_text())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "ERROR: subagent reached step limit without a final answer".into()),
+            Ok(TurnEnd::Cancelled) => "ERROR: subagent cancelled".into(),
+            Err(e) => return format!("ERROR: subagent failed: {e}"),
+        };
+        if ans.len() <= 6000 {
+            ans
+        } else {
+            const TRUNC: &str = "…[truncated]";
+            format!("{}{TRUNC}", &ans[..floor(&ans, 6000 - TRUNC.len())])
+        }
     }
 
     /// Назва тула після синонімів (read_file → read); MCP-тул із такою назвою має пріоритет.
@@ -691,6 +1132,25 @@ pub fn mask_old(history: &mut [Message], keep: usize) -> usize {
         }
     }
     n
+}
+
+/// Замінити старі tool-виводи (довші за 240 символів, поза останніми `keep_recent` повідомленнями)
+/// на компактну заглушку `[masked tool output: <name>, <N> chars]`. Повертає кількість замаскованих.
+pub fn mask_tool_outputs_now(history: &mut [Message], keep_recent: usize) -> usize {
+    let end = history.len().saturating_sub(keep_recent);
+    let mut count = 0usize;
+    for m in &mut history[..end] {
+        if m.role == "tool" {
+            let text = m.content.as_text();
+            let chars = text.chars().count();
+            if chars > 240 {
+                let name = m.name.as_deref().unwrap_or("tool");
+                m.content = format!("[masked tool output: {name}, {chars} chars]").into();
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Скоротити довгі рядкові значення в JSON-аргументах виклику (JSON лишається валідним).
@@ -1185,5 +1645,271 @@ mod tests {
         let tools_json: usize = tools::defs(false).iter().chain([todo_def()].iter()).map(|d| serde_json::to_string(d).unwrap().len()).sum();
         // промпт + схеми тулів ≈ < 1.3k токенів на старті
         assert!((p.len() + tools_json) / 3 < 1300, "{}", (p.len() + tools_json) / 3);
+    }
+
+    #[test]
+    fn context_breakdown_splits_categories_and_top_items() {
+        let proj = ProjectInfo {
+            cwd: PathBuf::from("D:\\proj"),
+            agents: Some((PathBuf::from("D:\\proj\\AGENTS.md"), "a".repeat(300), 300)),
+            skills: vec![crate::project::Skill {
+                name: "rust".into(),
+                description: "Rust helper".into(),
+                path: PathBuf::from("D:\\proj\\SKILL.md"),
+                global: false,
+            }],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let sys = system_prompt(&cfg, &proj, false);
+        let mut tool_msg = Message::tool("c1", &"x".repeat(900));
+        tool_msg.name = Some("read".into());
+        let h = vec![
+            Message::system(&sys),
+            Message::user_media("hello", &["data:image/png;base64,AAAA".into()]),
+            Message::assistant("reply", None),
+            tool_msg,
+        ];
+        let builtin = tools::defs(false);
+        let mcp = vec![ToolDef::new("srv__ping", "Ping", json!({"type":"object"}))];
+        let bd = context_breakdown(&h, 32768, &builtin, &mcp, &proj);
+        assert!(bd.system_prompt > 0);
+        assert!(bd.agents_and_skills > 0);
+        assert!(bd.builtin_tools > 0);
+        assert!(bd.mcp_tools > 0);
+        assert!(bd.user_messages > 0);
+        assert!(bd.assistant_messages > 0);
+        assert!(bd.tool_outputs >= 300);
+        assert_eq!(bd.images, 800);
+        assert_eq!(
+            bd.total_used,
+            bd.system_prompt
+                + bd.agents_and_skills
+                + bd.builtin_tools
+                + bd.mcp_tools
+                + bd.user_messages
+                + bd.assistant_messages
+                + bd.tool_outputs
+                + bd.images
+        );
+        assert_eq!(bd.free, 32768u32.saturating_sub(bd.total_used));
+        assert!(!bd.top_items.is_empty() && bd.top_items.len() <= 5);
+        assert!(bd.top_items.windows(2).all(|w| w[0].tokens >= w[1].tokens));
+    }
+
+    #[test]
+    fn mask_tool_outputs_now_masks_only_old_long_outputs() {
+        let mut m0 = Message::tool("1", &"a".repeat(300));
+        m0.name = Some("read".into());
+        let mut m1 = Message::tool("2", &"b".repeat(100));
+        m1.name = Some("ls".into());
+        let mut m2 = Message::tool("3", &"c".repeat(500));
+        m2.name = Some("grep".into());
+        let mut h = vec![m0, m1, m2];
+        let masked = mask_tool_outputs_now(&mut h, 1);
+        assert_eq!(masked, 1);
+        assert_eq!(h[0].content.as_text(), "[masked tool output: read, 300 chars]");
+        assert_eq!(h[1].content.as_text().len(), 100);
+        assert_eq!(h[2].content.as_text().len(), 500);
+    }
+
+    #[test]
+    fn parallel_readonly_tools_preserve_order() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_parallel_ro");
+        std::fs::write(dir.join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta").unwrap();
+        let chat = scripted(vec![
+            ChatResult::tools(vec![
+                call("c1", "read", r#"{"path":"a.txt"}"#),
+                call("c2", "read", r#"{"path":"b.txt"}"#),
+                call("c3", "glob", r#"{"pattern":"*.txt"}"#),
+            ]),
+            ChatResult::text("done"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        assert_eq!(a.run_turn(&mut h, "read both", &[], false).unwrap(), TurnEnd::Answered("done".into()));
+        let tools: Vec<(&str, String)> = h
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.content.as_text()))
+            .collect();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].0, "c1");
+        assert!(tools[0].1.contains("alpha"));
+        assert_eq!(tools[1].0, "c2");
+        assert!(tools[1].1.contains("beta"));
+        assert_eq!(tools[2].0, "c3");
+        assert!(tools[2].1.contains("a.txt") && tools[2].1.contains("b.txt"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn is_dangerous_bash_catches_destructive_commands() {
+        for dangerous in [
+            "rm -rf /",
+            "RM -RF ~",
+            "del /s /q C:\\temp",
+            "rd /s /q c:\\foo",
+            "format D:",
+            "diskpart",
+            "Remove-Item -Recurse -Force C:\\Users\\me",
+            "remove-item c:/foo -recurse",
+            "remove-item ~ -Recurse",
+            "git push --force",
+            "git push -f origin main",
+            "git reset --hard HEAD~1",
+            "git clean -fdx",
+        ] {
+            assert!(is_dangerous_bash(dangerous).is_some(), "expected dangerous: {dangerous}");
+        }
+        for safe in ["cargo test", "git status", "git push origin feat", "dir"] {
+            assert!(is_dangerous_bash(safe).is_none(), "expected safe: {safe}");
+        }
+
+        // Навіть у Permission::Auto небезпечна команда має запитати підтвердження з попередженням ⚠.
+        let cfg = Config::default();
+        assert_eq!(cfg.permission, Permission::Auto);
+        let dir = tmp("mk_agent_dangerous_bash");
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("b", "bash", r#"{"cmd":"git reset --hard"}"#)]),
+            ChatResult::text("done"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut asked_details = Vec::new();
+        let mut on = |e: AgentEvent| {
+            if let AgentEvent::Ask { tool, detail, reply } = e {
+                asked_details.push((tool, detail));
+                reply.send(Approval::No).unwrap();
+            }
+        };
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "reset", &[], false).unwrap();
+        drop(a);
+        assert_eq!(asked_details.len(), 1);
+        assert_eq!(asked_details[0].0, "bash");
+        assert!(asked_details[0].1.starts_with("⚠ "), "{:?}", asked_details[0].1);
+        assert!(h.iter().any(|m| m.role == "tool" && m.content.as_text().starts_with("DENIED")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn subagent_executes_readonly_and_guards_nesting() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_subagent");
+        std::fs::write(dir.join("hello.txt"), "magic_symbol_42").unwrap();
+        let child_saw_subagent_def = RefCell::new(false);
+        let parent_saw_answer = RefCell::new(String::new());
+        let chat = |msgs: &[Message], tools: Option<&[ToolDef]>, _on: &mut dyn FnMut(StreamEvent)| -> Result<ChatResult, String> {
+            let has_sub = tools.is_some_and(|t| t.iter().any(|d| d.function.name == "subagent"));
+            let is_child = msgs.first().is_some_and(|m| m.role == "system" && m.content.as_text().contains("explorer subagent"));
+            if is_child {
+                if has_sub {
+                    *child_saw_subagent_def.borrow_mut() = true;
+                }
+                let tool_msgs: Vec<String> = msgs.iter().filter(|m| m.role == "tool").map(|m| m.content.as_text()).collect();
+                if tool_msgs.is_empty() {
+                    Ok(ChatResult::tools(vec![
+                        call("c_bash", "bash", r#"{"cmd":"echo nope"}"#),
+                        call("c_sub", "subagent", r#"{"task":"nested"}"#),
+                        call("c_read", "read", r#"{"path":"hello.txt"}"#),
+                    ]))
+                } else {
+                    assert_eq!(tool_msgs[0], "DENIED: explorer subagent is strictly read-only.");
+                    assert_eq!(tool_msgs[1], "ERROR: nested subagents are disabled.");
+                    assert!(tool_msgs[2].contains("magic_symbol_42"));
+                    Ok(ChatResult::text("found magic_symbol_42 in hello.txt"))
+                }
+            } else {
+                assert!(has_sub);
+                if let Some(tm) = msgs.iter().find(|m| m.role == "tool") {
+                    *parent_saw_answer.borrow_mut() = tm.content.as_text();
+                    Ok(ChatResult::text("parent finished"))
+                } else {
+                    Ok(ChatResult::tools(vec![call("s1", "subagent", r#"{"task":"find symbol","focus":"hello.txt"}"#)]))
+                }
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let mut on = |e: AgentEvent| events.push(e);
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        let mut h = Vec::new();
+        let end = a.run_turn(&mut h, "explore", &[], false).unwrap();
+        drop(a);
+        assert_eq!(end, TurnEnd::Answered("parent finished".into()));
+        assert!(!*child_saw_subagent_def.borrow(), "child must not see subagent tool def");
+        assert_eq!(*parent_saw_answer.borrow(), "found magic_symbol_42 in hello.txt");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status(s) if s.contains("🔎 subagent:"))));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn screenshot_tool_output_forwards_media_image() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_screenshot_media");
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, [0x89u8, b'P', b'N', b'G', 0, 0, 0, 0]).unwrap();
+
+        // Багаторядковий вивід формату screenshot/show_image має розпізнаватися.
+        let multi = format!("[MEDIA:{}]\nScreenshot saved (100x100): {}", shot.display(), shot.display());
+        let url = extract_media_url(&multi).expect("media url from screenshot format");
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("img", "show_image", r#"{"path":"shot.png"}"#)]),
+            ChatResult::text("saw image"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        assert_eq!(a.resolve_name("take_screenshot"), "screenshot");
+        let mut h = Vec::new();
+        assert_eq!(a.run_turn(&mut h, "check shot", &[], false).unwrap(), TurnEnd::Answered("saw image".into()));
+        let roles: Vec<&str> = h.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant"], "{roles:?}");
+        assert!(h[3].auto && h[3].content.image_count() == 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hooks_block_pre_tool_and_append_post_tool() {
+        let cfg = Config::default();
+        let dir = tmp("mk_agent_hooks");
+        let chat = scripted(vec![
+            ChatResult::tools(vec![call("w1", "write", r#"{"path":"blocked.txt","content":"no"}"#)]),
+            ChatResult::tools(vec![call("w2", "write", r#"{"path":"allowed.txt","content":"yes"}"#)]),
+            ChatResult::text("done"),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut on = |_e: AgentEvent| {};
+        let mut a = Agent::new(&cfg, dir.clone(), &chat, &cancel, &mut on);
+        a.hooks = crate::project::HooksConfig {
+            pre_tool: vec![crate::project::HookRule {
+                tool: "write".into(),
+                command: if cfg!(windows) {
+                    "if \"{path}\"==\"blocked.txt\" (echo forbidden && exit 1)".into()
+                } else {
+                    "[ \"{path}\" = \"blocked.txt\" ] && echo forbidden && exit 1 || exit 0".into()
+                },
+            }],
+            post_tool: vec![crate::project::HookRule {
+                tool: "*".into(),
+                command: "echo hook_ran:{tool}:{path}".into(),
+            }],
+        };
+        let mut h = Vec::new();
+        a.run_turn(&mut h, "run", &[], false).unwrap();
+        drop(a);
+        assert!(!dir.join("blocked.txt").exists());
+        assert!(dir.join("allowed.txt").exists());
+        let tools: Vec<String> = h.iter().filter(|m| m.role == "tool").map(|m| m.content.as_text()).collect();
+        assert!(tools[0].starts_with("BLOCKED BY HOOK"), "{:?}", tools[0]);
+        assert!(tools[1].contains("\n[hook]: hook_ran:write:allowed.txt"), "{:?}", tools[1]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
