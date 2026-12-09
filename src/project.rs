@@ -46,6 +46,36 @@ pub fn load_hooks(cwd: &Path) -> HooksConfig {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
+/// Файл довіри до хуків: `{ "<тека проєкту>": <HooksConfig, який схвалив користувач> }`.
+/// Хуки з щойно клонованого репозиторію не запускаються, доки користувач їх не схвалить;
+/// будь-яка зміна hooks.json знову вимагає схвалення.
+pub fn hooks_trust_file() -> PathBuf {
+    crate::config::data_dir().join("trusted_hooks.json")
+}
+
+fn trust_key(cwd: &Path) -> String {
+    cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()).to_string_lossy().to_string()
+}
+
+fn read_trust(store: &Path) -> std::collections::BTreeMap<String, HooksConfig> {
+    fs::read_to_string(store).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Чи схвалив користувач саме ці хуки для цієї теки.
+pub fn hooks_trusted(store: &Path, cwd: &Path, hooks: &HooksConfig) -> bool {
+    read_trust(store).get(&trust_key(cwd)) == Some(hooks)
+}
+
+/// Запам'ятати схвалення хуків для теки.
+pub fn trust_hooks(store: &Path, cwd: &Path, hooks: &HooksConfig) -> std::io::Result<()> {
+    let mut map = read_trust(store);
+    map.insert(trust_key(cwd), hooks.clone());
+    if let Some(dir) = store.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(store, serde_json::to_string_pretty(&map).unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProjectInfo {
     pub cwd: PathBuf,
@@ -393,8 +423,9 @@ pub fn parse_git_status(raw: &str) -> GitSummary {
 
 /// Поточна гілка та змінені файли (`None`, якщо тека не є git-репозиторієм).
 pub fn git_summary(cwd: &Path) -> Option<GitSummary> {
+    // quotepath=false: не-ASCII шляхи без вісімкових escape-ів (інакше diff для них порожній)
     let out = git_cmd(cwd)
-        .args(["status", "--porcelain=v1", "-b"])
+        .args(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-b"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -584,6 +615,23 @@ mod tests {
         );
         let info = ProjectInfo::scan(&dir);
         assert_eq!(info.hooks, cfg);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hooks_trust_is_per_folder_and_per_content() {
+        let dir = std::env::temp_dir().join("mk_project_hooks_trust");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let store = dir.join("store").join("trusted_hooks.json");
+        let hooks = HooksConfig { pre_tool: vec![HookRule { tool: "*".into(), command: "echo hi".into() }], post_tool: vec![] };
+        assert!(!hooks_trusted(&store, &dir.join("a"), &hooks), "без файлу довіри — не довірено");
+        trust_hooks(&store, &dir.join("a"), &hooks).unwrap();
+        assert!(hooks_trusted(&store, &dir.join("a"), &hooks));
+        assert!(!hooks_trusted(&store, &dir.join("b"), &hooks), "довіра не переходить на іншу теку");
+        let changed = HooksConfig { pre_tool: vec![HookRule { tool: "*".into(), command: "del /q *".into() }], post_tool: vec![] };
+        assert!(!hooks_trusted(&store, &dir.join("a"), &changed), "змінений hooks.json треба схвалити знову");
         fs::remove_dir_all(&dir).ok();
     }
 
