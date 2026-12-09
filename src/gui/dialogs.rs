@@ -439,6 +439,72 @@ fn norm_url(u: &str) -> String {
     u.trim().trim_end_matches('/').replace("://localhost", "://127.0.0.1")
 }
 
+fn is_local_url_ui(url: &str) -> bool {
+    let u = url.to_lowercase();
+    u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]")
+}
+
+fn empty_provider_draft() -> ProviderProfile {
+    ProviderProfile {
+        name: String::new(),
+        base_url: String::new(),
+        api_key: String::new(),
+        model: String::new(),
+        ctx_tokens: 131072,
+        curated_models: Vec::new(),
+    }
+}
+
+fn status_pill(ui: &mut egui::Ui, text: &str, col: Color32) {
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 24);
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, col.linear_multiply(0.45)))
+        .rounding(99.0)
+        .inner_margin(Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(col));
+        });
+}
+
+fn current_provider_display_name(app: &DamaskApp) -> String {
+    let cur = norm_url(&app.cfg.api.base_url);
+    if let Some(p) = crate::config::default_provider_presets()
+        .into_iter()
+        .find(|p| norm_url(&p.base_url) == cur)
+    {
+        return p.name;
+    }
+    let s = app.server_name();
+    if s.is_empty() { "Custom".into() } else { s }
+}
+
+fn save_provider_form(app: &mut DamaskApp, activate: bool) {
+    let mut prof = app.ui.prov_draft.clone();
+    prof.name = prof.name.trim().to_string();
+    prof.base_url = prof.base_url.trim().to_string();
+    prof.api_key = prof.api_key.trim().to_string();
+    prof.model = prof.model.trim().to_string();
+    if prof.ctx_tokens == 0 {
+        prof.ctx_tokens = 131072;
+    }
+    let name = prof.name.clone();
+    if let Some(i) = app.ui.prov_edit.filter(|&i| i < app.cfg.providers.len()) {
+        app.cfg.providers[i] = prof.clone();
+    } else {
+        app.cfg.providers.push(prof.clone());
+    }
+    app.ui.prov_edit = None;
+    app.ui.prov_form_open = false;
+    app.ui.prov_draft = empty_provider_draft();
+    if activate {
+        apply_provider_profile(app, &prof, true);
+    } else {
+        app.save_cfg();
+        app.toast(lf!("Provider saved: {name}", "Провайдер збережено: {name}"));
+    }
+}
+
 /// Застосувати профіль або пресет провайдера (URL, ключ якщо непорожній, контекст, модель) і завантажити /models.
 fn apply_provider_profile(app: &mut DamaskApp, p: &ProviderProfile, apply_key: bool) {
     app.cfg.api.base_url = p.base_url.clone();
@@ -522,12 +588,16 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
     ui.horizontal(|ui| {
         ui.label(bold(l!("Saved profiles", "Збережені профілі"), 12.5));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if chip(ui, l!("⚙ Manage providers…", "⚙ Керувати…"), false).clicked() {
+                app.ui.connect = false;
+                app.ui.settings = true;
+                app.ui.settings_page = 1;
+            }
             if chip(ui, l!("+ Save current as profile", "+ Зберегти поточний як профіль"), false).clicked() {
                 let name = if !app.ui.profile_name.trim().is_empty() {
                     app.ui.profile_name.trim().to_string()
                 } else {
-                    let s = app.server_name();
-                    if s.is_empty() { "Custom".into() } else { s }
+                    current_provider_display_name(app)
                 };
                 let prof = ProviderProfile {
                     name: name.clone(),
@@ -546,8 +616,8 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
                 app.save_cfg();
                 app.toast(lf!("Profile saved: {name}", "Профіль збережено: {name}"));
             }
-            ui.add_space(6.0);
-            styled_input(ui, &mut app.ui.profile_name, l!("profile name", "назва профілю"), 160.0, false);
+            ui.add_space(4.0);
+            styled_input(ui, &mut app.ui.profile_name, l!("profile name", "назва профілю"), 120.0, false);
         });
     });
     if !app.cfg.providers.is_empty() {
@@ -593,29 +663,353 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
 }
 
 fn page_connection(app: &mut DamaskApp, ui: &mut egui::Ui) {
-    section_at(ui, l!("Model", "Модель"), l!("The harness works with any OpenAI-compatible server: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM, or cloud providers.", "Харнес працює з будь-яким OpenAI-сумісним сервером: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM або хмарними провайдерами."), true);
-    egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE)).rounding(10.0).inner_margin(Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let (col, t) = match &app.conn {
-                Conn::Online => (GREEN, format!("{} · {}", app.server_name(), app.active().model)),
-                Conn::Checking => (YELLOW, l!("checking…", "перевіряю…").into()),
-                Conn::Offline(_) => (RED, lf!("{} is not responding", "{} не відповідає", app.server_name())),
+    // Section 1 — Active Model
+    section_at(
+        ui,
+        l!("Active model", "Активна модель"),
+        l!(
+            "The harness works with any OpenAI-compatible server: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM, or cloud providers.",
+            "Харнес працює з будь-яким OpenAI-сумісним сервером: Damask Engine, PolyStrata, llama.cpp, Ollama, LM Studio, vLLM або хмарними провайдерами."
+        ),
+        true,
+    );
+    egui::Frame::none()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE))
+        .rounding(10.0)
+        .inner_margin(Margin::symmetric(16.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (col, t) = match &app.conn {
+                    Conn::Online => (GREEN, format!("{} · {}", app.server_name(), app.active().model)),
+                    Conn::Checking => (YELLOW, l!("checking…", "перевіряю…").into()),
+                    Conn::Offline(_) => (RED, lf!("{} is not responding", "{} не відповідає", app.server_name())),
+                };
+                led_color(ui, col);
+                let r = ui.label(RichText::new(t).size(13.0).color(TX));
+                if let Conn::Offline(e) = &app.conn {
+                    r.on_hover_text(e);
+                }
+                status_pill(ui, &fmt_tokens(app.cfg.api.ctx_tokens), DIM);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary(ui, l!("Change…", "Змінити…")).clicked() {
+                        app.ui.connect = true;
+                        app.discover(false);
+                    }
+                });
+            });
+        });
+
+    // Section 2 — Connected Providers
+    section(
+        ui,
+        l!("🔌 Connected providers", "🔌 Підключені провайдери"),
+        l!(
+            "Add several cloud or local providers here — use them in Chat and Orchestra.",
+            "Додай кілька хмарних або локальних провайдерів — вони одразу доступні в чаті й Оркестраторі."
+        ),
+    );
+    ui.horizontal(|ui| {
+        let count_lbl = lf!("{} configured", "{} налаштовано", app.cfg.providers.len());
+        status_pill(ui, &count_lbl, if app.cfg.providers.is_empty() { DIM } else { ACC });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let adding_new = app.ui.prov_form_open && app.ui.prov_edit.is_none();
+            let add_clicked = if adding_new {
+                chip(ui, l!("+ Add provider", "+ Додати провайдер"), true).clicked()
+            } else {
+                primary(ui, l!("+ Add provider", "+ Додати провайдер")).clicked()
             };
-            led_color(ui, col);
-            let r = ui.label(RichText::new(t).size(13.0).color(TX));
-            if let Conn::Offline(e) = &app.conn {
-                r.on_hover_text(e);
+            if add_clicked {
+                if adding_new {
+                    app.ui.prov_form_open = false;
+                } else {
+                    if app.ui.prov_edit.is_some() {
+                        app.ui.prov_draft = empty_provider_draft();
+                        app.ui.prov_edit = None;
+                    }
+                    app.ui.prov_form_open = true;
+                }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary(ui, l!("Change…", "Змінити…")).clicked() {
-                    app.ui.connect = true;
-                    app.discover(false);
+            if chip(ui, l!("+ Save current", "+ Зберегти поточний"), false)
+                .on_hover_text(l!(
+                    "Save the currently active server, key, and model as a provider",
+                    "Зберегти поточний сервер, ключ і модель як провайдер"
+                ))
+                .clicked()
+            {
+                let name = current_provider_display_name(app);
+                let prof = ProviderProfile {
+                    name: name.clone(),
+                    base_url: app.cfg.api.base_url.clone(),
+                    api_key: app.cfg.api.api_key.clone(),
+                    model: app.active().model.clone(),
+                    ctx_tokens: app.cfg.api.ctx_tokens,
+                    curated_models: curated_models_for_current(app),
+                };
+                if let Some(existing) = app.cfg.providers.iter_mut().find(|x| x.name == name) {
+                    *existing = prof;
+                } else {
+                    app.cfg.providers.push(prof);
+                }
+                app.save_cfg();
+                app.toast(lf!("Provider saved: {name}", "Провайдер збережено: {name}"));
+            }
+        });
+    });
+
+    if app.ui.prov_form_open {
+        ui.add_space(8.0);
+        let mut cancel_form = false;
+        let mut do_save = false;
+        let mut do_save_activate = false;
+        option_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let title = if app.ui.prov_edit.is_some() {
+                    l!("Edit provider", "Редагувати провайдер")
+                } else {
+                    l!("Add provider", "Додати провайдер")
+                };
+                ui.label(bold(title, 13.5));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon(ui, "✕", l!("Close", "Закрити")).clicked() {
+                        cancel_form = true;
+                    }
+                });
+            });
+
+            ui.label(faint(l!("1-click templates", "Шаблони в 1 клік")));
+            let draft_url = norm_url(&app.ui.prov_draft.base_url);
+            let mut picked_preset: Option<ProviderProfile> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for p in crate::config::default_provider_presets() {
+                    let on = !draft_url.is_empty() && norm_url(&p.base_url) == draft_url;
+                    if chip(ui, &p.name, on)
+                        .on_hover_text(format!("{}\nctx: {}", p.base_url, fmt_tokens(p.ctx_tokens)))
+                        .clicked()
+                    {
+                        picked_preset = Some(p);
+                    }
+                }
+            });
+            if let Some(p) = picked_preset {
+                let same_url = norm_url(&app.ui.prov_draft.base_url) == norm_url(&p.base_url);
+                let prev_key = if same_url {
+                    std::mem::take(&mut app.ui.prov_draft.api_key)
+                } else {
+                    String::new()
+                };
+                let prev_model = if same_url {
+                    std::mem::take(&mut app.ui.prov_draft.model)
+                } else {
+                    String::new()
+                };
+                app.ui.prov_draft.name = p.name;
+                app.ui.prov_draft.base_url = p.base_url;
+                app.ui.prov_draft.ctx_tokens = p.ctx_tokens;
+                app.ui.prov_draft.curated_models = p.curated_models;
+                app.ui.prov_draft.api_key = prev_key;
+                app.ui.prov_draft.model = if !p.model.is_empty() {
+                    p.model
+                } else if !prev_model.is_empty() {
+                    prev_model
+                } else {
+                    String::new()
+                };
+            }
+
+            hairline(ui);
+            let input_w = 460.0_f32.min((ui.available_width() - 130.0).max(220.0));
+            egui::Grid::new("prov_form_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.label(dim(l!("Name", "Назва")));
+                    styled_input(
+                        ui,
+                        &mut app.ui.prov_draft.name,
+                        l!("e.g. OpenRouter, My Ollama", "напр. OpenRouter, Мій Ollama"),
+                        input_w,
+                        false,
+                    );
+                    ui.end_row();
+
+                    ui.label(dim("Base URL"));
+                    styled_input(ui, &mut app.ui.prov_draft.base_url, "https://api.openai.com/v1", input_w, false);
+                    ui.end_row();
+
+                    ui.label(dim(l!("API Key", "API-ключ")));
+                    styled_input(
+                        ui,
+                        &mut app.ui.prov_draft.api_key,
+                        l!("sk-… (empty for local servers)", "sk-… (порожньо для локальних)"),
+                        input_w,
+                        true,
+                    );
+                    ui.end_row();
+
+                    ui.label(dim(l!("Default model", "Модель за замовч.")));
+                    styled_input(
+                        ui,
+                        &mut app.ui.prov_draft.model,
+                        l!("optional (e.g. gpt-4.1)", "необов'язково (напр. gpt-4.1)"),
+                        input_w,
+                        false,
+                    );
+                    ui.end_row();
+                });
+
+            if !app.ui.prov_draft.curated_models.is_empty() {
+                ui.label(faint(l!("Quick-pick models", "Швидкий вибір моделі")));
+                let mut picked_m: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for m in &app.ui.prov_draft.curated_models {
+                        let on = *m == app.ui.prov_draft.model;
+                        if chip(ui, m, on).clicked() {
+                            picked_m = Some(m.clone());
+                        }
+                    }
+                });
+                if let Some(m) = picked_m {
+                    app.ui.prov_draft.model = m;
+                }
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.label(dim(l!("Context window", "Вікно контексту")));
+                for (lbl, v) in [("16k", 16384), ("32k", 32768), ("64k", 65536), ("128k", 131072), ("256k", 262144)] {
+                    if chip(ui, lbl, app.ui.prov_draft.ctx_tokens == v).clicked() {
+                        app.ui.prov_draft.ctx_tokens = v;
+                    }
+                }
+            });
+
+            let can_save = !app.ui.prov_draft.name.trim().is_empty() && !app.ui.prov_draft.base_url.trim().is_empty();
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(can_save, |ui| {
+                    if primary(ui, l!("✓ Save provider", "✓ Зберегти провайдер")).clicked() {
+                        do_save = true;
+                    }
+                    if chip(ui, l!("✓ Save & Activate", "✓ Зберегти й активувати"), false).clicked() {
+                        do_save_activate = true;
+                    }
+                });
+                if chip(ui, l!("Cancel", "Скасувати"), false).clicked() {
+                    cancel_form = true;
                 }
             });
         });
-    });
-    provider_presets_and_profiles(app, ui, false);
+
+        if cancel_form {
+            app.ui.prov_form_open = false;
+            app.ui.prov_edit = None;
+            app.ui.prov_draft = empty_provider_draft();
+        } else if do_save {
+            save_provider_form(app, false);
+        } else if do_save_activate {
+            save_provider_form(app, true);
+        }
+    }
+
+    ui.add_space(8.0);
+    if app.cfg.providers.is_empty() {
+        option_card(ui, |ui| {
+            ui.label(bold(l!("No providers connected yet", "Провайдери ще не додані"), 13.0));
+            ui.add(
+                egui::Label::new(dim(l!(
+                    "Saved providers appear directly inside Chat and Orchestra (for the orchestrator and workers).",
+                    "Збережені провайдери одразу з'являються в Чаті та в Оркестраторі (для оркестратора й воркерів)."
+                )))
+                .wrap(),
+            );
+            if primary(ui, l!("+ Add first provider", "+ Додати перший провайдер")).clicked() {
+                app.ui.prov_edit = None;
+                app.ui.prov_draft = empty_provider_draft();
+                app.ui.prov_form_open = true;
+            }
+        });
+    } else {
+        let cur_url = norm_url(&app.cfg.api.base_url);
+        let cur_model = app.active().model.clone();
+        let mut use_idx: Option<usize> = None;
+        let mut edit_idx: Option<usize> = None;
+        let mut del_idx: Option<usize> = None;
+        for (i, p) in app.cfg.providers.iter().enumerate() {
+            let active = norm_url(&p.base_url) == cur_url && (p.model.is_empty() || p.model == cur_model);
+            egui::Frame::none()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, if active { ACC } else { LINE_SOFT }))
+                .rounding(10.0)
+                .inner_margin(Margin::symmetric(16.0, 12.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(bold(&p.name, 13.0));
+                        if !p.api_key.trim().is_empty() {
+                            status_pill(ui, l!("🔑 API key", "🔑 API-ключ"), GREEN);
+                        } else if is_local_url_ui(&p.base_url) {
+                            status_pill(ui, l!("🖥 Local", "🖥 Локальний"), BLUE);
+                        } else {
+                            status_pill(ui, l!("⚠ Key missing", "⚠ Немає ключа"), YELLOW);
+                        }
+                        status_pill(ui, &fmt_tokens(p.ctx_tokens), DIM);
+                        if active {
+                            status_pill(ui, l!("✓ Active", "✓ Активний"), GREEN);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, "🗑", l!("Delete provider", "Видалити провайдер")).clicked() {
+                                del_idx = Some(i);
+                            }
+                            if icon(ui, "✎", l!("Edit provider", "Редагувати провайдер")).clicked() {
+                                edit_idx = Some(i);
+                            }
+                            if chip(ui, l!("Use", "Обрати"), active).clicked() {
+                                use_idx = Some(i);
+                            }
+                        });
+                    });
+                    let sub = if p.model.trim().is_empty() {
+                        p.base_url.clone()
+                    } else {
+                        format!("{} · {}", p.model, p.base_url)
+                    };
+                    ui.label(faint(sub));
+                });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = del_idx {
+            app.cfg.providers.remove(i);
+            if app.ui.prov_edit == Some(i) {
+                app.ui.prov_edit = None;
+                app.ui.prov_form_open = false;
+                app.ui.prov_draft = empty_provider_draft();
+            } else if let Some(e) = app.ui.prov_edit {
+                if e > i {
+                    app.ui.prov_edit = Some(e - 1);
+                }
+            }
+            app.save_cfg();
+        }
+        if let Some(i) = edit_idx {
+            if let Some(p) = app.cfg.providers.get(i).cloned() {
+                app.ui.prov_draft = p;
+                app.ui.prov_edit = Some(i);
+                app.ui.prov_form_open = true;
+            }
+        }
+        if let Some(i) = use_idx {
+            if let Some(prof) = app.cfg.providers.get(i).cloned() {
+                apply_provider_profile(app, &prof, true);
+            }
+        }
+    }
+
+    // Section 3 — Advanced settings
+    ui.add_space(6.0);
+    hairline(ui);
     expert(ui, "exp_conn", |ui| {
         egui::Grid::new("api").num_columns(2).spacing(Vec2::new(12.0, 8.0)).show(ui, |ui| {
             ui.label(dim(l!("API address", "Адреса API")));

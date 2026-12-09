@@ -199,6 +199,10 @@ pub struct UiState {
     pub orchestra: bool,
     /// Назва нового профілю провайдера для збереження.
     pub profile_name: String,
+    /// Форма додавання / редагування провайдера в Налаштуваннях → Підключення.
+    pub prov_form_open: bool,
+    pub prov_edit: Option<usize>,
+    pub prov_draft: crate::config::ProviderProfile,
     /// Модалка інспектора git diff: (заголовок, diff).
     pub diff_modal: Option<(String, String)>,
     /// Рядок пошуку в чаті (Ctrl+F).
@@ -386,6 +390,16 @@ impl DamaskApp {
                 context_modal: false,
                 orchestra: false,
                 profile_name: String::new(),
+                prov_form_open: false,
+                prov_edit: None,
+                prov_draft: crate::config::ProviderProfile {
+                    name: String::new(),
+                    base_url: String::new(),
+                    api_key: String::new(),
+                    model: String::new(),
+                    ctx_tokens: 131072,
+                    curated_models: Vec::new(),
+                },
                 diff_modal: None,
                 chat_search: false,
                 chat_search_q: String::new(),
@@ -1803,7 +1817,7 @@ impl DamaskApp {
                 0 => "main.png",
                 1 => "connect.png",
                 2 => "settings.png",
-                3 => "settings_mcp.png",
+                3 => "settings_connection.png",
                 4 => "orchestra_mission.png",
                 5 => "orchestra_team.png",
                 _ => "extra.png",
@@ -1843,9 +1857,11 @@ impl DamaskApp {
             }
             3 => {
                 self.ui.settings = true;
-                self.ui.settings_page = 2;
+                self.ui.settings_page = 1;
+                self.ui.prov_form_open = true;
             }
             4 => {
+                self.ui.prov_form_open = false;
                 self.ui.settings = false;
                 self.ui.orchestra = true;
                 self.orch.view_tab = 0;

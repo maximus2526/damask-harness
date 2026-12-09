@@ -64,6 +64,146 @@ fn meta_pill(ui: &mut egui::Ui, text: &str, mono: bool, col: Color32) {
         });
 }
 
+fn norm_url(u: &str) -> String {
+    u.trim().trim_end_matches('/').replace("://localhost", "://127.0.0.1")
+}
+
+fn curated_for_url(base_url: &str, providers: &[ProviderProfile]) -> Vec<String> {
+    let norm = norm_url(base_url);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    providers
+        .iter()
+        .find(|p| norm_url(&p.base_url) == norm && !p.curated_models.is_empty())
+        .map(|p| p.curated_models.clone())
+        .unwrap_or_default()
+}
+
+fn connected_providers(app: &DamaskApp) -> Vec<(ProviderProfile, &'static str)> {
+    let presets = default_provider_presets();
+    let mut list: Vec<(ProviderProfile, &'static str)> = Vec::new();
+
+    let mut cur_curated = curated_for_url(&app.cfg.api.base_url, &app.cfg.providers);
+    if cur_curated.is_empty() {
+        cur_curated = curated_for_url(&app.cfg.api.base_url, &presets);
+    }
+    list.push((
+        ProviderProfile {
+            name: format!("{} ({})", l!("Current", "Поточний"), app.server_name()),
+            base_url: app.cfg.api.base_url.clone(),
+            api_key: app.cfg.api.api_key.clone(),
+            model: app.active().model.clone(),
+            ctx_tokens: app.cfg.api.ctx_tokens,
+            curated_models: cur_curated,
+        },
+        "active",
+    ));
+
+    for p in &app.cfg.providers {
+        let tag = if !p.api_key.trim().is_empty() || is_local_url(&p.base_url) {
+            "saved"
+        } else {
+            "nokey"
+        };
+        list.push((p.clone(), tag));
+    }
+
+    for f in &app.found {
+        let fn_url = norm_url(&f.base);
+        if fn_url.is_empty() || list.iter().any(|(x, _)| norm_url(&x.base_url) == fn_url) {
+            continue;
+        }
+        list.push((
+            ProviderProfile {
+                name: f.name.clone(),
+                base_url: f.base.clone(),
+                api_key: String::new(),
+                model: f.models.first().cloned().unwrap_or_default(),
+                ctx_tokens: 32768,
+                curated_models: f.models.clone(),
+            },
+            "local",
+        ));
+    }
+
+    list
+}
+
+fn provider_tag_icon(p: &ProviderProfile, tag: &str) -> &'static str {
+    match tag {
+        "active" => "● ",
+        "saved" if !p.api_key.trim().is_empty() => "🔑 ",
+        "saved" | "local" => "🖥 ",
+        _ => "⚠ ",
+    }
+}
+
+fn short_host(url: &str) -> String {
+    let s = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .trim_end_matches("/v1");
+    if s.is_empty() {
+        l!("session", "сесія").into()
+    } else {
+        short(s, 22)
+    }
+}
+
+fn apply_orchestrator_provider(app: &mut DamaskApp, p: &ProviderProfile, overwrite_empty_key: bool) {
+    let url_changed = norm_url(&app.cfg.orchestra.orchestrator_base_url) != norm_url(&p.base_url);
+    app.cfg.orchestra.orchestrator_name = p.name.clone();
+    app.cfg.orchestra.orchestrator_base_url = p.base_url.clone();
+    if !p.api_key.is_empty() || (overwrite_empty_key && (is_local_url(&p.base_url) || url_changed)) {
+        app.cfg.orchestra.orchestrator_api_key = p.api_key.clone();
+    }
+    if !p.model.is_empty() {
+        app.cfg.orchestra.orchestrator_model = p.model.clone();
+    }
+    if p.ctx_tokens > 0 {
+        app.cfg.orchestra.orchestrator_ctx = p.ctx_tokens;
+    }
+}
+
+fn model_suggestions(
+    base_url: &str,
+    connected: &[(ProviderProfile, &'static str)],
+    all_provs: &[ProviderProfile],
+    session_url: &str,
+    session_models: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |m: &str| {
+        if out.len() < 8 && !m.is_empty() && !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+    };
+    let norm = norm_url(base_url);
+    if !norm.is_empty() {
+        for (p, _) in connected {
+            if norm_url(&p.base_url) == norm {
+                for m in &p.curated_models {
+                    push_unique(m);
+                }
+            }
+        }
+        if let Some(curated) = matching_curated(base_url, all_provs) {
+            for m in curated {
+                push_unique(m);
+            }
+        }
+        if norm == session_url {
+            for m in session_models {
+                push_unique(m);
+            }
+        }
+    }
+    out
+}
+
 fn quick_providers(app: &DamaskApp) -> Vec<ProviderProfile> {
     let mut list = Vec::new();
     list.push(ProviderProfile {
@@ -86,13 +226,13 @@ fn quick_providers(app: &DamaskApp) -> Vec<ProviderProfile> {
 }
 
 fn matching_curated<'a>(base_url: &str, providers: &'a [ProviderProfile]) -> Option<&'a [String]> {
-    let norm = base_url.trim().trim_end_matches('/');
+    let norm = norm_url(base_url);
     if norm.is_empty() {
         return None;
     }
     providers
         .iter()
-        .find(|p| p.base_url.trim().trim_end_matches('/') == norm && !p.curated_models.is_empty())
+        .find(|p| norm_url(&p.base_url) == norm && !p.curated_models.is_empty())
         .map(|p| p.curated_models.as_slice())
 }
 
@@ -249,6 +389,7 @@ struct UiActions {
     do_run: bool,
     do_stop: bool,
     do_clear: bool,
+    open_model_settings: bool,
     copy_summary: Option<String>,
     send_to_chat: Option<String>,
 }
@@ -362,6 +503,11 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
     if close {
         app.ui.orchestra = false;
     }
+    if act.open_model_settings {
+        app.ui.orchestra = false;
+        app.ui.settings = true;
+        app.ui.settings_page = 1;
+    }
 }
 
 fn render_mission_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut UiActions) {
@@ -386,7 +532,8 @@ fn render_mission_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &
             ui.horizontal(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(RichText::new(lf!("🎯 Orchestrator: {}", "🎯 Оркестратор: {}", short(&orch_model, 28))).size(12.5).color(TX));
+                    ui.label(RichText::new(lf!("🎯 Orchestrator: {}", "🎯 Оркестратор: {}", short(&orch_model, 28))).size(12.5).color(TX))
+                        .on_hover_text(format!("{} · {}", app.cfg.orchestra.orchestrator_name, app.cfg.orchestra.orchestrator_base_url));
                     ui.label(faint("·"));
                     ui.label(dim(lf!("👷 {}/{} workers", "👷 {}/{} воркерів", enabled_w, total_w)));
                     if app.cfg.orchestra.use_worktrees {
@@ -399,6 +546,12 @@ fn render_mission_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if chip(ui, l!("⚙ Models", "⚙ Моделі"), false)
+                        .on_hover_text(l!("Open Model & Provider Settings", "Відкрити налаштування моделей і провайдерів"))
+                        .clicked()
+                    {
+                        act.open_model_settings = true;
+                    }
                     if chip(ui, l!("⚙ Configure Team", "⚙ Команда"), false).clicked() {
                         app.orch.view_tab = 1;
                     }
@@ -881,7 +1034,11 @@ fn render_task_card(
 }
 
 fn render_team_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut UiActions) {
-    let providers = quick_providers(app);
+    let connected = connected_providers(app);
+    let all_provs = quick_providers(app);
+    let presets = default_provider_presets();
+    let session_url = norm_url(&app.cfg.api.base_url);
+    let session_models = app.models.clone();
     if busy {
         ui.label(RichText::new(l!("⚠ Team and policy settings are locked while Orchestra is running.", "⚠ Налаштування команди та політики заблоковані під час роботи Оркестратора.")).size(12.0).color(YELLOW));
         ui.add_space(6.0);
@@ -971,27 +1128,22 @@ fn render_team_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut
         option_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(bold(l!("🎯 Orchestrator (Planner & Synthesizer)", "🎯 Оркестратор (планувальник і синтезатор)"), 13.5));
-                ui.label(faint(short(&app.cfg.orchestra.orchestrator_name, 26)));
+                if !app.cfg.orchestra.orchestrator_name.trim().is_empty() {
+                    meta_pill(ui, &short(&app.cfg.orchestra.orchestrator_name, 26), false, DIM);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if chip(ui, l!("⚙ Model settings", "⚙ Налаштування моделей"), false).clicked() {
+                        act.open_model_settings = true;
+                    }
                     dropdown(
                         ui,
                         "orch_prov_pick",
-                        RichText::new(l!("Choose provider", "Вибрати провайдер")).size(12.0).color(TX),
-                        "",
+                        RichText::new(l!("Presets", "Пресети")).size(12.0).color(TX),
+                        l!("Quick-fill from built-in provider presets", "Швидко заповнити з вбудованих пресетів"),
                         |ui| {
-                            for p in &providers {
+                            for p in &presets {
                                 if ui.button(&p.name).clicked() {
-                                    app.cfg.orchestra.orchestrator_name = p.name.clone();
-                                    app.cfg.orchestra.orchestrator_base_url = p.base_url.clone();
-                                    if !p.api_key.is_empty() {
-                                        app.cfg.orchestra.orchestrator_api_key = p.api_key.clone();
-                                    }
-                                    if !p.model.is_empty() {
-                                        app.cfg.orchestra.orchestrator_model = p.model.clone();
-                                    }
-                                    if p.ctx_tokens > 0 {
-                                        app.cfg.orchestra.orchestrator_ctx = p.ctx_tokens;
-                                    }
+                                    apply_orchestrator_provider(app, p, false);
                                     act.cfg_changed = true;
                                     ui.close_menu();
                                 }
@@ -1001,10 +1153,63 @@ fn render_team_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut
                 });
             });
 
-            if let Some(curated) = matching_curated(&app.cfg.orchestra.orchestrator_base_url, &providers) {
+            ui.label(faint(l!("Connected providers", "Підключені провайдери")));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                let cur_orch_url = norm_url(&app.cfg.orchestra.orchestrator_base_url);
+                let any_exact_name = connected
+                    .iter()
+                    .any(|(x, _)| norm_url(&x.base_url) == cur_orch_url && x.name == app.cfg.orchestra.orchestrator_name);
+                for (p, tag) in &connected {
+                    let url_match = cur_orch_url == norm_url(&p.base_url);
+                    let active = url_match && (app.cfg.orchestra.orchestrator_name == p.name || !any_exact_name);
+                    let lbl = format!("{}{}", provider_tag_icon(p, tag), short(&p.name, 26));
+                    let m_lbl = if p.model.is_empty() {
+                        l!("session model", "модель сесії")
+                    } else {
+                        p.model.as_str()
+                    };
+                    let tip = if *tag == "nokey" {
+                        lf!(
+                            "{} · {}\n⚠ API key is missing — add it in Model settings",
+                            "{} · {}\n⚠ API-ключ відсутній — додай у налаштуваннях моделей",
+                            m_lbl,
+                            p.base_url
+                        )
+                    } else {
+                        format!("{m_lbl} · {}", p.base_url)
+                    };
+                    if chip(ui, lbl, active).on_hover_text(tip).clicked() {
+                        apply_orchestrator_provider(app, p, true);
+                        act.cfg_changed = true;
+                    }
+                }
+            });
+
+            if app.cfg.providers.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(dim(l!(
+                        "No saved providers yet.",
+                        "Збережених провайдерів ще немає."
+                    )));
+                    if chip(ui, l!("+ Add providers in Settings →", "+ Додати провайдери в Налаштуваннях →"), false).clicked() {
+                        act.open_model_settings = true;
+                    }
+                });
+            }
+
+            let orch_models = model_suggestions(
+                &app.cfg.orchestra.orchestrator_base_url,
+                &connected,
+                &all_provs,
+                &session_url,
+                &session_models,
+            );
+            if !orch_models.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                    for m in curated {
+                    for m in &orch_models {
                         let active = app.cfg.orchestra.orchestrator_model == *m;
                         if chip(ui, short(m, 34), active).clicked() {
                             app.cfg.orchestra.orchestrator_model = m.clone();
@@ -1056,21 +1261,40 @@ fn render_team_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut
                     RichText::new(l!("+ From Provider", "+ З провайдера")).size(12.0).color(TX),
                     "",
                     |ui| {
-                        for p in &providers {
-                            if ui.button(&p.name).clicked() {
-                                let idx = app.cfg.orchestra.workers.len() + 1;
-                                app.cfg.orchestra.workers.push(OrchestraWorker {
-                                    name: format!("Worker {idx} ({})", short(&p.name, 16)),
-                                    role: "coder".into(),
-                                    base_url: p.base_url.clone(),
-                                    api_key: p.api_key.clone(),
-                                    model: p.model.clone(),
-                                    ctx_tokens: p.ctx_tokens,
-                                    enabled: true,
-                                });
+                        let push_worker = |app: &mut DamaskApp, p: &ProviderProfile| {
+                            let idx = app.cfg.orchestra.workers.len() + 1;
+                            app.cfg.orchestra.workers.push(OrchestraWorker {
+                                name: format!("Worker {idx} ({})", short(&p.name, 16)),
+                                role: "coder".into(),
+                                base_url: p.base_url.clone(),
+                                api_key: p.api_key.clone(),
+                                model: p.model.clone(),
+                                ctx_tokens: p.ctx_tokens,
+                                enabled: true,
+                            });
+                        };
+                        ui.label(faint(l!("Connected providers", "Підключені провайдери")));
+                        for (p, tag) in &connected {
+                            let lbl = format!("{}{}", provider_tag_icon(p, tag), &p.name);
+                            if ui.button(lbl).clicked() {
+                                push_worker(app, p);
                                 act.cfg_changed = true;
                                 ui.close_menu();
                             }
+                        }
+                        hairline(ui);
+                        ui.label(faint(l!("Presets", "Пресети")));
+                        for p in &presets {
+                            if ui.button(&p.name).clicked() {
+                                push_worker(app, p);
+                                act.cfg_changed = true;
+                                ui.close_menu();
+                            }
+                        }
+                        hairline(ui);
+                        if ui.button(l!("⚙ Model settings…", "⚙ Налаштування моделей…")).clicked() {
+                            act.open_model_settings = true;
+                            ui.close_menu();
                         }
                     },
                 );
@@ -1112,11 +1336,11 @@ fn render_team_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut
 
                         ui.horizontal(|ui| {
                             act.cfg_changed |= toggle_switch(ui, &mut wk.enabled).changed();
-                            act.cfg_changed |= styled_input(ui, &mut wk.name, l!("name", "ім'я"), 140.0, false).changed();
+                            act.cfg_changed |= styled_input(ui, &mut wk.name, l!("name", "ім'я"), 125.0, false).changed();
                             let r_col = role_color(&wk.role);
                             egui::ComboBox::from_id_salt(("orch_role", wi))
                                 .selected_text(RichText::new(&wk.role).color(r_col))
-                                .width(105.0)
+                                .width(95.0)
                                 .show_ui(ui, |ui| {
                                     for r in ROLES {
                                         if ui.selectable_label(wk.role == r, RichText::new(r).color(role_color(r))).clicked() {
@@ -1125,7 +1349,7 @@ fn render_team_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut
                                         }
                                     }
                                 });
-                            act.cfg_changed |= styled_input(ui, &mut wk.model, l!("model (empty = session)", "модель (порожньо = сесія)"), 200.0, false).changed();
+                            act.cfg_changed |= styled_input(ui, &mut wk.model, l!("model (optional)", "модель (опц.)"), 220.0, false).changed();
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icon(ui, "🗑", l!("Remove worker", "Видалити воркера")).clicked() {
@@ -1139,13 +1363,52 @@ fn render_team_tab(app: &mut DamaskApp, ui: &mut egui::Ui, busy: bool, act: &mut
                                         app.orch.expanded_worker_api.insert(wi);
                                     }
                                 }
+                                let prov_lbl = format!("🔌 {}", short_host(&wk.base_url));
+                                dropdown(
+                                    ui,
+                                    ("wk_prov_pick", wi),
+                                    RichText::new(prov_lbl).size(11.5).color(DIM),
+                                    l!("Switch worker provider", "Перемкнути провайдера воркера"),
+                                    |ui| {
+                                        for (p, tag) in &connected {
+                                            let lbl = format!("{}{}", provider_tag_icon(p, tag), &p.name);
+                                            if ui.button(lbl).clicked() {
+                                                let url_changed = norm_url(&wk.base_url) != norm_url(&p.base_url);
+                                                wk.base_url = p.base_url.clone();
+                                                if !p.api_key.is_empty() || is_local_url(&p.base_url) || url_changed {
+                                                    wk.api_key = p.api_key.clone();
+                                                }
+                                                if !p.model.is_empty() {
+                                                    wk.model = p.model.clone();
+                                                }
+                                                if p.ctx_tokens > 0 {
+                                                    wk.ctx_tokens = p.ctx_tokens;
+                                                }
+                                                act.cfg_changed = true;
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        hairline(ui);
+                                        if ui.button(l!("⚙ Model settings…", "⚙ Налаштування моделей…")).clicked() {
+                                            act.open_model_settings = true;
+                                            ui.close_menu();
+                                        }
+                                    },
+                                );
                             });
                         });
 
-                        if let Some(curated) = matching_curated(&wk.base_url, &providers) {
+                        let wk_models = model_suggestions(
+                            &wk.base_url,
+                            &connected,
+                            &all_provs,
+                            &session_url,
+                            &session_models,
+                        );
+                        if !wk_models.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                for m in curated {
+                                for m in &wk_models {
                                     let active = wk.model == *m;
                                     if chip(ui, short(m, 30), active).clicked() {
                                         wk.model = m.clone();
