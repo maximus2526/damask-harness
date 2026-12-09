@@ -117,7 +117,7 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(300));
     }
     let Some((m, src)) = app.mm.manifest.clone() else {
-        if super::dialogs::modal_pub(ctx, "models", l!("Models", "Моделі"), 600.0, |ui| {
+        if super::dialogs::modal_pub(ctx, "models", l!("Models", "Моделі"), 760.0, |ui| {
             ui.horizontal(|ui| {
                 spinner(ui);
                 ui.label(dim(l!("Loading the list of models supported by Damask Engine…", "Читаю список моделей, які підтримує Damask Engine…")));
@@ -138,7 +138,7 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
         app.mm.engine_target = format!("{home}\\Damask-Engine");
     }
     let engine_ok = root.as_deref().map(|r| models::engine_installed(&m.engine, r)).unwrap_or(false);
-    let close = super::dialogs::modal_pub(ctx, "models", l!("Models", "Моделі"), 600.0, |ui| {
+    let close = super::dialogs::modal_pub(ctx, "models", l!("Models", "Моделі"), 760.0, |ui| {
         // Area не дає висоти наперед — задаємо її явно, інакше прокрутка схлопується до рядка
         let h = (ctx.screen_rect().height() - 150.0).clamp(220.0, 680.0);
         let mut sa = egui::ScrollArea::vertical().id_salt("models_scroll").min_scrolled_height(h).max_height(h).auto_shrink([false, true]);

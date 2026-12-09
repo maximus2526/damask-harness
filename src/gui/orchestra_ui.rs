@@ -122,8 +122,8 @@ fn spawn_execute(app: &mut DamaskApp, ctx: &egui::Context) {
 }
 
 pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
-    let w = (ctx.screen_rect().width() - 48.0).clamp(520.0, 880.0);
-    let max_h = (ctx.screen_rect().height() * 0.80).max(400.0);
+    let w = (ctx.screen_rect().width() - 48.0).clamp(640.0, 1040.0);
+    let max_h = (ctx.screen_rect().height() - 150.0).clamp(440.0, 760.0);
     let mut cfg_changed = false;
     let mut do_plan = false;
     let mut do_run = false;
@@ -135,8 +135,8 @@ pub fn show(app: &mut DamaskApp, ctx: &egui::Context) {
         let busy = app.orch.running || app.orch.planning;
         let providers = quick_providers(app);
 
-        egui::ScrollArea::vertical().id_salt("orch_scroll").max_height(max_h).auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 8.0);
+        egui::ScrollArea::vertical().id_salt("orch_scroll").min_scrolled_height(max_h).max_height(max_h).auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(ui.available_width() - 10.0);
 
             // 1. Конфігурація Оркестратора
             egui::CollapsingHeader::new(RichText::new(lf!(

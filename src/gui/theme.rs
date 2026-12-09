@@ -1,19 +1,21 @@
 //! Тема: палітра, системні шрифти (Segoe UI / Consolas), спільні віджети.
 use eframe::egui::{self, Color32, FontFamily, FontId, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
 
-pub const BG: Color32 = Color32::from_rgb(0x0e, 0x10, 0x14);
-pub const SIDE: Color32 = Color32::from_rgb(0x12, 0x15, 0x1b);
-pub const CARD: Color32 = Color32::from_rgb(0x18, 0x1c, 0x24);
-pub const CARD2: Color32 = Color32::from_rgb(0x1e, 0x23, 0x30);
-pub const CODE_BG: Color32 = Color32::from_rgb(0x0b, 0x0e, 0x13);
-pub const USER_BG: Color32 = Color32::from_rgb(0x22, 0x2e, 0x45);
-pub const LINE: Color32 = Color32::from_rgb(0x26, 0x2c, 0x38);
-pub const LINE_SOFT: Color32 = Color32::from_rgb(0x1f, 0x24, 0x2e);
-pub const TX: Color32 = Color32::from_rgb(0xe6, 0xe9, 0xef);
-pub const DIM: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa7);
-pub const FAINT: Color32 = Color32::from_rgb(0x5b, 0x62, 0x74);
-/// Фірмовий колір Damask: розпечена сталь у горні.
-pub const ACC: Color32 = Color32::from_rgb(0xe8, 0x82, 0x5a);
+pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x12);
+pub const SIDE: Color32 = Color32::from_rgb(0x10, 0x13, 0x1a);
+pub const CARD: Color32 = Color32::from_rgb(0x16, 0x1a, 0x24);
+pub const CARD2: Color32 = Color32::from_rgb(0x1d, 0x22, 0x30);
+pub const CODE_BG: Color32 = Color32::from_rgb(0x09, 0x0c, 0x11);
+pub const USER_BG: Color32 = Color32::from_rgb(0x1c, 0x24, 0x3b);
+pub const LINE: Color32 = Color32::from_rgb(0x27, 0x2e, 0x3f);
+pub const LINE_SOFT: Color32 = Color32::from_rgb(0x1e, 0x24, 0x33);
+pub const TX: Color32 = Color32::from_rgb(0xeb, 0xee, 0xf5);
+pub const DIM: Color32 = Color32::from_rgb(0x93, 0x9c, 0xb2);
+pub const FAINT: Color32 = Color32::from_rgb(0x60, 0x68, 0x7c);
+/// Акцентний колір Damask: Electric Indigo.
+pub const ACC: Color32 = Color32::from_rgb(0x63, 0x66, 0xf1);
+pub const ACC_STROKE: Color32 = Color32::from_rgb(0x8b, 0x8f, 0xf9);
+pub const ACC_SOFT: Color32 = Color32::from_rgb(0x1c, 0x21, 0x40);
 pub const BLUE: Color32 = Color32::from_rgb(0x6e, 0xa8, 0xfe);
 pub const GREEN: Color32 = Color32::from_rgb(0x7f, 0xd8, 0x8f);
 pub const RED: Color32 = Color32::from_rgb(0xf2, 0x70, 0x8a);
@@ -66,8 +68,8 @@ pub fn setup(ctx: &egui::Context) {
         (TextStyle::Monospace, FontId::monospace(12.5)),
     ]
     .into();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.interact_size.y = 26.0;
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating = true;
@@ -86,8 +88,8 @@ pub fn setup(ctx: &egui::Context) {
     v.faint_bg_color = CARD2;
     v.code_bg_color = CODE_BG;
     v.hyperlink_color = BLUE;
-    v.selection.bg_fill = ACC.linear_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0, ACC);
+    v.selection.bg_fill = ACC.linear_multiply(0.32);
+    v.selection.stroke = Stroke::new(1.0, ACC_HI);
     v.window_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 12.0), blur: 40.0, spread: 0.0, color: Color32::from_black_alpha(140) };
     v.popup_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(120) };
     let w = &mut v.widgets;
@@ -109,7 +111,7 @@ pub fn setup(ctx: &egui::Context) {
         st.rounding = Rounding::same(8.0);
         st.expansion = 0.0;
     }
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.interact_size.y = BTN_H;
     ctx.set_style(style);
 }
@@ -130,11 +132,11 @@ pub fn faint(s: impl Into<String>) -> RichText {
     RichText::new(s).color(FAINT).size(11.0)
 }
 
-pub const HOVER: Color32 = Color32::from_rgb(0x23, 0x29, 0x35);
-pub const HOVER2: Color32 = Color32::from_rgb(0x2a, 0x31, 0x3f);
-pub const ACC_HI: Color32 = Color32::from_rgb(0xf0, 0x95, 0x70);
+pub const HOVER: Color32 = Color32::from_rgb(0x22, 0x28, 0x37);
+pub const HOVER2: Color32 = Color32::from_rgb(0x2a, 0x32, 0x45);
+pub const ACC_HI: Color32 = Color32::from_rgb(0x7c, 0x80, 0xf8);
 /// Стандартна висота всіх кнопок — ховер ніколи не змінює розмір.
-pub const BTN_H: f32 = 28.0;
+pub const BTN_H: f32 = 30.0;
 
 /// Єдиний рендер кнопок: фіксована висота, однакові відступи, м'який ховер без обводки.
 #[allow(clippy::too_many_arguments)]
@@ -182,16 +184,82 @@ fn paint_btn_ex(ui: &mut egui::Ui, text: RichText, fallback: Color32, fill: Opti
     resp
 }
 
-/// Акцентна кнопка (надіслати / запустити).
+/// Сучасна акцентна кнопка (Electric Indigo зі світлою верхньою гранню та чіткою обводкою).
 pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    paint_btn(ui, RichText::new(text).family(bold_family()).color(Color32::from_rgb(0x18, 0x12, 0x08)).size(13.0), TX, Some(ACC), ACC_HI, Stroke::NONE, 9.0, 0.0)
+    let fg = Color32::from_rgb(0xfb, 0xfc, 0xff);
+    let galley = egui::WidgetText::from(RichText::new(text).family(bold_family()).color(fg).size(13.0))
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    let h = 32.0;
+    let size = Vec2::new((galley.size().x + 28.0).max(h), h);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let hov = enabled && (resp.hovered() || resp.has_focus());
+        let bg = if !enabled {
+            CARD2
+        } else if hov {
+            ACC_HI
+        } else {
+            ACC
+        };
+        let stroke = if enabled {
+            Stroke::new(1.0, ACC_STROKE)
+        } else {
+            Stroke::new(1.0, LINE)
+        };
+        let p = ui.painter();
+        p.rect(rect, 10.0, bg, stroke);
+        if enabled {
+            // Тонкий верхній блік для об'єму без старого плоского вигляду
+            p.line_segment(
+                [egui::pos2(rect.left() + 8.0, rect.top() + 1.2), egui::pos2(rect.right() - 8.0, rect.top() + 1.2)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, if hov { 75 } else { 50 })),
+            );
+        }
+        let text_pos = rect.center() - galley.size() / 2.0;
+        p.galley(text_pos, galley, if enabled { fg } else { FAINT });
+    }
+    if resp.hovered() && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// Вторинна кнопка-«чип».
 pub fn chip(ui: &mut egui::Ui, text: impl Into<RichText>, active: bool) -> egui::Response {
     let rt: RichText = text.into();
-    let (fill, stroke) = if active { (Color32::from_rgb(0x1a, 0x22, 0x31), Color32::from_rgb(0x2f, 0x3e, 0x5c)) } else { (CARD2, LINE) };
-    paint_btn(ui, rt.size(12.5), if active { TX } else { DIM }, Some(fill), HOVER2, Stroke::new(1.0, stroke), 8.0, 0.0)
+    let (fill, stroke, col) = if active {
+        (ACC_SOFT, Color32::from_rgb(0x4f, 0x56, 0xa8), Color32::from_rgb(0xf0, 0xf2, 0xff))
+    } else {
+        (CARD2, LINE, DIM)
+    };
+    paint_btn(ui, rt.size(12.5), col, Some(fill), HOVER2, Stroke::new(1.0, stroke), 8.0, 0.0)
+}
+
+/// Пігулка клавіатурного скорочення (сучасний keycap badge).
+pub fn kbd_badge(ui: &mut egui::Ui, key: &str) {
+    egui::Frame::none()
+        .fill(CODE_BG)
+        .stroke(Stroke::new(1.0, LINE))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(key).monospace().size(11.5).color(TX));
+        });
+}
+
+/// Згрупована картка для налаштувань та опцій із комфортними відступами.
+pub fn option_card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::none()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE_SOFT))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(16.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            body(ui);
+        });
 }
 
 /// Пігулка-індикатор у топбарі.
@@ -337,12 +405,17 @@ pub fn send_button(ui: &mut egui::Ui, ready: bool) -> egui::Response {
     let c = rect.center();
     let hov = resp.hovered();
     let (fill, fg) = if ready {
-        (if hov { ACC_HI } else { ACC }, Color32::from_rgb(0x1a, 0x10, 0x0a))
+        (if hov { ACC_HI } else { ACC }, Color32::WHITE)
     } else {
         (if hov { HOVER2 } else { CARD2 }, FAINT)
     };
+    if ready {
+        p.circle_filled(c, d / 2.0 + 2.5, ACC.linear_multiply(if hov { 0.30 } else { 0.18 }));
+    }
     p.circle_filled(c, d / 2.0, fill);
-    if !ready {
+    if ready {
+        p.circle_stroke(c, d / 2.0 - 0.5, Stroke::new(1.0, ACC_STROKE));
+    } else {
         p.circle_stroke(c, d / 2.0 - 0.5, Stroke::new(1.0, LINE));
     }
     let st = Stroke::new(2.0, fg);

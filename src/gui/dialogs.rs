@@ -15,33 +15,34 @@ pub fn modal_pub(ctx: &egui::Context, id: &str, title: &str, width: f32, body: i
 /// Модалка із затемненням фону. Повертає true, якщо клікнули поза вікном або ✕.
 fn modal(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut close = false;
+    let w = width.min((ctx.screen_rect().width() - 48.0).max(360.0));
     egui::Area::new(Id::new(id).with("bg")).order(Order::Middle).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
         let r = ctx.screen_rect();
         if ui.allocate_rect(r, Sense::click()).clicked() {
             close = true;
         }
-        ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(150));
+        ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(175));
     });
     egui::Area::new(Id::new(id)).order(Order::Foreground).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         egui::Frame::none()
             .fill(SIDE)
-            .stroke(Stroke::new(1.0, LINE))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(0x2e, 0x36, 0x48)))
             .rounding(16.0)
-            .inner_margin(Margin::same(18.0))
+            .inner_margin(Margin::same(22.0))
             .shadow(ctx.style().visuals.window_shadow)
             .show(ui, |ui| {
-                ui.set_width(width);
+                ui.set_width(w);
                 ui.horizontal(|ui| {
-                    ui.label(bold(title, 15.0));
+                    ui.label(bold(title, 16.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon(ui, "✕", l!("Close (Esc)", "Закрити (Esc)")).clicked() {
                             close = true;
                         }
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.separator();
-                ui.add_space(4.0);
+                ui.add_space(8.0);
                 body(ui);
             });
     });
@@ -80,7 +81,7 @@ pub fn show_all(app: &mut DamaskApp, ctx: &egui::Context) {
         let name = app.cfg.sessions.get(i).map(|s| s.name.clone()).unwrap_or_default();
         let mut close = false;
         let mut yes = false;
-        close |= modal(ctx, "confirm_del", l!("Delete session?", "Видалити сесію?"), 360.0, |ui| {
+        close |= modal(ctx, "confirm_del", l!("Delete session?", "Видалити сесію?"), 440.0, |ui| {
             ui.label(lf!("Session “{name}” and its history will be deleted permanently.", "Сесію «{name}» і її історію буде видалено назавжди."));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -104,7 +105,7 @@ pub fn show_all(app: &mut DamaskApp, ctx: &egui::Context) {
         let n = app.rewind_file_count(i);
         let mut close = false;
         let mut yes = false;
-        close |= modal(ctx, "confirm_rewind", l!("Rewind to this message?", "Відкотити до цього повідомлення?"), 420.0, |ui| {
+        close |= modal(ctx, "confirm_rewind", l!("Rewind to this message?", "Відкотити до цього повідомлення?"), 500.0, |ui| {
             if n > 0 {
                 ui.label(lf!("Files the agent changed after it will be restored to their previous state ({n}).", "Файли, які агент змінив після нього, повернуться до попереднього стану ({n})."));
             } else {
@@ -135,7 +136,7 @@ pub fn show_all(app: &mut DamaskApp, ctx: &egui::Context) {
         let name = app.cfg.backends.get(i).map(|b| b.name.clone()).unwrap_or_default();
         let mut close = false;
         let mut force = false;
-        close |= modal(ctx, "confirm_start", l!("GPU is already busy", "GPU уже зайнятий"), 420.0, |ui| {
+        close |= modal(ctx, "confirm_start", l!("GPU is already busy", "GPU уже зайнятий"), 500.0, |ui| {
             ui.label(lf!("VRAM: {vram}. Another model is probably running — {name} may not fit into 12 GB.", "VRAM: {vram}. Ймовірно, вже працює інша модель — запуск {name} може не влізти в 12 GB."));
             ui.label(dim(l!("Stop the other server in the list below or force start (--force).", "Зупини інший сервер у списку нижче або запусти примусово (--force).")));
             ui.add_space(8.0);
@@ -173,17 +174,19 @@ fn pages() -> [(&'static str, &'static str); 5] {
 
 /// Заголовок розділу і пояснення під ним.
 fn section(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.add_space(10.0);
-    ui.label(bold(title, 13.5));
+    ui.add_space(14.0);
+    ui.label(bold(title, 14.0));
     if !sub.is_empty() {
-        ui.label(faint(sub));
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(dim(sub)).wrap());
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
 /// Рядок «назва ліворуч — контрол праворуч».
 fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
         let r = ui.label(dim(label));
         if !tip.is_empty() {
             r.on_hover_text(tip);
@@ -204,22 +207,36 @@ fn expert(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui::Ui)) {
 
 fn settings(app: &mut DamaskApp, ctx: &egui::Context) {
     let mut close = false;
-    let h = (ctx.screen_rect().height() * 0.78).min(640.0);
-    close |= modal(ctx, "settings", l!("Settings", "Налаштування"), 780.0, |ui| {
+    let h = (ctx.screen_rect().height() - 150.0).clamp(480.0, 760.0);
+    close |= modal(ctx, "settings", l!("Settings", "Налаштування"), 960.0, |ui| {
         ui.horizontal_top(|ui| {
             // навігація
             ui.vertical(|ui| {
-                ui.set_width(180.0);
+                ui.set_width(204.0);
                 ui.set_min_height(h);
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for (i, (ic, name)) in pages().iter().enumerate() {
                     let on = app.ui.settings_page == i;
-                    let r = ui.add(
-                        egui::Button::new(RichText::new(format!("{ic}   {name}")).size(13.0).color(if on { TX } else { DIM }))
-                            .fill(if on { CARD2 } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::NONE)
-                            .rounding(8.0)
-                            .min_size(Vec2::new(180.0, 32.0)),
-                    );
+                    let (rect, r) = ui.allocate_exact_size(Vec2::new(204.0, 36.0), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let p = ui.painter();
+                        if on {
+                            p.rect_filled(rect, 9.0, ACC_SOFT);
+                            let pill = egui::Rect::from_min_size(
+                                egui::pos2(rect.left() + 3.0, rect.center().y - 9.0),
+                                Vec2::new(3.0, 18.0),
+                            );
+                            p.rect_filled(pill, 1.5, ACC);
+                        } else if r.hovered() {
+                            p.rect_filled(rect, 9.0, HOVER);
+                        }
+                        let col = if on { TX } else { DIM };
+                        let g = p.layout_no_wrap(format!("{ic}   {name}"), egui::FontId::proportional(13.5), col);
+                        p.galley(egui::pos2(rect.left() + 14.0, rect.center().y - g.size().y / 2.0), g, col);
+                    }
+                    if r.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     if r.clicked() {
                         app.ui.settings_page = i;
                     }
@@ -228,18 +245,29 @@ fn settings(app: &mut DamaskApp, ctx: &egui::Context) {
                     ui.label(faint(format!("Damask Harness v{}", env!("CARGO_PKG_VERSION"))));
                 });
             });
+            ui.add_space(6.0);
             ui.add(egui::Separator::default().vertical());
+            ui.add_space(6.0);
             ui.vertical(|ui| {
-                egui::ScrollArea::vertical().id_salt(("settings_page", app.ui.settings_page)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_width(ui.available_width() - 8.0);
-                    match app.ui.settings_page {
-                        0 => page_general(app, ui),
-                        1 => page_connection(app, ui),
-                        2 => page_agent(app, ui),
-                        3 => page_models(app, ui),
-                        _ => page_data(app, ui),
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt(("settings_page", app.ui.settings_page))
+                    .min_scrolled_height(h)
+                    .max_height(h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::none()
+                            .inner_margin(Margin { left: 8.0, right: 14.0, top: 2.0, bottom: 12.0 })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                match app.ui.settings_page {
+                                    0 => page_general(app, ui),
+                                    1 => page_connection(app, ui),
+                                    2 => page_agent(app, ui),
+                                    3 => page_models(app, ui),
+                                    _ => page_data(app, ui),
+                                }
+                            });
+                    });
             });
         });
     });
@@ -251,71 +279,105 @@ fn settings(app: &mut DamaskApp, ctx: &egui::Context) {
 
 fn page_general(app: &mut DamaskApp, ui: &mut egui::Ui) {
     section(ui, l!("Access mode", "Режим доступу"), l!("What the agent may do without asking.", "Що агент може робити без питань."));
-    for (p, title, sub) in [
+    let modes = [
         (Permission::Auto, l!("⚡ Auto", "⚡ Авто"), l!("acts on its own: commands, writing and editing files — for autonomous work", "діє сам: команди, запис і редагування файлів — для автономної роботи")),
         (Permission::Ask, l!("🔒 Ask", "🔒 Питати"), l!("asks for permission before bash, write, edit and fetch", "перед bash, write, edit і fetch показує запит на дозвіл")),
-    ] {
-        let on = app.cfg.permission == p;
-        let r = egui::Frame::none().fill(if on { CARD2 } else { CARD }).stroke(Stroke::new(1.0, if on { ACC } else { LINE })).rounding(10.0).inner_margin(Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(bold(title, 13.0));
-            ui.label(faint(sub));
-        });
-        if r.response.interact(Sense::click()).clicked() {
-            app.cfg.permission = p;
-            app.save_cfg();
+    ];
+    ui.columns(2, |cols| {
+        for (col, (p, title, sub)) in cols.iter_mut().zip(modes) {
+            let on = app.cfg.permission == p;
+            let r = egui::Frame::none()
+                .fill(if on { ACC_SOFT } else { CARD })
+                .stroke(if on { Stroke::new(1.5, ACC) } else { Stroke::new(1.0, LINE) })
+                .rounding(12.0)
+                .inner_margin(Margin::same(14.0))
+                .show(col, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(66.0);
+                    ui.horizontal(|ui| {
+                        ui.label(bold(title, 13.5));
+                        if on {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                egui::Frame::none()
+                                    .fill(ACC)
+                                    .rounding(99.0)
+                                    .inner_margin(Margin::symmetric(6.0, 1.0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("✓").size(11.0).color(Color32::WHITE));
+                                    });
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(faint(sub)).wrap());
+                });
+            let resp = r.response.interact(Sense::click());
+            if resp.hovered() {
+                col.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                app.cfg.permission = p;
+                app.save_cfg();
+            }
         }
-        ui.add_space(4.0);
-    }
+    });
     section(ui, l!("Interface", "Інтерфейс"), "");
-    row(ui, "Language · Мова", "", |ui| {
-        for lang in crate::i18n::Lang::ALL.iter().rev() {
-            if chip(ui, lang.native(), crate::i18n::get() == *lang).clicked() && crate::i18n::get() != *lang {
-                crate::i18n::set(*lang);
-                app.cfg.ui.lang = lang.code().into();
-                // сесії зі стандартною назвою — новою мовою
-                for s in app.cfg.sessions.iter_mut() {
-                    if s.name == "New session" || s.name == "Нова сесія" {
-                        s.name = super::new_session_name().into();
-                    }
-                }
-                app.save_cfg();
-            }
-        }
-    });
-    row(ui, l!("Scale", "Масштаб"), l!("Size of the whole interface", "Розмір усього інтерфейсу"), |ui| {
-        for (l, v) in [("130%", 1.3), ("115%", 1.15), ("100%", 1.0), ("90%", 0.9)] {
-            if chip(ui, l, (app.cfg.ui.scale - v).abs() < 0.01).clicked() {
-                app.cfg.ui.scale = v;
-                app.save_cfg();
-            }
-        }
-    });
     let mut changed = false;
-    changed |= ui.checkbox(&mut app.cfg.ui.status_monitor, l!("Show VRAM in the status bar (details on hover)", "Показувати VRAM у рядку стану (деталі — за наведенням)")).changed();
-    changed |= ui.checkbox(&mut app.cfg.ui.auto_panel, l!("Open the “Plan” panel when the agent makes a plan", "Відкривати панель «План», коли агент складає план")).changed();
-    changed |= ui.checkbox(&mut app.cfg.ui.show_thinking, l!("Show the model's thinking (collapsed)", "Показувати хід міркувань моделі (згорнуто)")).changed();
-    changed |= ui.checkbox(&mut app.cfg.ui.show_speed, l!("Show speed (prefill & decode tok/s)", "Показувати швидкість (prefill і decode т/с)")).changed();
+    option_card(ui, |ui| {
+        row(ui, "Language · Мова", "", |ui| {
+            for lang in crate::i18n::Lang::ALL.iter().rev() {
+                if chip(ui, lang.native(), crate::i18n::get() == *lang).clicked() && crate::i18n::get() != *lang {
+                    crate::i18n::set(*lang);
+                    app.cfg.ui.lang = lang.code().into();
+                    // сесії зі стандартною назвою — новою мовою
+                    for s in app.cfg.sessions.iter_mut() {
+                        if s.name == "New session" || s.name == "Нова сесія" {
+                            s.name = super::new_session_name().into();
+                        }
+                    }
+                    app.save_cfg();
+                }
+            }
+        });
+        row(ui, l!("Scale", "Масштаб"), l!("Size of the whole interface", "Розмір усього інтерфейсу"), |ui| {
+            for (l, v) in [("130%", 1.3), ("115%", 1.15), ("100%", 1.0), ("90%", 0.9)] {
+                if chip(ui, l, (app.cfg.ui.scale - v).abs() < 0.01).clicked() {
+                    app.cfg.ui.scale = v;
+                    app.save_cfg();
+                }
+            }
+        });
+        ui.separator();
+        changed |= ui.checkbox(&mut app.cfg.ui.status_monitor, l!("Show VRAM in the status bar (details on hover)", "Показувати VRAM у рядку стану (деталі — за наведенням)")).changed();
+        changed |= ui.checkbox(&mut app.cfg.ui.auto_panel, l!("Open the “Plan” panel when the agent makes a plan", "Відкривати панель «План», коли агент складає план")).changed();
+        changed |= ui.checkbox(&mut app.cfg.ui.show_thinking, l!("Show the model's thinking (collapsed)", "Показувати хід міркувань моделі (згорнуто)")).changed();
+        changed |= ui.checkbox(&mut app.cfg.ui.show_speed, l!("Show speed (prefill & decode tok/s)", "Показувати швидкість (prefill і decode т/с)")).changed();
+    });
     section(ui, l!("Startup", "Запуск"), "");
-    changed |= ui.checkbox(&mut app.cfg.ui.auto_connect, l!("Find and connect a local AI at startup if the current one does not respond", "Шукати й підключати локальний ШІ при старті, якщо поточний не відповідає")).changed();
+    option_card(ui, |ui| {
+        changed |= ui.checkbox(&mut app.cfg.ui.auto_connect, l!("Find and connect a local AI at startup if the current one does not respond", "Шукати й підключати локальний ШІ при старті, якщо поточний не відповідає")).changed();
+    });
     if changed {
         app.save_cfg();
     }
     section(ui, l!("Keyboard shortcuts", "Гарячі клавіші"), "");
-    for (k, d) in [
-        ("Enter", l!("send", "надіслати")),
-        ("Shift+Enter", l!("new line", "новий рядок")),
-        ("Ctrl+Enter", l!("autonomous mode", "автономний режим")),
-        ("Esc", l!("close menu / stop", "закрити меню / зупинити")),
-        ("Ctrl+K", l!("command palette", "командна палітра")),
-        ("Ctrl+F", l!("search in chat", "пошук у чаті")),
-        ("Ctrl+T", l!("new session", "нова сесія")),
-        ("Ctrl+,", l!("settings", "налаштування")),
-    ] {
-        row(ui, d, "", |ui| {
-            ui.label(RichText::new(k).monospace().size(12.0).color(DIM));
-        });
-    }
+    option_card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (k, d) in [
+            ("Enter", l!("send", "надіслати")),
+            ("Shift+Enter", l!("new line", "новий рядок")),
+            ("Ctrl+Enter", l!("autonomous mode", "автономний режим")),
+            ("Esc", l!("close menu / stop", "закрити меню / зупинити")),
+            ("Ctrl+K", l!("command palette", "командна палітра")),
+            ("Ctrl+F", l!("search in chat", "пошук у чаті")),
+            ("Ctrl+T", l!("new session", "нова сесія")),
+            ("Ctrl+,", l!("settings", "налаштування")),
+        ] {
+            row(ui, d, "", |ui| {
+                kbd_badge(ui, k);
+            });
+        }
+    });
 }
 
 fn norm_url(u: &str) -> String {
@@ -367,7 +429,7 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
     }
     let mut picked_preset: Option<ProviderProfile> = None;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
         for p in &presets {
             let active = norm_url(&p.base_url) == cur_url;
             if chip(ui, &p.name, active).on_hover_text(format!("{}\nctx: {}", p.base_url, fmt_tokens(p.ctx_tokens))).clicked() {
@@ -386,7 +448,7 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
         let cur_model = app.active().model.clone();
         let mut pick_model: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
             for m in &curated {
                 let on = *m == cur_model;
                 if chip(ui, m, on).clicked() {
@@ -442,7 +504,7 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
                 .fill(CARD)
                 .stroke(Stroke::new(1.0, if active { ACC } else { LINE_SOFT }))
                 .rounding(9.0)
-                .inner_margin(Margin::symmetric(10.0, 6.0))
+                .inner_margin(Margin::symmetric(14.0, 10.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -461,7 +523,7 @@ fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact
                         });
                     });
                 });
-            ui.add_space(3.0);
+            ui.add_space(5.0);
         }
         if let Some(i) = use_idx {
             let prof = app.cfg.providers[i].clone();
@@ -618,7 +680,7 @@ fn page_agent(app: &mut DamaskApp, ui: &mut egui::Ui) {
     ui.label(faint(l!("Quick presets (click to add)", "Швидкі пресети (клік — додати)")));
     let mut preset_add: Option<McpServer> = None;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
         for (label, desc, srv) in crate::mcp::default_mcp_presets() {
             let exists = app.cfg.mcp_servers.iter().any(|s| s.name == srv.name);
             if chip(ui, format!("+ {label}"), exists).on_hover_text(desc).clicked() {
@@ -689,7 +751,7 @@ fn page_agent(app: &mut DamaskApp, ui: &mut egui::Ui) {
             .fill(CARD)
             .stroke(Stroke::new(1.0, if app.ui.mcp_edit == Some(i) { ACC } else { LINE_SOFT }))
             .rounding(10.0)
-            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .inner_margin(Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -773,7 +835,7 @@ fn page_agent(app: &mut DamaskApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
 
     if let Some(i) = edit_idx {
@@ -958,25 +1020,29 @@ fn page_models(app: &mut DamaskApp, ui: &mut egui::Ui) {
 fn page_data(app: &mut DamaskApp, ui: &mut egui::Ui) {
     let dir = crate::config::data_dir();
     section(ui, l!("Where data is stored", "Де зберігаються дані"), l!("Settings are in config.json, each session is a separate file in sessions/.", "Налаштування — config.json, кожна сесія — окремий файл у sessions/."));
-    ui.label(RichText::new(dir.display().to_string()).monospace().size(12.0).color(TX));
-    ui.horizontal(|ui| {
-        if chip(ui, l!("📂 Open folder", "📂 Відкрити папку"), false).clicked() {
-            super::open_path(&dir);
-        }
-        if chip(ui, l!("🌍 Global skills", "🌍 Глобальні скіли"), false).clicked() {
-            let d = crate::project::global_skills_dir();
-            let _ = std::fs::create_dir_all(&d);
-            super::open_path(&d);
-        }
+    option_card(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(dir.display().to_string()).monospace().size(12.0).color(TX)).wrap());
+        ui.horizontal(|ui| {
+            if chip(ui, l!("📂 Open folder", "📂 Відкрити папку"), false).clicked() {
+                super::open_path(&dir);
+            }
+            if chip(ui, l!("🌍 Global skills", "🌍 Глобальні скіли"), false).clicked() {
+                let d = crate::project::global_skills_dir();
+                let _ = std::fs::create_dir_all(&d);
+                super::open_path(&d);
+            }
+        });
     });
     section(ui, l!("Current session", "Поточна сесія"), "");
-    ui.horizontal(|ui| {
-        if chip(ui, l!("⬇ Export to Markdown", "⬇ Експорт у Markdown"), false).clicked() {
-            app.export();
-        }
-        if chip(ui, l!("⌫ Clear history", "⌫ Очистити історію"), false).clicked() {
-            app.clear_session();
-        }
+    option_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            if chip(ui, l!("⬇ Export to Markdown", "⬇ Експорт у Markdown"), false).clicked() {
+                app.export();
+            }
+            if chip(ui, l!("⌫ Clear history", "⌫ Очистити історію"), false).clicked() {
+                app.clear_session();
+            }
+        });
     });
     ui.add_space(10.0);
     ui.label(faint(l!("The MK_HARNESS_HOME variable overrides the data folder (handy for portable mode).", "Змінна MK_HARNESS_HOME перевизначає папку даних (зручно для портативного режиму).")));
@@ -997,7 +1063,7 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
     if just_opened {
         app.discover(false);
     }
-    close |= modal(ctx, "connect", l!("Connect to AI", "Підключення до ШІ"), 580.0, |ui| {
+    close |= modal(ctx, "connect", l!("Connect to AI", "Підключення до ШІ"), 740.0, |ui| {
         ui.horizontal(|ui| {
             ui.label(faint(if app.scanning { l!("Searching this PC…", "Шукаю на цьому ПК…") } else { l!("Found on this PC", "Знайдено на цьому ПК") }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1008,73 +1074,81 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
                 }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         let cur_base = app.cfg.api.base_url.trim_end_matches('/').replace("://localhost", "://127.0.0.1");
         let cur_model = app.active().model.clone();
-        egui::ScrollArea::vertical().id_salt("connect_scroll").max_height(ctx.screen_rect().height() * 0.65).show(ui, |ui| {
-            for (fi, f) in app.found.iter().enumerate() {
-                let here = f.base == cur_base;
-                egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, if here { GREEN.linear_multiply(0.6) } else { LINE })).rounding(12.0).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        led(ui, true);
-                        ui.label(bold(&f.name, 13.5));
-                        ui.label(faint(f.base.trim_start_matches("http://127.0.0.1")));
+        let h = (ctx.screen_rect().height() - 190.0).clamp(380.0, 680.0);
+        egui::ScrollArea::vertical()
+            .id_salt("connect_scroll")
+            .min_scrolled_height(h)
+            .max_height(h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width() - 12.0);
+                for (fi, f) in app.found.iter().enumerate() {
+                    let here = f.base == cur_base;
+                    egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, if here { GREEN.linear_multiply(0.6) } else { LINE })).rounding(12.0).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            led(ui, true);
+                            ui.label(bold(&f.name, 13.5));
+                            ui.label(faint(f.base.trim_start_matches("http://127.0.0.1")));
+                        });
+                        if f.models.is_empty() {
+                            ui.label(faint(l!("the server is running but did not return a model list", "сервер працює, але не віддав список моделей")));
+                            if chip(ui, l!("Connect", "Підключити"), false).clicked() {
+                                pick = Some((fi, String::new()));
+                            }
+                        }
+                        for m in f.models.iter().take(12) {
+                            let on = here && *m == cur_model;
+                            let r = ui.add(
+                                egui::Button::new(RichText::new(format!("{}  {}", if on { "✓" } else { " " }, m)).size(12.5).color(if on { GREEN } else { TX }))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(7.0)
+                                    .min_size(Vec2::new(ui.available_width(), 26.0)),
+                            );
+                            if r.on_hover_text(l!("Click to connect to this model", "Клік — підключитися до цієї моделі")).clicked() {
+                                pick = Some((fi, m.clone()));
+                            }
+                        }
+                        if f.models.len() > 12 {
+                            ui.label(faint(lf!("… and {} more", "… і ще {}", f.models.len() - 12)));
+                        }
                     });
-                    if f.models.is_empty() {
-                        ui.label(faint(l!("the server is running but did not return a model list", "сервер працює, але не віддав список моделей")));
-                        if chip(ui, l!("Connect", "Підключити"), false).clicked() {
-                            pick = Some((fi, String::new()));
-                        }
-                    }
-                    for m in f.models.iter().take(12) {
-                        let on = here && *m == cur_model;
-                        let r = ui.add(
-                            egui::Button::new(RichText::new(format!("{}  {}", if on { "✓" } else { " " }, m)).size(12.5).color(if on { GREEN } else { TX }))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .rounding(7.0)
-                                .min_size(Vec2::new(ui.available_width(), 26.0)),
-                        );
-                        if r.on_hover_text(l!("Click to connect to this model", "Клік — підключитися до цієї моделі")).clicked() {
-                            pick = Some((fi, m.clone()));
-                        }
-                    }
-                    if f.models.len() > 12 {
-                        ui.label(faint(lf!("… and {} more", "… і ще {}", f.models.len() - 12)));
-                    }
-                });
-                ui.add_space(6.0);
-            }
-            if app.found.is_empty() && !app.scanning {
-                egui::Frame::none().fill(CARD).rounding(12.0).inner_margin(Margin::same(14.0)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(bold(l!("Nothing found", "Нічого не знайдено"), 13.5));
-                    ui.label(faint(l!("No local server is responding. Start a model or pick a cloud provider preset below.", "Жоден локальний сервер не відповідає. Запусти модель або вибери хмарний пресет нижче.")));
                     ui.add_space(6.0);
-                    if primary(ui, l!("▶ Start a local model", "▶ Запустити локальну модель")).clicked() {
-                        app.cfg.show_right = true;
-                        app.ui.tab = Tab::System;
+                }
+                if app.found.is_empty() && !app.scanning {
+                    egui::Frame::none().fill(CARD).rounding(12.0).inner_margin(Margin::same(16.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(bold(l!("Nothing found", "Нічого не знайдено"), 13.5));
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(faint(l!("No local server is responding. Start a model or pick a cloud provider preset below.", "Жоден локальний сервер не відповідає. Запусти модель або вибери хмарний пресет нижче."))).wrap());
+                        ui.add_space(8.0);
+                        if primary(ui, l!("▶ Start a local model", "▶ Запустити локальну модель")).clicked() {
+                            app.cfg.show_right = true;
+                            app.ui.tab = Tab::System;
+                            app.ui.connect = false;
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                provider_presets_and_profiles(app, ui, true);
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(RichText::new(l!("Enter address / key manually", "Ввести адресу / ключ вручну")).size(12.0).color(DIM)).id_salt("manual_conn").show(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut app.cfg.api.base_url).desired_width(f32::INFINITY).hint_text("http://127.0.0.1:8080/v1"));
+                    ui.add(egui::TextEdit::singleline(&mut app.cfg.api.api_key).password(true).desired_width(f32::INFINITY).hint_text(l!("API key (if required)", "API-ключ (якщо потрібен)")));
+                    ui.add(egui::TextEdit::singleline(&mut app.active_mut().model).desired_width(f32::INFINITY).hint_text(l!("Model name", "Назва моделі")));
+                    if chip(ui, l!("Connect", "Підключити"), false).clicked() {
+                        app.save_cfg();
+                        app.fetch_models();
                         app.ui.connect = false;
                     }
                 });
-            }
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-            provider_presets_and_profiles(app, ui, true);
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(RichText::new(l!("Enter address / key manually", "Ввести адресу / ключ вручну")).size(12.0).color(DIM)).id_salt("manual_conn").show(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut app.cfg.api.base_url).desired_width(f32::INFINITY).hint_text("http://127.0.0.1:8080/v1"));
-                ui.add(egui::TextEdit::singleline(&mut app.cfg.api.api_key).password(true).desired_width(f32::INFINITY).hint_text(l!("API key (if required)", "API-ключ (якщо потрібен)")));
-                ui.add(egui::TextEdit::singleline(&mut app.active_mut().model).desired_width(f32::INFINITY).hint_text(l!("Model name", "Назва моделі")));
-                if chip(ui, l!("Connect", "Підключити"), false).clicked() {
-                    app.save_cfg();
-                    app.fetch_models();
-                    app.ui.connect = false;
-                }
             });
-        });
     });
     if let Some((fi, m)) = pick {
         app.connect_to(fi, if m.is_empty() { None } else { Some(m) });
@@ -1086,9 +1160,10 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
 }
 
 fn complex(app: &mut DamaskApp, ctx: &egui::Context) {
-    let close = modal(ctx, "complex", l!("Autonomous work", "Автономна робота"), 560.0, |ui| {
-        ui.label(dim(l!("Turn on “⟳ Autonomous” in the input box and describe the task — the agent will go through the stages below on its own.", "Увімкни «⟳ Автономно» в полі вводу і опиши задачу — агент пройде етапи нижче сам.")));
-        ui.add_space(8.0);
+    let close = modal(ctx, "complex", l!("Autonomous work", "Автономна робота"), 680.0, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.add(egui::Label::new(dim(l!("Turn on “⟳ Autonomous” in the input box and describe the task — the agent will go through the stages below on its own.", "Увімкни «⟳ Автономно» в полі вводу і опиши задачу — агент пройде етапи нижче сам."))).wrap());
+        ui.add_space(6.0);
         ui.checkbox(&mut app.ui.plan_first, l!("Plan first — I will review it and press “Run plan”", "Спершу лише план — я перевірю і натисну «Виконати за планом»"));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1171,7 +1246,7 @@ fn ask(app: &mut DamaskApp, ctx: &egui::Context) {
     if enter {
         answer = Some(Approval::Yes);
     }
-    let closed = modal(ctx, "ask", l!("🔒 The agent asks for permission", "🔒 Агент просить дозволу"), 520.0, |ui| {
+    let closed = modal(ctx, "ask", l!("🔒 The agent asks for permission", "🔒 Агент просить дозволу"), 640.0, |ui| {
         ui.label(lf!("Run tool “{tool}”:", "Виконати тул «{tool}»:"));
         egui::Frame::none().fill(CODE_BG).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1257,7 +1332,8 @@ fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
     }
     app.ui.palette_sel = app.ui.palette_sel.min(filtered.len().saturating_sub(1));
     let mut chosen: Option<usize> = if enter { filtered.get(app.ui.palette_sel).copied() } else { None };
-    let close = modal(ctx, "palette", l!("Command palette", "Командна палітра"), 520.0, |ui| {
+    let sh = (ctx.screen_rect().height() * 0.54).clamp(300.0, 460.0);
+    let close = modal(ctx, "palette", l!("Command palette", "Командна палітра"), 640.0, |ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut app.ui.palette_q).hint_text(l!("Search sessions and actions…", "Пошук сесій і дій…")).desired_width(f32::INFINITY));
         r.request_focus();
         if r.changed() {
@@ -1268,34 +1344,46 @@ fn palette(app: &mut DamaskApp, ctx: &egui::Context) {
             ui.add_space(6.0);
             ui.label(faint(l!("Nothing found", "Нічого не знайдено")));
         }
-        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-            for (k, &idx) in filtered.iter().enumerate() {
-                let (t, h, _) = &items[idx];
-                let on = k == app.ui.palette_sel;
-                // компактний рядок 32px: текст ліворуч, підказка праворуч
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
-                if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
-                    app.ui.palette_sel = k;
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(sh.min(340.0))
+            .max_height(sh)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (k, &idx) in filtered.iter().enumerate() {
+                    let (t, h, _) = &items[idx];
+                    let on = k == app.ui.palette_sel;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+                    if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                        app.ui.palette_sel = k;
+                    }
+                    let p = ui.painter();
+                    if on {
+                        p.rect_filled(rect, 8.0, CARD2);
+                    }
+                    let tg = p.layout_no_wrap(short(t, 64), egui::FontId::proportional(13.5), if on { TX } else { DIM });
+                    p.galley(egui::pos2(rect.left() + 12.0, rect.center().y - tg.size().y / 2.0), tg, TX);
+                    if !h.is_empty() {
+                        let hg = p.layout_no_wrap(h.clone(), egui::FontId::proportional(11.0), DIM);
+                        let pad = Vec2::new(8.0, 3.0);
+                        let badge_size = hg.size() + pad * 2.0;
+                        let badge_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.right() - 10.0 - badge_size.x, rect.center().y - badge_size.y / 2.0),
+                            badge_size,
+                        );
+                        p.rect(badge_rect, 5.0, CODE_BG, Stroke::new(1.0, LINE_SOFT));
+                        p.galley(badge_rect.min + pad, hg, DIM);
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if on && (down || up) {
+                        resp.scroll_to_me(None);
+                    }
+                    if resp.clicked() {
+                        chosen = Some(idx);
+                    }
                 }
-                let p = ui.painter();
-                if on {
-                    p.rect_filled(rect, 8.0, CARD2);
-                }
-                let tg = p.layout_no_wrap(short(t, 60), egui::FontId::proportional(13.0), if on { TX } else { DIM });
-                p.galley(egui::pos2(rect.left() + 12.0, rect.center().y - tg.size().y / 2.0), tg, TX);
-                let hg = p.layout_no_wrap(h.clone(), egui::FontId::proportional(11.5), FAINT);
-                p.galley(egui::pos2(rect.right() - 12.0 - hg.size().x, rect.center().y - hg.size().y / 2.0), hg, FAINT);
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if on && (down || up) {
-                    resp.scroll_to_me(None);
-                }
-                if resp.clicked() {
-                    chosen = Some(idx);
-                }
-            }
-        });
+            });
     });
     if let Some(idx) = chosen {
         app.ui.palette = false;
@@ -1356,109 +1444,118 @@ fn context_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
     let mut do_mask = false;
     let busy = app.is_running();
 
-    let close = modal(ctx, "context_inspector", l!("Context Window Inspector", "Інспектор вікна контексту"), 580.0, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(bold(
-                format!("{} / {} ({:.1}%)", fmt_tokens(bd.total_used), fmt_tokens(bd.ctx_limit), pct),
-                14.0,
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(faint(lf!("free: {}", "вільно: {}", fmt_tokens(bd.free))));
-            });
-        });
-        ui.add_space(6.0);
-
-        // Сегментований горизонтальний бар + вертикальна лінія порогу 75%
-        let bar_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 22.0), Sense::hover());
-        let bar_rect = egui::Rect::from_min_size(rect.min, Vec2::new(bar_w, 14.0));
-        let p = ui.painter();
-        p.rect_filled(bar_rect, 5.0, col_free);
-        let mut cursor_x = bar_rect.left();
-        for (_, tok, col) in &segments {
-            if *tok == 0 {
-                continue;
-            }
-            let w = (bar_rect.width() * (*tok as f32 / limit)).min(bar_rect.right() - cursor_x);
-            if w > 0.5 {
-                let seg = egui::Rect::from_min_size(egui::pos2(cursor_x, bar_rect.top()), Vec2::new(w, bar_rect.height()));
-                p.rect_filled(seg, 2.0, *col);
-                cursor_x += w;
-            }
-        }
-        // 75% auto-compact threshold line
-        let thresh_x = bar_rect.left() + bar_rect.width() * 0.75;
-        p.line_segment(
-            [egui::pos2(thresh_x, bar_rect.top() - 2.0), egui::pos2(thresh_x, bar_rect.bottom() + 2.0)],
-            Stroke::new(1.5, YELLOW),
-        );
-        p.text(
-            egui::pos2(thresh_x, bar_rect.bottom() + 3.0),
-            Align2::CENTER_TOP,
-            "75%",
-            egui::FontId::proportional(10.0),
-            YELLOW,
-        );
-
-        ui.add_space(10.0);
-        // Таблиця категорій
-        egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            for (label, tok, col) in &segments {
-                let p_cat = (*tok as f32 / limit) * 100.0;
+    let ctx_h = (ctx.screen_rect().height() - 170.0).clamp(360.0, 680.0);
+    let close = modal(ctx, "context_inspector", l!("Context Window Inspector", "Інспектор вікна контексту"), 700.0, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("ctx_insp_scroll")
+            .min_scrolled_height(ctx_h)
+            .max_height(ctx_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width() - 10.0);
                 ui.horizontal(|ui| {
-                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter().circle_filled(dr.center(), 4.0, *col);
-                    ui.label(RichText::new(*label).size(12.5).color(if *tok > 0 { TX } else { FAINT }));
+                    ui.label(bold(
+                        format!("{} / {} ({:.1}%)", fmt_tokens(bd.total_used), fmt_tokens(bd.ctx_limit), pct),
+                        14.0,
+                    ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(faint(format!("{p_cat:4.1}%")));
-                        ui.label(RichText::new(fmt_tokens(*tok)).monospace().size(12.0).color(if *tok > 0 { DIM } else { FAINT }));
+                        ui.label(faint(lf!("free: {}", "вільно: {}", fmt_tokens(bd.free))));
                     });
                 });
-            }
-            ui.separator();
-            let p_free = (bd.free as f32 / limit) * 100.0;
-            ui.horizontal(|ui| {
-                let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().circle_filled(dr.center(), 4.0, col_free);
-                ui.label(RichText::new(l!("Free", "Вільно")).size(12.5).color(DIM));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(faint(format!("{p_free:4.1}%")));
-                    ui.label(RichText::new(fmt_tokens(bd.free)).monospace().size(12.0).color(GREEN));
-                });
-            });
-        });
+                ui.add_space(6.0);
 
-        // Топ-5 найважчих елементів
-        if !bd.top_items.is_empty() {
-            ui.add_space(8.0);
-            ui.label(bold(l!("Top-5 heaviest items", "Топ-5 найважчих елементів"), 12.5));
-            ui.add_space(3.0);
-            egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                for item in &bd.top_items {
+                // Сегментований горизонтальний бар + вертикальна лінія порогу 75%
+                let bar_w = ui.available_width();
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 22.0), Sense::hover());
+                let bar_rect = egui::Rect::from_min_size(rect.min, Vec2::new(bar_w, 14.0));
+                let p = ui.painter();
+                p.rect_filled(bar_rect, 5.0, col_free);
+                let mut cursor_x = bar_rect.left();
+                for (_, tok, col) in &segments {
+                    if *tok == 0 {
+                        continue;
+                    }
+                    let w = (bar_rect.width() * (*tok as f32 / limit)).min(bar_rect.right() - cursor_x);
+                    if w > 0.5 {
+                        let seg = egui::Rect::from_min_size(egui::pos2(cursor_x, bar_rect.top()), Vec2::new(w, bar_rect.height()));
+                        p.rect_filled(seg, 2.0, *col);
+                        cursor_x += w;
+                    }
+                }
+                // 75% auto-compact threshold line
+                let thresh_x = bar_rect.left() + bar_rect.width() * 0.75;
+                p.line_segment(
+                    [egui::pos2(thresh_x, bar_rect.top() - 2.0), egui::pos2(thresh_x, bar_rect.bottom() + 2.0)],
+                    Stroke::new(1.5, YELLOW),
+                );
+                p.text(
+                    egui::pos2(thresh_x, bar_rect.bottom() + 3.0),
+                    Align2::CENTER_TOP,
+                    "75%",
+                    egui::FontId::proportional(10.0),
+                    YELLOW,
+                );
+
+                ui.add_space(10.0);
+                // Таблиця категорій
+                egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::same(12.0)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (label, tok, col) in &segments {
+                        let p_cat = (*tok as f32 / limit) * 100.0;
+                        ui.horizontal(|ui| {
+                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 4.0, *col);
+                            ui.label(RichText::new(*label).size(12.5).color(if *tok > 0 { TX } else { FAINT }));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(faint(format!("{p_cat:4.1}%")));
+                                ui.label(RichText::new(fmt_tokens(*tok)).monospace().size(12.0).color(if *tok > 0 { DIM } else { FAINT }));
+                            });
+                        });
+                    }
+                    ui.separator();
+                    let p_free = (bd.free as f32 / limit) * 100.0;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(item.category).monospace().size(10.5).color(BLUE));
-                        ui.label(RichText::new(short(&item.label, 52)).size(12.0).color(TX));
+                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 4.0, col_free);
+                        ui.label(RichText::new(l!("Free", "Вільно")).size(12.5).color(DIM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(fmt_tokens(item.tokens)).monospace().size(11.5).color(DIM));
+                            ui.label(faint(format!("{p_free:4.1}%")));
+                            ui.label(RichText::new(fmt_tokens(bd.free)).monospace().size(12.0).color(GREEN));
                         });
                     });
-                }
-            });
-        }
+                });
 
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                if primary(ui, l!("⚡ Compact (/compact)", "⚡ Стиснути (/compact)")).clicked() {
-                    do_compact = true;
+                // Топ-5 найважчих елементів
+                if !bd.top_items.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(bold(l!("Top-5 heaviest items", "Топ-5 найважчих елементів"), 12.5));
+                    ui.add_space(3.0);
+                    egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::same(12.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for item in &bd.top_items {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(item.category).monospace().size(10.5).color(BLUE));
+                                ui.label(RichText::new(short(&item.label, 52)).size(12.0).color(TX));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(fmt_tokens(item.tokens)).monospace().size(11.5).color(DIM));
+                                });
+                            });
+                        }
+                    });
                 }
-                if chip(ui, l!("🧹 Mask old tool outputs", "🧹 Замаскувати старі виводи тулів"), false).clicked() {
-                    do_mask = true;
-                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if primary(ui, l!("⚡ Compact (/compact)", "⚡ Стиснути (/compact)")).clicked() {
+                            do_compact = true;
+                        }
+                        if chip(ui, l!("🧹 Mask old tool outputs", "🧹 Замаскувати старі виводи тулів"), false).clicked() {
+                            do_mask = true;
+                        }
+                    });
+                });
             });
-        });
     });
 
     if do_mask {
@@ -1476,8 +1573,8 @@ fn context_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
 
 fn diff_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
     let Some((title, diff)) = app.ui.diff_modal.clone() else { return };
-    let width = (ctx.screen_rect().width() - 48.0).clamp(320.0, 860.0);
-    let max_h = (ctx.screen_rect().height() * 0.72).min(560.0);
+    let width = (ctx.screen_rect().width() - 48.0).clamp(480.0, 1040.0);
+    let max_h = (ctx.screen_rect().height() - 170.0).clamp(420.0, 740.0);
     let mut copied = false;
     let close = modal(ctx, "diff_inspector", &title, width, |ui| {
         if diff.trim().is_empty() {
@@ -1490,10 +1587,11 @@ fn diff_inspector(app: &mut DamaskApp, ctx: &egui::Context) {
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("diff_inspector_scroll")
+                .min_scrolled_height(max_h)
                 .max_height(max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width() - 6.0);
+                    ui.set_width(ui.available_width() - 8.0);
                     super::markdown::render(ui, &format!("```diff\n{diff}\n```"), 9_887_123);
                 });
             ui.add_space(8.0);

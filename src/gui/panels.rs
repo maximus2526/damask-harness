@@ -280,7 +280,7 @@ fn group_label(g: usize) -> &'static str {
 pub fn sidebar(app: &mut DamaskApp, ctx: &egui::Context) {
     egui::SidePanel::left("side")
         .resizable(false)
-        .exact_width(252.0)
+        .exact_width(264.0)
         .frame(egui::Frame::none().fill(SIDE).stroke(Stroke::new(1.0, LINE_SOFT)))
         .show(ctx, |ui| {
             egui::Frame::none().inner_margin(Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 6.0 }).show(ui, |ui| {
@@ -1015,7 +1015,7 @@ fn plan_tab(app: &mut DamaskApp, ui: &mut egui::Ui) {
                     p.rect_filled(br, 7.0, HOVER);
                 }
                 let c = br.center();
-                let col = if ready { Color32::from_rgb(0x1a, 0x10, 0x0a) } else { FAINT };
+                let col = if ready { Color32::WHITE } else { FAINT };
                 p.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], Stroke::new(1.8, col));
                 p.line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], Stroke::new(1.8, col));
                 if resp.on_hover_text(l!("Add step (Enter)", "Додати крок (Enter)")).clicked() {
