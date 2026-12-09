@@ -538,128 +538,261 @@ fn curated_models_for_current(app: &DamaskApp) -> Vec<String> {
     Vec::new()
 }
 
-/// Секція пресетів провайдерів + швидкого вибору моделей + збережених профілів.
-fn provider_presets_and_profiles(app: &mut DamaskApp, ui: &mut egui::Ui, compact_mode: bool) {
-    let presets = crate::config::default_provider_presets();
-    let cur_url = norm_url(&app.cfg.api.base_url);
-    if !compact_mode {
-        section(ui, l!("Provider presets", "Пресети провайдерів"), l!("1-click fill for popular cloud and local OpenAI-compatible APIs.", "Швидке заповнення для популярних хмарних і локальних OpenAI-сумісних API."));
-    } else {
-        ui.label(faint(l!("Cloud & local provider presets", "Пресети хмарних і локальних провайдерів")));
-        ui.add_space(2.0);
-    }
-    let mut picked_preset: Option<ProviderProfile> = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
-        for p in &presets {
-            let active = norm_url(&p.base_url) == cur_url;
-            if chip(ui, &p.name, active).on_hover_text(format!("{}\nctx: {}", p.base_url, fmt_tokens(p.ctx_tokens))).clicked() {
-                picked_preset = Some(p.clone());
-            }
+/// Об'єднати живі та рекомендовані моделі без дублікатів і відфільтрувати за пошуковим запитом.
+fn collect_connect_models(live: &[String], curated: &[String], query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for m in live.iter().chain(curated.iter()) {
+        let trimmed = m.trim();
+        if trimmed.is_empty() || out.iter().any(|x| x == trimmed) {
+            continue;
         }
-    });
-    if let Some(p) = picked_preset {
-        apply_provider_profile(app, &p, false);
+        if q.is_empty() || trimmed.to_lowercase().contains(&q) {
+            out.push(trimmed.to_string());
+        }
     }
+    out
+}
 
+/// Знайти вже збережений API-ключ для того ж базового URL.
+fn find_saved_key_for_url(app: &DamaskApp, url: &str) -> String {
+    let target = norm_url(url);
+    if target.is_empty() {
+        return String::new();
+    }
+    if norm_url(&app.cfg.api.base_url) == target && !app.cfg.api.api_key.trim().is_empty() {
+        return app.cfg.api.api_key.clone();
+    }
+    for p in &app.cfg.providers {
+        if norm_url(&p.base_url) == target && !p.api_key.trim().is_empty() {
+            return p.api_key.clone();
+        }
+    }
+    String::new()
+}
+
+/// Заповнити чернетку модалки «Підключення до ШІ» з поточного активного стану.
+fn sync_connect_draft_from_active(app: &mut DamaskApp) {
     let curated = curated_models_for_current(app);
-    if !curated.is_empty() {
-        ui.add_space(6.0);
-        ui.label(faint(l!("Quick-pick models", "Швидкий вибір моделі")));
-        let cur_model = app.active().model.clone();
-        let mut pick_model: Option<String> = None;
+    app.ui.connect_draft = ProviderProfile {
+        name: current_provider_display_name(app),
+        base_url: app.cfg.api.base_url.clone(),
+        api_key: app.cfg.api.api_key.clone(),
+        model: app.active().model.clone(),
+        ctx_tokens: if app.cfg.api.ctx_tokens > 0 { app.cfg.api.ctx_tokens } else { 131072 },
+        curated_models: curated,
+    };
+}
+
+/// Підставити пресет у чернетку підключення без перезапису активної сесії.
+fn load_preset_into_connect_draft(app: &mut DamaskApp, p: &ProviderProfile) {
+    let saved_key = find_saved_key_for_url(app, &p.base_url);
+    let same_url = norm_url(&app.ui.connect_draft.base_url) == norm_url(&p.base_url);
+    let kept_model = if !p.model.trim().is_empty() {
+        p.model.clone()
+    } else if same_url && !app.ui.connect_draft.model.trim().is_empty() {
+        app.ui.connect_draft.model.clone()
+    } else {
+        p.curated_models.first().cloned().unwrap_or_default()
+    };
+    app.ui.connect_draft = ProviderProfile {
+        name: p.name.clone(),
+        base_url: p.base_url.clone(),
+        api_key: if !saved_key.is_empty() {
+            saved_key
+        } else if same_url {
+            app.ui.connect_draft.api_key.clone()
+        } else {
+            String::new()
+        },
+        model: kept_model,
+        ctx_tokens: if p.ctx_tokens > 0 { p.ctx_tokens } else { 131072 },
+        curated_models: p.curated_models.clone(),
+    };
+}
+
+/// Вивести компактну 2-колонкову сітку моделей поточного підключення; повертає обрану модель.
+fn model_picker_grid(ui: &mut egui::Ui, models: &[String], cur_model: &str) -> Option<String> {
+    let mut picked: Option<String> = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        for chunk in models.chunks(2) {
+            ui.columns(2, |cols| {
+                for (col_idx, m) in chunk.iter().enumerate() {
+                    let ui = &mut cols[col_idx];
+                    let active = m == cur_model;
+                    let w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let p = ui.painter();
+                        let fill = if active {
+                            ACC_SOFT
+                        } else if resp.hovered() {
+                            HOVER
+                        } else {
+                            CARD
+                        };
+                        let stroke = if active { Stroke::new(1.0, ACC) } else { Stroke::new(1.0, LINE_SOFT) };
+                        p.rect(rect, 8.0, fill, stroke);
+                        if active {
+                            let cg = p.layout_no_wrap("✓".into(), egui::FontId::proportional(12.0), GREEN);
+                            p.galley(egui::pos2(rect.right() - 10.0 - cg.size().x, rect.center().y - cg.size().y * 0.5), cg, GREEN);
+                        }
+                        let max_lbl_w = (rect.width() - if active { 34.0 } else { 20.0 }).max(20.0);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(max_lbl_w);
+                        job.append(
+                            m,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::monospace(12.0),
+                                color: if active { TX } else { DIM },
+                                ..Default::default()
+                            },
+                        );
+                        let mg = p.layout_job(job);
+                        p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - mg.size().y * 0.5), mg, TX);
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.on_hover_text(m).clicked() {
+                        picked = Some(m.clone());
+                    }
+                }
+            });
+        }
+    });
+    picked
+}
+
+/// Спільна форма налаштування чернетки підключення (для «Хмарні API» та «Вручну»). Повертає true якщо потрібно закрити модалку.
+fn connect_draft_form(app: &mut DamaskApp, ui: &mut egui::Ui, cloud_mode: bool, id_salt: &str) -> bool {
+    let mut should_close = false;
+    let mut do_connect = false;
+    let mut do_save_and_connect = false;
+
+    option_card(ui, |ui| {
+        let field_w = (ui.available_width() - 122.0).max(200.0);
+        egui::Grid::new(id_salt).num_columns(2).spacing(Vec2::new(12.0, 8.0)).show(ui, |ui| {
+            ui.label(dim("Base URL"));
+            styled_input(ui, &mut app.ui.connect_draft.base_url, "https://api.openai.com/v1", field_w, false);
+            ui.end_row();
+
+            ui.label(dim(if cloud_mode { l!("API key", "API-ключ") } else { l!("API key (optional)", "API-ключ (опц.)") }));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                styled_input(
+                    ui,
+                    &mut app.ui.connect_draft.api_key,
+                    if cloud_mode { l!("sk-...", "sk-...") } else { l!("empty for local servers", "порожньо для локальних") },
+                    (field_w - 30.0).max(140.0),
+                    !app.ui.connect_show_key,
+                );
+                let eye = if app.ui.connect_show_key { "🙈" } else { "👁" };
+                let tip = if app.ui.connect_show_key { l!("Hide key", "Сховати ключ") } else { l!("Show key", "Показати ключ") };
+                if icon(ui, eye, tip).clicked() {
+                    app.ui.connect_show_key = !app.ui.connect_show_key;
+                }
+            });
+            ui.end_row();
+
+            ui.label(dim(l!("Model", "Модель")));
+            styled_input(ui, &mut app.ui.connect_draft.model, l!("model id (e.g. gpt-4.1)", "назва моделі (напр. gpt-4.1)"), field_w, false);
+            ui.end_row();
+        });
+
+        if !app.ui.connect_draft.curated_models.is_empty() {
+            ui.add_space(4.0);
+            ui.label(faint(l!("Recommended models", "Рекомендовані моделі")));
+            let mut pick_m: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for m in &app.ui.connect_draft.curated_models {
+                    let on = app.ui.connect_draft.model.trim() == m.as_str();
+                    if chip(ui, m, on).clicked() {
+                        pick_m = Some(m.clone());
+                    }
+                }
+            });
+            if let Some(m) = pick_m {
+                app.ui.connect_draft.model = m;
+            }
+        }
+
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
-            for m in &curated {
-                let on = *m == cur_model;
-                if chip(ui, m, on).clicked() {
-                    pick_model = Some(m.clone());
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.label(dim(l!("Context window", "Вікно контексту")));
+            for tok in [16_384u32, 32_768, 65_536, 131_072, 262_144] {
+                let on = app.ui.connect_draft.ctx_tokens == tok;
+                if chip(ui, fmt_tokens(tok), on).clicked() {
+                    app.ui.connect_draft.ctx_tokens = tok;
                 }
             }
         });
-        if let Some(m) = pick_model {
-            app.active_mut().model = m.clone();
-            app.save_cfg();
-            app.toast(lf!("Model: {m}", "Модель: {m}"));
-        }
-    }
 
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(bold(l!("Saved profiles", "Збережені профілі"), 12.5));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if chip(ui, l!("⚙ Manage providers…", "⚙ Керувати…"), false).clicked() {
-                app.ui.connect = false;
-                app.ui.settings = true;
-                app.ui.settings_page = 1;
-            }
-            if chip(ui, l!("+ Save current as profile", "+ Зберегти поточний як профіль"), false).clicked() {
-                let name = if !app.ui.profile_name.trim().is_empty() {
-                    app.ui.profile_name.trim().to_string()
-                } else {
-                    current_provider_display_name(app)
-                };
-                let prof = ProviderProfile {
-                    name: name.clone(),
-                    base_url: app.cfg.api.base_url.clone(),
-                    api_key: app.cfg.api.api_key.clone(),
-                    model: app.active().model.clone(),
-                    ctx_tokens: app.cfg.api.ctx_tokens,
-                    curated_models: curated_models_for_current(app),
-                };
-                if let Some(existing) = app.cfg.providers.iter_mut().find(|x| x.name == name) {
-                    *existing = prof;
-                } else {
-                    app.cfg.providers.push(prof);
-                }
-                app.ui.profile_name.clear();
-                app.save_cfg();
-                app.toast(lf!("Profile saved: {name}", "Профіль збережено: {name}"));
-            }
+        let url_trimmed = app.ui.connect_draft.base_url.trim();
+        let is_cloud = !url_trimmed.is_empty() && !crate::openai::is_local_url(url_trimmed);
+        if cloud_mode && is_cloud && app.ui.connect_draft.api_key.trim().is_empty() {
             ui.add_space(4.0);
-            styled_input(ui, &mut app.ui.profile_name, l!("profile name", "назва профілю"), 120.0, false);
+            ui.label(RichText::new(l!(
+                "⚠ Enter an API key — most cloud providers require authentication.",
+                "⚠ Введи API-ключ — більшість хмарних провайдерів вимагають авторизацію."
+            )).size(11.5).color(YELLOW));
+        }
+
+        ui.add_space(6.0);
+        let valid = !url_trimmed.is_empty();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(valid, |ui| {
+                if primary(ui, l!("✓ Connect", "✓ Підключити")).clicked() {
+                    do_connect = true;
+                }
+                if chip(ui, l!("+ Save provider & connect", "+ Зберегти провайдер і підключити"), false).clicked() {
+                    do_save_and_connect = true;
+                }
+            });
         });
     });
-    if !app.cfg.providers.is_empty() {
-        ui.add_space(4.0);
-        let mut use_idx: Option<usize> = None;
-        let mut del_idx: Option<usize> = None;
-        for (i, p) in app.cfg.providers.iter().enumerate() {
-            let active = norm_url(&p.base_url) == cur_url && (p.model.is_empty() || p.model == app.active().model);
-            egui::Frame::none()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, if active { ACC } else { LINE_SOFT }))
-                .rounding(10.0)
-                .inner_margin(Margin::symmetric(14.0, 10.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(bold(&p.name, 12.5));
-                        if !p.model.is_empty() {
-                            ui.label(dim(short(&p.model, 28)));
-                        }
-                        ui.label(faint(short(&p.base_url, 32)));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon(ui, "✕", l!("Delete profile", "Видалити профіль")).clicked() {
-                                del_idx = Some(i);
-                            }
-                            if chip(ui, l!("Use", "Обрати"), active).clicked() {
-                                use_idx = Some(i);
-                            }
-                        });
-                    });
+
+    if do_connect || do_save_and_connect {
+        let mut prof = app.ui.connect_draft.clone();
+        prof.base_url = prof.base_url.trim().to_string();
+        prof.api_key = prof.api_key.trim().to_string();
+        prof.model = prof.model.trim().to_string();
+        if prof.ctx_tokens == 0 {
+            prof.ctx_tokens = 131072;
+        }
+        if prof.name.trim().is_empty() {
+            let norm = norm_url(&prof.base_url);
+            prof.name = crate::config::default_provider_presets()
+                .into_iter()
+                .find(|p| norm_url(&p.base_url) == norm)
+                .map(|p| p.name)
+                .unwrap_or_else(|| {
+                    prof.base_url
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("Custom")
+                        .to_string()
                 });
-            ui.add_space(5.0);
         }
-        if let Some(i) = use_idx {
-            let prof = app.cfg.providers[i].clone();
-            apply_provider_profile(app, &prof, true);
+        if do_save_and_connect {
+            let norm = norm_url(&prof.base_url);
+            if let Some(existing) = app.cfg.providers.iter_mut().find(|x| norm_url(&x.base_url) == norm || x.name == prof.name) {
+                *existing = prof.clone();
+            } else {
+                app.cfg.providers.push(prof.clone());
+            }
         }
-        if let Some(i) = del_idx {
-            app.cfg.providers.remove(i);
-            app.save_cfg();
-        }
+        apply_provider_profile(app, &prof, true);
+        should_close = true;
     }
+
+    should_close
 }
 
 fn page_connection(app: &mut DamaskApp, ui: &mut egui::Ui) {
@@ -1507,11 +1640,10 @@ fn page_data(app: &mut DamaskApp, ui: &mut egui::Ui) {
     ui.label(faint(l!("The MK_HARNESS_HOME variable overrides the data folder (handy for portable mode).", "Змінна MK_HARNESS_HOME перевизначає папку даних (зручно для портативного режиму).")));
 }
 
-/// Вікно «Підключення до ШІ»: знайдені сервери й моделі — клік і готово.
+/// Вікно «Підключення до ШІ»: активний статус, швидкий вибір моделей, хмарні API й локальні сервери.
 fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
     let mut close = false;
     let mut pick: Option<(usize, String)> = None;
-    // щойно відкрили (будь-яким шляхом: кнопка, палітра, порожній стан) — свіжий пошук
     let frame = ctx.cumulative_pass_nr();
     let just_opened = ctx.data_mut(|d| {
         let k = egui::Id::new("connect_seen_frame");
@@ -1521,94 +1653,500 @@ fn connect(app: &mut DamaskApp, ctx: &egui::Context) {
     });
     if just_opened {
         app.discover(false);
+        app.ui.connect_q.clear();
+        app.ui.connect_show_key = false;
+        sync_connect_draft_from_active(app);
     }
-    close |= modal(ctx, "connect", l!("Connect to AI", "Підключення до ШІ"), 740.0, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(faint(if app.scanning { l!("Searching this PC…", "Шукаю на цьому ПК…") } else { l!("Found on this PC", "Знайдено на цьому ПК") }));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if app.scanning {
-                    spinner(ui);
-                } else if icon(ui, "⟳", l!("Search again", "Шукати знову")).clicked() {
-                    app.discover(false);
+
+    close |= modal(ctx, "connect", l!("Connect to AI", "Підключення до ШІ"), 760.0, |ui| {
+        // 1. Закріплений банер поточного активного підключення
+        let prov_name = current_provider_display_name(app);
+        let cur_model = app.active().model.clone();
+        let is_local = crate::openai::is_local_url(&app.cfg.api.base_url);
+        let has_key = !app.cfg.api.api_key.trim().is_empty();
+        egui::Frame::none()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, LINE))
+            .rounding(10.0)
+            .inner_margin(Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let led_col = match &app.conn {
+                        Conn::Online => GREEN,
+                        Conn::Checking => YELLOW,
+                        Conn::Offline(_) => RED,
+                    };
+                    led_color(ui, led_col);
+                    ui.label(bold(&prov_name, 13.0));
+                    if !cur_model.is_empty() {
+                        ui.label(faint("·"));
+                        ui.label(RichText::new(short(&cur_model, 34)).monospace().size(12.0).color(TX));
+                    }
+                    status_pill(ui, &fmt_tokens(app.cfg.api.ctx_tokens), DIM);
+                    if is_local {
+                        status_pill(ui, l!("local", "локально"), BLUE);
+                    } else if has_key {
+                        status_pill(ui, l!("🔑 key set", "🔑 ключ є"), GREEN);
+                    } else {
+                        status_pill(ui, l!("⚠ no key", "⚠ без ключа"), YELLOW);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if chip(ui, l!("⚙ Providers", "⚙ Провайдери"), false).clicked() {
+                            app.ui.connect = false;
+                            app.ui.settings = true;
+                            app.ui.settings_page = 1;
+                        }
+                        if app.scanning {
+                            spinner(ui);
+                        } else if icon(ui, "⟳", l!("Refresh servers & models", "Оновити сервери й моделі")).clicked() {
+                            app.discover(false);
+                            app.fetch_models();
+                        }
+                    });
+                });
+                if let Conn::Offline(err) = &app.conn {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(short(err, 95)).size(11.5).color(RED)).on_hover_text(err);
                 }
             });
-        });
-        ui.add_space(6.0);
+
+        ui.add_space(8.0);
+
+        // 2. Сегментована панель вкладок
+        egui::Frame::none()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, LINE_SOFT))
+            .rounding(10.0)
+            .inner_margin(Margin::same(3.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.columns(3, |cols| {
+                    let tabs = [
+                        (0u8, l!("⚡ Quick pick", "⚡ Швидкий вибір")),
+                        (1u8, l!("☁ Cloud APIs", "☁ Хмарні API")),
+                        (2u8, l!("🖥 Local & manual", "🖥 Локальні та вручну")),
+                    ];
+                    for (col, (idx, lbl)) in cols.iter_mut().zip(tabs) {
+                        let on = app.ui.connect_tab == idx;
+                        let r = col.add(
+                            egui::Button::new(RichText::new(lbl).size(12.5).color(if on { TX } else { DIM }))
+                                .fill(if on { ACC_SOFT } else { Color32::TRANSPARENT })
+                                .stroke(if on { Stroke::new(1.0, ACC.linear_multiply(0.85)) } else { Stroke::NONE })
+                                .rounding(7.0)
+                                .min_size(Vec2::new(col.available_width(), 28.0)),
+                        );
+                        if r.hovered() {
+                            col.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
+                            app.ui.connect_tab = idx;
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
         let cur_base = app.cfg.api.base_url.trim_end_matches('/').replace("://localhost", "://127.0.0.1");
-        let cur_model = app.active().model.clone();
-        let h = (ctx.screen_rect().height() - 240.0).clamp(360.0, 470.0);
+        let cur_url = norm_url(&app.cfg.api.base_url);
+        let h = (ctx.screen_rect().height() - 300.0).clamp(320.0, 460.0);
+
         egui::ScrollArea::vertical()
-            .id_salt("connect_scroll")
+            .id_salt(("connect_scroll", app.ui.connect_tab))
             .min_scrolled_height(h)
             .max_height(h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width() - 12.0);
-                for (fi, f) in app.found.iter().enumerate() {
-                    let here = f.base == cur_base;
-                    egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, if here { GREEN.linear_multiply(0.6) } else { LINE })).rounding(12.0).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                ui.set_width(ui.available_width() - 10.0);
+                match app.ui.connect_tab {
+                    // Вкладка 0: Швидкий вибір
+                    0 => {
+                        // Рядок пошуку
                         ui.horizontal(|ui| {
-                            led(ui, true);
-                            ui.label(bold(&f.name, 13.5));
-                            ui.label(faint(f.base.trim_start_matches("http://127.0.0.1")));
-                        });
-                        if f.models.is_empty() {
-                            ui.label(faint(l!("the server is running but did not return a model list", "сервер працює, але не віддав список моделей")));
-                            if chip(ui, l!("Connect", "Підключити"), false).clicked() {
-                                pick = Some((fi, String::new()));
-                            }
-                        }
-                        for m in f.models.iter().take(12) {
-                            let on = here && *m == cur_model;
-                            let r = ui.add(
-                                egui::Button::new(RichText::new(format!("{}  {}", if on { "✓" } else { " " }, m)).size(12.5).color(if on { GREEN } else { TX }))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .rounding(8.0)
-                                    .min_size(Vec2::new(ui.available_width(), 26.0)),
+                            let has_q = !app.ui.connect_q.is_empty();
+                            let w = (ui.available_width() - if has_q { 32.0 } else { 0.0 }).max(180.0);
+                            styled_input(
+                                ui,
+                                &mut app.ui.connect_q,
+                                l!("🔍 Filter models and providers…", "🔍 Фільтр моделей і провайдерів…"),
+                                w,
+                                false,
                             );
-                            if r.on_hover_text(l!("Click to connect to this model", "Клік — підключитися до цієї моделі")).clicked() {
-                                pick = Some((fi, m.clone()));
+                            if has_q && icon(ui, "✕", l!("Clear filter", "Очистити фільтр")).clicked() {
+                                app.ui.connect_q.clear();
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        // Моделі поточного підключення (live /models + curated)
+                        let curated = curated_models_for_current(app);
+                        let mut all_models = collect_connect_models(&app.models, &curated, &app.ui.connect_q);
+                        if let Some(pos) = all_models.iter().position(|m| m == &cur_model) {
+                            let active_m = all_models.remove(pos);
+                            all_models.insert(0, active_m);
+                        }
+                        let show_all_id = egui::Id::new("connect_show_all_models");
+                        let mut show_all = ui.ctx().data(|d| d.get_temp::<bool>(show_all_id)).unwrap_or(false);
+                        let cap = 10usize;
+                        let total_models = all_models.len();
+                        let searching = !app.ui.connect_q.trim().is_empty();
+                        ui.horizontal(|ui| {
+                            ui.label(bold(l!("Models on current provider", "Моделі поточного підключення"), 12.5));
+                            ui.label(faint(format!("· {prov_name} ({total_models})")));
+                            if total_models > cap && !searching {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let lbl = if show_all {
+                                        l!("▴ Collapse", "▴ Згорнути").to_string()
+                                    } else {
+                                        lf!("▾ Show all ({total_models})", "▾ Показати всі ({total_models})")
+                                    };
+                                    if chip(ui, lbl, show_all).clicked() {
+                                        show_all = !show_all;
+                                        ui.ctx().data_mut(|d| d.insert_temp(show_all_id, show_all));
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if !all_models.is_empty() {
+                            let visible_models = if show_all || searching || total_models <= cap {
+                                &all_models[..]
+                            } else {
+                                &all_models[..cap]
+                            };
+                            if let Some(m) = model_picker_grid(ui, visible_models, &cur_model) {
+                                app.active_mut().model = m.clone();
+                                app.save_cfg();
+                                app.toast(lf!("Model: {m}", "Модель: {m}"));
+                                close = true;
+                            }
+                        } else if searching {
+                            ui.label(faint(lf!("No models match “{}”", "Немає моделей за запитом «{}»", app.ui.connect_q.trim())));
+                        } else {
+                            egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(faint(l!("Model list is empty — fetch from /models or configure a Cloud API.", "Список моделей порожній — завантаж з /models або налаштуй Хмарний API.")));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if chip(ui, l!("☁ Cloud APIs", "☁ Хмарні API"), false).clicked() {
+                                            app.ui.connect_tab = 1;
+                                        }
+                                    });
+                                });
+                            });
+                        }
+
+                        ui.add_space(12.0);
+                        // Збережені провайдери
+                        let q_low = app.ui.connect_q.trim().to_lowercase();
+                        ui.horizontal(|ui| {
+                            ui.label(bold(l!("Saved providers", "Збережені провайдери"), 12.5));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if chip(ui, l!("+ Add…", "+ Додати…"), false).clicked() {
+                                    app.ui.connect_tab = 1;
+                                }
+                                if chip(ui, l!("+ Save current", "+ Зберегти поточний"), false).clicked() {
+                                    let name = current_provider_display_name(app);
+                                    let prof = ProviderProfile {
+                                        name: name.clone(),
+                                        base_url: app.cfg.api.base_url.clone(),
+                                        api_key: app.cfg.api.api_key.clone(),
+                                        model: app.active().model.clone(),
+                                        ctx_tokens: app.cfg.api.ctx_tokens,
+                                        curated_models: curated_models_for_current(app),
+                                    };
+                                    if let Some(existing) = app.cfg.providers.iter_mut().find(|x| x.name == name) {
+                                        *existing = prof;
+                                    } else {
+                                        app.cfg.providers.push(prof);
+                                    }
+                                    app.save_cfg();
+                                    app.toast(lf!("Provider saved: {name}", "Провайдер збережено: {name}"));
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        let visible_provs: Vec<(usize, ProviderProfile)> = app
+                            .cfg
+                            .providers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| {
+                                q_low.is_empty()
+                                    || p.name.to_lowercase().contains(&q_low)
+                                    || p.model.to_lowercase().contains(&q_low)
+                                    || p.base_url.to_lowercase().contains(&q_low)
+                            })
+                            .map(|(i, p)| (i, p.clone()))
+                            .collect();
+                        if visible_provs.is_empty() {
+                            if app.cfg.providers.is_empty() {
+                                egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(faint(l!(
+                                        "No saved providers yet — save the current connection or add cloud providers for 1-click switching.",
+                                        "Поки немає збережених провайдерів — збережи поточне підключення або додай хмарних провайдерів для перемикання в 1 клік."
+                                    )));
+                                });
+                            }
+                        } else {
+                            let mut use_idx: Option<usize> = None;
+                            let mut del_idx: Option<usize> = None;
+                            for (i, p) in &visible_provs {
+                                let active = norm_url(&p.base_url) == cur_url && (p.model.is_empty() || p.model == cur_model);
+                                egui::Frame::none()
+                                    .fill(CARD)
+                                    .stroke(Stroke::new(1.0, if active { ACC } else { LINE_SOFT }))
+                                    .rounding(10.0)
+                                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(bold(&p.name, 12.5));
+                                            if !p.model.is_empty() {
+                                                ui.label(RichText::new(short(&p.model, 30)).monospace().size(11.5).color(DIM));
+                                            }
+                                            ui.label(faint(short(&p.base_url, 30)));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if icon(ui, "✕", l!("Delete provider", "Видалити провайдер")).clicked() {
+                                                    del_idx = Some(*i);
+                                                }
+                                                if chip(ui, if active { l!("✓ Active", "✓ Активний") } else { l!("Use", "Обрати") }, active).clicked() {
+                                                    use_idx = Some(*i);
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                            if let Some(i) = use_idx {
+                                let prof = app.cfg.providers[i].clone();
+                                apply_provider_profile(app, &prof, true);
+                                close = true;
+                            }
+                            if let Some(i) = del_idx {
+                                app.cfg.providers.remove(i);
+                                app.save_cfg();
                             }
                         }
-                        if f.models.len() > 12 {
-                            ui.label(faint(lf!("… and {} more", "… і ще {}", f.models.len() - 12)));
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-                if app.found.is_empty() && !app.scanning {
-                    egui::Frame::none().fill(CARD).rounding(12.0).inner_margin(Margin::same(16.0)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(bold(l!("Nothing found", "Нічого не знайдено"), 13.5));
+
+                        ui.add_space(12.0);
+                        // Локальні сервери на ПК
+                        ui.horizontal(|ui| {
+                            ui.label(bold(l!("Local servers on this PC", "Локальні сервери на ПК"), 12.5));
+                            if app.scanning {
+                                spinner(ui);
+                            }
+                        });
                         ui.add_space(4.0);
-                        ui.add(egui::Label::new(faint(l!("No local server is responding. Start a model or pick a cloud provider preset below.", "Жоден локальний сервер не відповідає. Запусти модель або вибери хмарний пресет нижче."))).wrap());
-                        ui.add_space(8.0);
-                        if primary(ui, l!("▶ Start a local model", "▶ Запустити локальну модель")).clicked() {
-                            app.cfg.show_right = true;
-                            app.ui.tab = Tab::System;
-                            app.ui.connect = false;
+                        let mut shown_local = 0usize;
+                        for (fi, f) in app.found.iter().enumerate() {
+                            let matched_models: Vec<&String> = f
+                                .models
+                                .iter()
+                                .filter(|m| q_low.is_empty() || m.to_lowercase().contains(&q_low) || f.name.to_lowercase().contains(&q_low))
+                                .take(if q_low.is_empty() { 10 } else { 24 })
+                                .collect();
+                            if !q_low.is_empty() && matched_models.is_empty() && !f.name.to_lowercase().contains(&q_low) {
+                                continue;
+                            }
+                            shown_local += 1;
+                            let here = f.base == cur_base;
+                            egui::Frame::none()
+                                .fill(CARD)
+                                .stroke(Stroke::new(1.0, if here { GREEN.linear_multiply(0.6) } else { LINE_SOFT }))
+                                .rounding(10.0)
+                                .inner_margin(Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        led(ui, true);
+                                        ui.label(bold(&f.name, 12.5));
+                                        ui.label(faint(f.base.trim_start_matches("http://127.0.0.1")));
+                                        if f.models.is_empty() {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if chip(ui, l!("Connect", "Підключити"), false).clicked() {
+                                                    pick = Some((fi, String::new()));
+                                                }
+                                            });
+                                        }
+                                    });
+                                    for m in matched_models {
+                                        let on = here && *m == cur_model;
+                                        let r = ui.add(
+                                            egui::Button::new(RichText::new(format!("{}  {}", if on { "✓" } else { " " }, m)).size(12.0).color(if on { GREEN } else { TX }))
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(7.0)
+                                                .min_size(Vec2::new(ui.available_width(), 24.0)),
+                                        );
+                                        if r.clicked() {
+                                            pick = Some((fi, (*m).clone()));
+                                        }
+                                    }
+                                });
+                            ui.add_space(5.0);
                         }
-                    });
-                }
-                ui.add_space(8.0);
-                hairline(ui);
-                ui.add_space(6.0);
-                provider_presets_and_profiles(app, ui, true);
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new(RichText::new(l!("Enter address / key manually", "Ввести адресу / ключ вручну")).size(12.0).color(DIM)).id_salt("manual_conn").show(ui, |ui| {
-                    styled_input(ui, &mut app.cfg.api.base_url, "http://127.0.0.1:8080/v1", f32::INFINITY, false);
-                    styled_input(ui, &mut app.cfg.api.api_key, l!("API key (if required)", "API-ключ (якщо потрібен)"), f32::INFINITY, true);
-                    styled_input(ui, &mut app.active_mut().model, l!("Model name", "Назва моделі"), f32::INFINITY, false);
-                    if chip(ui, l!("Connect", "Підключити"), false).clicked() {
-                        app.save_cfg();
-                        app.fetch_models();
-                        app.ui.connect = false;
+                        if shown_local == 0 && !app.scanning {
+                            if matches!(app.conn, Conn::Online) {
+                                ui.horizontal(|ui| {
+                                    ui.label(faint(l!("No local servers running on this PC", "Локальні сервери на ПК зараз не запущені")));
+                                    if chip(ui, l!("▶ Start local model", "▶ Запустити локальну модель"), false).clicked() {
+                                        app.cfg.show_right = true;
+                                        app.ui.tab = Tab::System;
+                                        app.ui.connect = false;
+                                    }
+                                });
+                            } else {
+                                egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0, LINE_SOFT)).rounding(10.0).inner_margin(Margin::same(14.0)).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(bold(l!("No local server found", "Локальний сервер не знайдено"), 13.0));
+                                    ui.add_space(3.0);
+                                    ui.label(faint(l!(
+                                        "Start a local engine in the System panel or configure a Cloud API provider.",
+                                        "Запусти локальний двигун у панелі «Система» або підключи хмарний API."
+                                    )));
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if primary(ui, l!("▶ Start local model", "▶ Запустити локальну модель")).clicked() {
+                                            app.cfg.show_right = true;
+                                            app.ui.tab = Tab::System;
+                                            app.ui.connect = false;
+                                        }
+                                        if chip(ui, l!("☁ Configure Cloud API", "☁ Налаштувати хмарний API"), false).clicked() {
+                                            app.ui.connect_tab = 1;
+                                        }
+                                    });
+                                });
+                            }
+                        }
                     }
-                });
+
+                    // Вкладка 1: Хмарні API (2-кроковий потік: пресет -> чернетка з ключем/моделлю -> Підключити)
+                    1 => {
+                        ui.label(bold(l!("1. Choose a provider template", "1. Вибери шаблон провайдера"), 12.5));
+                        ui.add_space(4.0);
+                        let draft_url = norm_url(&app.ui.connect_draft.base_url);
+                        let mut picked_preset: Option<ProviderProfile> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for p in crate::config::default_provider_presets()
+                                .into_iter()
+                                .filter(|p| !crate::openai::is_local_url(&p.base_url))
+                            {
+                                let on = !draft_url.is_empty() && norm_url(&p.base_url) == draft_url;
+                                if chip(ui, &p.name, on)
+                                    .on_hover_text(format!("{}\nctx: {}", p.base_url, fmt_tokens(p.ctx_tokens)))
+                                    .clicked()
+                                {
+                                    picked_preset = Some(p);
+                                }
+                            }
+                        });
+                        if let Some(p) = picked_preset {
+                            load_preset_into_connect_draft(app, &p);
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(bold(l!("2. Connection details", "2. Налаштування підключення"), 12.5));
+                        ui.add_space(4.0);
+                        if connect_draft_form(app, ui, true, "connect_cloud_grid") {
+                            close = true;
+                        }
+                    }
+
+                    // Вкладка 2: Локальні та вручну
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.label(bold(l!("Local servers on this PC", "Знайдено на цьому ПК"), 12.5));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if chip(ui, l!("⬇ Download models", "⬇ Завантажити моделі"), false).clicked() {
+                                    app.ui.connect = false;
+                                    super::model_manager::open(app);
+                                }
+                                if chip(ui, l!("▶ System panel", "▶ Панель «Система»"), false).clicked() {
+                                    app.cfg.show_right = true;
+                                    app.ui.tab = Tab::System;
+                                    app.ui.connect = false;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        if app.found.is_empty() && !app.scanning {
+                            ui.label(faint(l!("No running local servers detected.", "Запущених локальних серверів не виявлено.")));
+                        } else {
+                            for (fi, f) in app.found.iter().enumerate() {
+                                let here = f.base == cur_base;
+                                egui::Frame::none()
+                                    .fill(CARD)
+                                    .stroke(Stroke::new(1.0, if here { GREEN.linear_multiply(0.6) } else { LINE_SOFT }))
+                                    .rounding(10.0)
+                                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            led(ui, true);
+                                            ui.label(bold(&f.name, 12.5));
+                                            ui.label(faint(f.base.trim_start_matches("http://127.0.0.1")));
+                                            if f.models.is_empty() {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if chip(ui, l!("Connect", "Підключити"), false).clicked() {
+                                                        pick = Some((fi, String::new()));
+                                                    }
+                                                });
+                                            }
+                                        });
+                                        for m in f.models.iter().take(12) {
+                                            let on = here && *m == cur_model;
+                                            let r = ui.add(
+                                                egui::Button::new(RichText::new(format!("{}  {}", if on { "✓" } else { " " }, m)).size(12.0).color(if on { GREEN } else { TX }))
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .stroke(Stroke::NONE)
+                                                    .rounding(7.0)
+                                                    .min_size(Vec2::new(ui.available_width(), 24.0)),
+                                            );
+                                            if r.clicked() {
+                                                pick = Some((fi, m.clone()));
+                                            }
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(bold(l!("Quick local presets", "Швидкі локальні пресети"), 12.5));
+                        ui.add_space(4.0);
+                        let draft_url = norm_url(&app.ui.connect_draft.base_url);
+                        let mut picked_local: Option<ProviderProfile> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for p in crate::config::default_provider_presets()
+                                .into_iter()
+                                .filter(|p| crate::openai::is_local_url(&p.base_url))
+                            {
+                                let on = !draft_url.is_empty() && norm_url(&p.base_url) == draft_url;
+                                if chip(ui, &p.name, on).clicked() {
+                                    picked_local = Some(p);
+                                }
+                            }
+                        });
+                        if let Some(p) = picked_local {
+                            load_preset_into_connect_draft(app, &p);
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(bold(l!("Custom endpoint (manual)", "Власний сервер (вручну)"), 12.5));
+                        ui.add_space(4.0);
+                        if connect_draft_form(app, ui, false, "connect_manual_grid") {
+                            close = true;
+                        }
+                    }
+                }
             });
     });
+
     if let Some((fi, m)) = pick {
         app.connect_to(fi, if m.is_empty() { None } else { Some(m) });
         close = true;
@@ -2085,4 +2623,21 @@ fn toast(app: &mut DamaskApp, ctx: &egui::Context) {
                 ui.add(egui::Label::new(RichText::new(msg).size(12.5).color(TX.linear_multiply(alpha))).wrap());
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn collect_connect_models_dedups_and_filters() {
+        let live = vec!["gpt-4.1".into(), "deepseek-v4".into(), "  ".into()];
+        let curated = vec!["deepseek-v4".into(), "claude-sonnet".into()];
+        assert_eq!(
+            super::collect_connect_models(&live, &curated, ""),
+            vec!["gpt-4.1", "deepseek-v4", "claude-sonnet"]
+        );
+        assert_eq!(
+            super::collect_connect_models(&live, &curated, "DEEP"),
+            vec!["deepseek-v4"]
+        );
+    }
 }

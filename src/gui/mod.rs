@@ -197,8 +197,11 @@ pub struct UiState {
     pub context_modal: bool,
     /// Модалка мультиагентного оркестратора.
     pub orchestra: bool,
-    /// Назва нового профілю провайдера для збереження.
-    pub profile_name: String,
+    /// Вкладка та стан модалки «Підключення до ШІ».
+    pub connect_tab: u8,
+    pub connect_q: String,
+    pub connect_draft: crate::config::ProviderProfile,
+    pub connect_show_key: bool,
     /// Форма додавання / редагування провайдера в Налаштуваннях → Підключення.
     pub prov_form_open: bool,
     pub prov_edit: Option<usize>,
@@ -389,7 +392,17 @@ impl DamaskApp {
                 models: false,
                 context_modal: false,
                 orchestra: false,
-                profile_name: String::new(),
+                connect_tab: 0,
+                connect_q: String::new(),
+                connect_draft: crate::config::ProviderProfile {
+                    name: String::new(),
+                    base_url: String::new(),
+                    api_key: String::new(),
+                    model: String::new(),
+                    ctx_tokens: 131072,
+                    curated_models: Vec::new(),
+                },
+                connect_show_key: false,
                 prov_form_open: false,
                 prov_edit: None,
                 prov_draft: crate::config::ProviderProfile {
@@ -1816,10 +1829,11 @@ impl DamaskApp {
             let name = match qa.stage {
                 0 => "main.png",
                 1 => "connect.png",
-                2 => "settings.png",
-                3 => "settings_connection.png",
-                4 => "orchestra_mission.png",
-                5 => "orchestra_team.png",
+                2 => "connect_cloud.png",
+                3 => "settings.png",
+                4 => "settings_connection.png",
+                5 => "orchestra_mission.png",
+                6 => "orchestra_team.png",
                 _ => "extra.png",
             };
             let _ = std::fs::create_dir_all(&qa.dir);
@@ -1849,24 +1863,29 @@ impl DamaskApp {
             }
             1 => {
                 self.ui.connect = true;
+                self.ui.connect_tab = 0;
             }
             2 => {
+                self.ui.connect = true;
+                self.ui.connect_tab = 1;
+            }
+            3 => {
                 self.ui.connect = false;
                 self.ui.settings = true;
                 self.ui.settings_page = 0;
             }
-            3 => {
+            4 => {
                 self.ui.settings = true;
                 self.ui.settings_page = 1;
                 self.ui.prov_form_open = true;
             }
-            4 => {
+            5 => {
                 self.ui.prov_form_open = false;
                 self.ui.settings = false;
                 self.ui.orchestra = true;
                 self.orch.view_tab = 0;
             }
-            5 => {
+            6 => {
                 self.ui.orchestra = true;
                 self.orch.view_tab = 1;
             }
